@@ -38,11 +38,19 @@ rm -rf "$out" "$out.tar.gz"
 mkdir -p "$out/licenses"
 install -m 755 "$built/RB4" "$built/Rock Band 4 Launcher" "$out/"
 cp -r "$built/fonts" "$built/native_shaders" "$out/"
+# The song converters (build_convert_tools_linux.sh); no package without them.
+for tool in forgetool/ForgeTool onyx/usr/bin/onyx; do
+    [ -x "$built/$tool" ] || { echo "$built/$tool is missing: see the build's log" >&2; exit 1; }
+done
+cp -r "$built/forgetool" "$built/onyx" "$out/"
 cp "$root/README_package_linux.txt" "$out/README.txt"
 cp "$src/LICENSE" "$out/LICENSE.txt"
 cp "$src"/LICENSES/* "$launcher"/fonts/OFL-*.txt "$out/licenses/"
 cp "$launcher/LICENSE" "$out/licenses/RecompLauncher-MIT.txt"
 cp "$launcher/THIRD_PARTY_NOTICES.md" "$out/licenses/RecompLauncher-THIRD_PARTY_NOTICES.md"
 
+# The launcher's updater takes only files and folders (updater.cpp).
+other=$(find "$out" ! -type f ! -type d)
+[ -z "$other" ] || { echo "neither files nor folders, which the updater refuses: $other" >&2; exit 1; }
 tar -C "$releases" --owner=0 --group=0 -czf "$out.tar.gz" "$name"
 echo "$name.tar.gz: $(du -h "$out.tar.gz" | cut -f1), in $(cd "$releases" && pwd)"

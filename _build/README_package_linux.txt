@@ -7,10 +7,12 @@ Rock Band 4 (PlayStation 4, USA, CUSA02084, update 2.21) on Linux, from your own
   RB4                    Rock Band 4: the game's own code run natively, with the PS4 system and GPU layer
   fonts/                 the fonts of the game's quit prompt
   native_shaders/        the shader headers the game's materials are compiled against
+  forgetool/, onyx/      what converts custom songs, for the launcher's DLC tab
   licenses/, LICENSE.txt
 
 Needs a 64-bit PC, glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36, SteamOS 3 and later) and a graphics
-driver with Vulkan.
+driver with Vulkan. Converting Clone Hero songs also needs Pango with Xft (libpangoxft-1.0.so.0; Ubuntu and Debian:
+libpangoxft-1.0-0), which many desktops have.
 
 First run
 ---------
@@ -30,7 +32,12 @@ to, keeping your game, add-ons, saves and settings. They come from https://githu
 and need curl and tar, which nearly every distribution has. Version 1.0.9-beta.1 cannot update itself: extract a newer
 release over its folder.
 
-Not in the Linux version yet: online play, and converting custom songs (songs already converted work).
+Custom songs
+------------
+The launcher's DLC tab converts Clone Hero songs (folders, .sng) and Rock Band 3 packages (rb3con). A conversion that
+fails says why there. A Clone Hero song's camera cuts and lights are made by the launcher, not by Magma as on Windows.
+
+Not in the Linux version yet: online play.
 
 Licenses and source
 -------------------
@@ -39,5 +46,7 @@ commit 39e61201) with the patches in _build/patches/ of https://github.com/carla
 source is, at the tag of this version. Rock Band 4 Launcher is RecompLauncher 4.0.0 (commit 5af9d10; MIT, Gustavo
 Garcia; licenses/RecompLauncher-*), changed; its source is there too, in _build/launcher/. Its button pictures are
 Xelu's free controller prompts (CC0), its fonts under the SIL Open Font License (licenses/OFL-*).
+ForgeTool (GNU LGPL) and Onyx (GNU GPL v3) are programs of their own: forgetool/SOURCE.txt and onyx/SOURCE.txt say where
+their source is.
 Some fixes come from the Bloodborne PC port (Supermedo/bloodborne_pc, GPL-2.0-or-later), as each patch says.
 Rock Band is a trademark of Harmonix Music Systems; this project is not affiliated with Harmonix or Sony.
