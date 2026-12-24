@@ -10,6 +10,20 @@
   <a href="https://discord.gg/GzQ2yq6QhM"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Discord: join the server" title="Join the Discord server"></a>
 </p>
 
+> [!NOTE]
+> **This is the Linux fork** of [Jacxpearce/Rock-Band-4-PC](https://github.com/Jacxpearce/Rock-Band-4-PC), the original
+> project, which is for Windows. The rest of this page is the original's. On Linux:
+>
+> - **Download** `RB4PC-x.x.x-linux-x86_64.tar.gz` from
+>   [this fork's releases](https://github.com/carlallen/Rock-Band-4-PC/releases), extract it anywhere you can write to,
+>   and start `Rock Band 4 Launcher` (no `.exe`). The other steps are the same.
+> - **You need** a 64-bit distribution with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36, SteamOS 3 and
+>   later) and a graphics driver with Vulkan.
+> - **Updates** come from this fork's releases, in the launcher.
+> - **Not on Linux yet:** online play, and converting custom songs (songs already converted work).
+>
+> For Windows, use the [original project's releases](https://github.com/Jacxpearce/Rock-Band-4-PC/releases).
+
 **Latest version: 1.0.6**
 
 > [!IMPORTANT]
