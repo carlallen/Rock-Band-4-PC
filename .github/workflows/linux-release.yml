@@ -48,6 +48,7 @@ jobs:
           echo "from run $run: $(du -sh _build/ccache-linux | cut -f1)"
 
       - name: Build
+        timeout-minutes: 270  # before the job's own limit, so that what it compiled is still kept below
         run: _build/build_linux_portable.sh
 
       - name: Package
@@ -62,23 +63,30 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: build-log
+          overwrite: true  # of an earlier attempt of this run
           path: _build/build-linux-portable.log
           if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v7
         with:
           name: package
+          overwrite: true
           path: Releases/RB4PC-*-linux-x86_64.tar.gz
           compression-level: 0
           if-no-files-found: error
 
+      # Also of a build that failed or ran out of time: the next one, or "Re-run jobs", goes on from there.
       - name: Pack the compiler cache
-        run: tar -C _build -cf "$RUNNER_TEMP/ccache-linux.tar" ccache-linux
+        if: always()
+        run: if [ -d _build/ccache-linux ]; then tar -C _build -cf "$RUNNER_TEMP/ccache-linux.tar" ccache-linux; fi
 
       - name: Keep the compiler cache for the next build
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: ccache-linux
+          overwrite: true
+          if-no-files-found: ignore
           path: ${{ runner.temp }}/ccache-linux.tar
           compression-level: 0
 
