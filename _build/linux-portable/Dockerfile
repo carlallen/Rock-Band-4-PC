@@ -5,7 +5,7 @@ FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates gnupg wget software-properties-common git pkg-config python3 python3-pip \
+        ca-certificates gnupg wget software-properties-common git pkg-config ccache python3 python3-pip \
     && add-apt-repository -y ppa:ubuntu-toolchain-r/test \
     && wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor > /etc/apt/trusted.gpg.d/llvm.gpg \
     && echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-21 main" > /etc/apt/sources.list.d/llvm.list \

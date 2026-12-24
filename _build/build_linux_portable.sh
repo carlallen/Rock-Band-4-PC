@@ -3,7 +3,7 @@
 # Ubuntu 22.04 (linux-portable/Dockerfile), the C++ runtime linked in, so they need glibc 2.35 or
 # later and nothing newer than what any desktop has. Needs Docker (or Podman as docker).
 # Output: build-linux-portable/ (RB4, "Rock Band 4 Launcher", fonts/, native_shaders/).
-# Log: build-linux-portable.log.
+# Log: build-linux-portable.log. ccache-linux/ keeps what was compiled, for the next build (build_linux.sh).
 #
 # No part of Rock Band 4 is built into anything here.
 
@@ -19,7 +19,7 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
     -e RB4_BUILD_DIR=/repo/_build/build-linux-portable \
     -e RB4_LAUNCHER_BUILD_DIR=/repo/_build/launcher/launcher_build_linux_portable \
     -e RB4_BUILD_LOG=/repo/_build/build-linux-portable.log \
-    -e RB4_PORTABLE=1 \
+    -e RB4_PORTABLE=1 -e RB4_CCACHE_DIR=/repo/_build/ccache-linux \
     -v "$repo:/repo" -w /repo/_build "$image" ./build_linux.sh
 
 # What the result needs of the C library, its newest symbol version.

@@ -13,6 +13,9 @@
 # build_linux_portable.sh runs it in a container of an older distribution, with these set:
 #   RB4_BUILD_DIR, RB4_LAUNCHER_BUILD_DIR, RB4_BUILD_LOG  other folders and log than the above
 #   RB4_PORTABLE=1  the C++ runtime linked in, so that only the C library's version matters
+#   RB4_CCACHE_DIR  ccache's folder: what RB4 compiles is kept there, and what has not changed is not compiled again,
+#                   even in a new checkout. Not the launcher: its fonts and art are embedded (#embed), which this
+#                   ccache does not see change.
 #
 # No part of Rock Band 4 is built into anything here.
 
@@ -57,13 +60,23 @@ run git submodule update --init --recursive --depth 1
 udev=ON
 pkg-config --exists libudev 2> /dev/null || { udev=OFF; say "no libudev headers: USB hotplug left out"; }
 
+cache_flags=()
+if [ -n "${RB4_CCACHE_DIR:-}" ]; then
+    export CCACHE_DIR="$RB4_CCACHE_DIR" CCACHE_MAXSIZE=1G CCACHE_COMPILERCHECK=content
+    # ccache cannot reuse what is compiled with a precompiled header (SDL's and glslang's): without them.
+    cache_flags=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON)
+    run ccache -z
+fi
+
 say "Compiling RB4 (20-60 minutes the first time, less after)..."
 run cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DENABLE_DISCORD_RPC=OFF \
-    -DLIBUSB_ENABLE_UDEV=$udev -DCMAKE_EXE_LINKER_FLAGS="$linker_flags"
+    -DLIBUSB_ENABLE_UDEV=$udev -DCMAKE_EXE_LINKER_FLAGS="$linker_flags" "${cache_flags[@]}"
 run cmake --build "$build" --parallel --target RB4Native
 [ -x "$build/RB4" ] || { say "RB4 was not produced (see $log)"; exit 1; }
 say "RB4 built: $build/RB4"
+[ -z "${RB4_CCACHE_DIR:-}" ] || ccache -s | tee -a "$log"
 
 say "Compiling the launcher..."
 run cmake -S "$root/launcher" -B "$launcher_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
