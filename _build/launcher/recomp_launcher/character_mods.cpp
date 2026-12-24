@@ -2185,7 +2185,7 @@ std::vector<std::pair<std::string, Bytes>> ScreenFixes(const ArkIndex& index, bo
   return out;
 }
 
-// ---- the player's own logo (logo.png next to the game) ----
+// ---- the player's own logo (logo.png next to the game, and logo_title.png for the title screen) ----
 
 // The logo inside the box (x, y, w, h) of a clear picture of iw x ih: its shape kept, centered. Each pixel averages the
 // part of the logo it covers (at least a pixel of it: bilinear when larger), colours weighted by their alpha so that
@@ -2244,6 +2244,7 @@ struct LogoPlace {
   const char* path;
   int w, h;              // the picture's size
   double x, y, bw, bh;   // the box
+  bool title = false;    // the title screen's: logo_title.png's place, when there is one
 };
 constexpr const char* kMenuLogo = "ui/textures/rb4_logo_ui.png_ps4";
 constexpr LogoPlace kLogoPlaces[] = {
@@ -2251,7 +2252,7 @@ constexpr LogoPlace kLogoPlaces[] = {
     {kMenuLogo, 724, 240, 12, 12, 700, 165},                                     // the main menu, without
     {"ui/textures/rb4_logo_red_ui.png_ps4", 1488, 444, 20, 70, 1448, 340},       // the intro
     {"ui/textures/shared/credits_logo_ui.png_ps4", 1200, 300, 20, 12, 1160, 275},
-    {"ui/textures/rb4_logo_temp.png_ps4", 1024, 256, 10, 8, 1004, 230},          // the title screen
+    {"ui/textures/rb4_logo_temp.png_ps4", 1024, 256, 10, 8, 1004, 230, true},    // the title screen
 };
 
 // An uncompressed picture of one mip, its pixels replaced. Empty when `raw` is not one of w x h.
@@ -2269,19 +2270,35 @@ Bytes WriteRgbaTexture(const Bytes& raw, const Image& img) {
   return out;
 }
 
-// The game's logo pictures with the player's logo in them. One that is not as this knows it stays the game's.
-std::vector<std::pair<std::string, Bytes>> LogoFiles(const ArkIndex& index, const Bytes& png) {
-  std::vector<std::pair<std::string, Bytes>> out;
+// The player's logos as their files hold them, empty when there is none.
+struct LogoPngs {
+  Bytes all;    // logo.png
+  Bytes title;  // logo_title.png: the title screen's, instead of logo.png
+};
+
+std::optional<Image> ReadLogoPng(const Bytes& png, const char* name) {
+  if (png.empty()) return std::nullopt;
   Image logo;
   int n = 0;
   stbi_uc* px = stbi_load_from_memory(png.data(), int(png.size()), &logo.w, &logo.h, &n, 4);
   if (!px) {
-    Log("logo.png: not a PNG this reads, the game's logo stays");
-    return out;
+    Log("%s: not a PNG this reads, left out", name);
+    return std::nullopt;
   }
   logo.rgba.assign(px, px + size_t(logo.w) * logo.h * 4);
   stbi_image_free(px);
+  Log("%s: %d x %d", name, logo.w, logo.h);
+  return logo;
+}
+
+// The game's logo pictures with the player's logo in them. One that is not as this knows it stays the game's.
+std::vector<std::pair<std::string, Bytes>> LogoFiles(const ArkIndex& index, const LogoPngs& pngs) {
+  std::vector<std::pair<std::string, Bytes>> out;
+  const std::optional<Image> all = ReadLogoPng(pngs.all, "logo.png"), title = ReadLogoPng(pngs.title, "logo_title.png");
   for (const LogoPlace& p : kLogoPlaces) {
+    const std::optional<Image>& chosen = p.title && title ? title : all;
+    if (!chosen) continue;
+    const Image& logo = *chosen;
     try {
       if (!index.Has(p.path)) continue;
       auto make = [&](int w, int h) {
@@ -2304,10 +2321,10 @@ std::vector<std::pair<std::string, Bytes>> LogoFiles(const ArkIndex& index, cons
       }
       out.emplace_back(p.path, std::move(made));
     } catch (const std::exception& e) {
-      Log("logo.png: %s left as it is: %s", p.path, e.what());
+      Log("logo: %s left as it is: %s", p.path, e.what());
     }
   }
-  Log("logo.png: %d x %d, in %d of the game's pictures", logo.w, logo.h, int(out.size()));
+  if (all || title) Log("logo: in %d of the game's pictures", int(out.size()));
   return out;
 }
 
@@ -2352,19 +2369,23 @@ std::string FilesStamp(bool song_title, ButtonArt buttons) {
          (buttons == ButtonArt::kColours ? ", buttons without letters" : buttons == ButtonArt::kSteamDeck ? ", Steam Deck buttons" : buttons == ButtonArt::kSwitch ? ", Switch buttons" : "");
 }
 
-// The player's own logo, next to the game: beside the mods folder. Empty when there is none.
-Bytes ReadLogo(const fs::path& out_folder) {
-  Bytes png;
-  if (!ReadFile(out_folder.parent_path() / "logo.png", png)) png.clear();
-  return png;
+// The player's own logos, next to the game: beside the mods folder.
+LogoPngs ReadLogos(const fs::path& out_folder) {
+  LogoPngs pngs;
+  if (!ReadFile(out_folder.parent_path() / "logo.png", pngs.all)) pngs.all.clear();
+  if (!ReadFile(out_folder.parent_path() / "logo_title.png", pngs.title)) pngs.title.clear();
+  return pngs;
 }
 // Its part of rb4_mods.txt, after FilesStamp's: a logo added, changed or taken away rebuilds the files too.
 constexpr const char* kLogoStamp = ", logo ";
-std::string LogoStamp(const Bytes& logo) {
-  if (logo.empty()) return {};
-  char crc[16];
-  std::snprintf(crc, sizeof(crc), "%08x", unsigned(Crc32(std::string(logo.begin(), logo.end()))));
-  return std::string(kLogoStamp) + crc;
+std::string LogoStamp(const LogoPngs& logos) {
+  if (logos.all.empty() && logos.title.empty()) return {};
+  auto crc = [](const Bytes& png) {
+    char text[16];
+    std::snprintf(text, sizeof(text), "%08x", unsigned(Crc32(std::string(png.begin(), png.end()))));
+    return png.empty() ? std::string("none") : std::string(text);
+  };
+  return kLogoStamp + crc(logos.all) + (logos.title.empty() ? "" : ", title " + crc(logos.title));
 }
 std::string ReadStamp(const fs::path& out_folder) {
   Bytes stamp;
@@ -2535,7 +2556,7 @@ ButtonArt BuiltButtons(const fs::path& out_folder) {
 }
 
 bool FilesCurrent(const fs::path& out_folder, bool song_title, ButtonArt buttons) {
-  return ReadStamp(out_folder) == FilesStamp(song_title, buttons) + LogoStamp(ReadLogo(out_folder));
+  return ReadStamp(out_folder) == FilesStamp(song_title, buttons) + LogoStamp(ReadLogos(out_folder));
 }
 
 std::string BuildFiles(const fs::path& game_data, const fs::path& characters_folder,
@@ -2584,10 +2605,9 @@ std::string BuildFiles(const fs::path& game_data, const fs::path& characters_fol
     }
     // The game's own screens, fixed for every player (characters or not).
     for (auto& f : ScreenFixes(index, song_title, buttons)) { written.insert(f.first); files.push_back(std::move(f)); }
-    // The player's own logo, if there is one.
-    const Bytes logo = ReadLogo(out_folder);
-    if (!logo.empty())
-      for (auto& f : LogoFiles(index, logo)) { written.insert(f.first); files.push_back(std::move(f)); }
+    // The player's own logos, if there are any.
+    const LogoPngs logos = ReadLogos(out_folder);
+    for (auto& f : LogoFiles(index, logos)) { written.insert(f.first); files.push_back(std::move(f)); }
     if (files.empty()) {
       fs::remove(hdr_out, ec);
       fs::remove(ark_out, ec);
@@ -2598,7 +2618,7 @@ std::string BuildFiles(const fs::path& game_data, const fs::path& characters_fol
     fs::create_directories(out_folder, ec);
     if (!WriteFileAtomically(ark_out, ark) || !WriteFileAtomically(hdr_out, hdr))
       Fail("cannot write " + Utf8(out_folder) + " (is the game running?)");
-    const std::string stamp = FilesStamp(song_title, buttons) + LogoStamp(logo);
+    const std::string stamp = FilesStamp(song_title, buttons) + LogoStamp(logos);
     WriteFileAtomically(out_folder / kStampFile, Bytes(stamp.begin(), stamp.end()));
     return {};
   } catch (const std::exception& e) {
