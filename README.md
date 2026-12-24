@@ -138,12 +138,11 @@ game, add-ons, saves and settings. Turn on beta versions there to get pre-releas
 - Drop files on the launcher's window: `.pkg` add-ons and song folders on the DLC tab, character mods on the Mods tab.
 - If converted songs don't show their source, use **Rebuild Song Cache** in the game.
 - Rename any source with a line in `rb4_sources.txt` next to the game, for example `rb1_dlc = Rock Band DLC`.
-- Put your own `logo.png` next to the game to show it in the launcher in place of the game's name.
 - A conversion that fails shows why on the DLC tab; its full output is in `userdata\Convert\`.
 - Custom characters and the main menu fixes (**Get More Songs** hidden, no dark fade on ultrawide) live in `mods\` next to the game, built from your own files by the launcher.
-- **Your own logo in the game:** put a PNG named `logo.png` (clear background, wide) next to `Rock Band 4 Launcher.exe` and open the
-  launcher: it replaces the Rock Band 4 logo on the main menu, title screen, intro and credits. Delete it to get the
-  game's logo back. Changes are picked up when the launcher starts.
+- **The logo:** `logo.png` next to `Rock Band 4 Launcher.exe` is the logo in the launcher and on the game's main menu, title
+  screen, intro and credits. Replace it with your own PNG (clear background, wide), or delete it to get the game's logo
+  back. Changes are picked up when the launcher starts. An update puts the release's logo back.
 
 ##Found a problem?
 
