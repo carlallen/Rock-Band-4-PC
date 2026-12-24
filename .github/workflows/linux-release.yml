@@ -1,0 +1,82 @@
+# Builds the Linux version and publishes it as a release of this fork: _build/build_linux_portable.sh, then
+# _build/package_linux.sh. Windows is not built here (that is build_all.ps1's).
+#
+# Only a pushed version tag starts it: v1.0.6, or v1.0.6-beta.1 for a pre-release. The tag names the version. GitHub
+# reads this file from the tagged commit, so the tag must be on one that has it.
+name: Linux release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-release-${{ github.ref }}
+
+jobs:
+  build:
+    # Not in the project this is a fork of, should this file reach it.
+    if: github.repository == 'carlallen/Rock-Band-4-PC'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set the version from the tag
+        run: _build/package_linux.sh --set-version "${GITHUB_REF_NAME#v}"
+
+      - name: Build
+        run: _build/build_linux_portable.sh
+
+      - name: Package
+        run: _build/package_linux.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Show the end of the log
+        if: failure()
+        run: tail -n 200 _build/build-linux-portable.log || true
+
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: _build/build-linux-portable.log
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: Releases/RB4PC-*-linux-x86_64.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  # Apart from the build, so that only this job can write to the repository.
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+
+      - name: Publish the release
+        run: |
+          package="RB4PC-${TAG#v}-linux-x86_64.tar.gz"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # Made by hand, or by an earlier run. No --clobber: a file players may already have is never replaced.
+            gh release upload "$TAG" "$package"
+          else
+            options=()
+            if [[ "$TAG" == *-* ]]; then options+=(--prerelease); fi
+            gh release create "$TAG" "$package" --verify-tag --title "$TAG (Linux)" --generate-notes "${options[@]}"
+          fi

@@ -193,6 +193,17 @@ launchers then offer it as an update. The first build takes 20 to 60 minutes. Th
 when it has been built in `D:\LibForge-RE\LibForge` (its `build_forgetool.bat`), Onyx into `onyx\`. Build logs:
 `_build\build_all.log`, `_build\build.log` and `_build\launcher\launcher_build.log`.
 
+**Linux.** `_build/build_linux_portable.sh` (needs Docker) builds the Linux version, and
+`_build/package_linux.sh <version>` packages it in `Releases/`. GitHub does both and publishes the release when a
+version tag is pushed, and at no other time (`.github/workflows/linux-release.yml`):
+
+```
+git tag v1.0.6
+git push origin v1.0.6
+```
+
+A tag such as `v1.0.6-beta.1` makes a pre-release. Tag a commit that has the workflow file.
+
 | Folder | What's in it |
 |---|---|
 | `_build\patches\` | This project's changes to shadPS4: fixes, the installer and the native runtime |

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds RB4 (the game's executable) on Linux: the fork at its release commit, this project's
 # patches (patches/*.patch), then the RB4Native target with clang; then the launcher
-# ("Rock Band 4 Launcher", launcher/). The Linux side of build_all.ps1's steps 2 to 4; the
-# package is not made here yet.
+# ("Rock Band 4 Launcher", launcher/). The Linux side of build_all.ps1's steps 2 to 4;
+# package_linux.sh makes the package.
 #
 # Needs: git, cmake, ninja, clang/clang++, and the development packages of X11, Wayland, ALSA,
 # PulseAudio and udev (Ubuntu: libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxext-dev
