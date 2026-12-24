@@ -84,8 +84,15 @@ inline constexpr int kFrameHeight = GAME_FRAME_HEIGHT;
 // --- Updates: the project's GitHub releases (updater.h): each release's zip (the build folder build_all.bat makes, its
 // top folder left out), tagged "v0.1.3" and so on as res/version.h ---
 
+#ifdef _WIN32
 inline constexpr const char* kReleasesApi = "https://api.github.com/repos/Jacxpearce/Rock-Band-4-PC/releases";
 inline constexpr const char* kReleasesPage = "https://github.com/Jacxpearce/Rock-Band-4-PC/releases";
+#else
+// The Linux builds are the fork's releases (.github/workflows/linux-release.yml), of the archive below.
+inline constexpr const char* kReleasesApi = "https://api.github.com/repos/carlallen/Rock-Band-4-PC/releases";
+inline constexpr const char* kReleasesPage = "https://github.com/carlallen/Rock-Band-4-PC/releases";
+inline constexpr const char* kLinuxArchive = "-linux-x86_64.tar.gz";  // its name's end (package_linux.sh)
+#endif
 
 // --- Graphics ---
 

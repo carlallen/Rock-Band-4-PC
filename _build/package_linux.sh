@@ -5,6 +5,7 @@
 # The release workflow (.github/workflows/linux-release.yml) runs both, the version being the tag's.
 #
 # A tar.gz, not a zip: it keeps the programs executable, and Windows launchers only take a release's zip as an update.
+# Linux launchers update from it, by its name's end (launcher/launcher/game.h, kLinuxArchive).
 # No part of Rock Band 4 is in it.
 
 set -euo pipefail

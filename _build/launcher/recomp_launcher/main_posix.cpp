@@ -14,6 +14,10 @@
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlgpu3.h>
 
+#include <linux/close_range.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <clocale>
 #include <csignal>
 #include <algorithm>
@@ -24,6 +28,7 @@
 #include <initializer_list>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "app.h"
 #include "controllers.h"
@@ -540,6 +545,24 @@ int main(int argc, char** argv) {
   launcher::Log("closing: ImGui and SDL GPU done");
   SDL_DestroyWindow(window);
   SDL_Quit();
+  // After an update: the new launcher in place of this one, in the same process, so that Steam still sees the program
+  // it started running. By the folder's path: /proc/self/exe is the replaced (deleted) file.
+  if (app.result() == App::Result::kRestart) {
+    const std::filesystem::path next = exe_dir / launcher::game::kLauncherExecutable;
+    std::vector<std::string> arguments =
+        posix::SplitArguments(ArgumentsWithout({L"--launcher_updated_from", L"--launcher_first_run"}));
+    if (std::string from = app.UpdatedFromArgument(); !from.empty()) arguments.push_back(from);
+    arguments.insert(arguments.begin(), next.string());
+    std::vector<char*> next_argv;
+    for (std::string& argument : arguments) next_argv.push_back(argument.data());
+    next_argv.push_back(nullptr);
+    launcher::Log("starting %s", next.string().c_str());
+    // What this one has open (its log, the devices) is not the new one's.
+    close_range(3, ~0U, CLOSE_RANGE_CLOEXEC);
+    execv(next.c_str(), next_argv.data());
+    ShowError((next.string() + ": " + posix::ErrorText(errno)).c_str());
+    return 1;
+  }
   launcher::Log("closed");
   return 0;
 }

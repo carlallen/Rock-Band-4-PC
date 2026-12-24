@@ -15,6 +15,9 @@
 //   controller mappings a player may edit) is put in place only when there is none, and never deleted.
 // - Then the launcher starts its new self (main.cpp; the launcher's own program when there is one). The next start
 //   deletes what is left (CleanUpAfterUpdate).
+// - On Linux the archive is the release's tar.gz (game.h: kLinuxArchive), extracted with the system's tar, which keeps
+//   the programs executable; a release without one is not listed. A running program's file can be renamed and deleted
+//   there, so nothing is left for the next start.
 // Nothing here is specific to a game besides game.h's names.
 
 #pragma once

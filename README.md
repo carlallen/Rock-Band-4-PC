@@ -202,7 +202,9 @@ git tag v1.0.6
 git push origin v1.0.6
 ```
 
-A tag such as `v1.0.6-beta.1` makes a pre-release. Tag a commit that has the workflow file.
+A tag such as `v1.0.6-beta.1` makes a pre-release. Tag a commit that has the workflow file. The Linux launcher updates
+itself from this fork's releases that have the `-linux-x86_64.tar.gz` archive; pre-releases only for players who turn
+beta versions on.
 
 | Folder | What's in it |
 |---|---|

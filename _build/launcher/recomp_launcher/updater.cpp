@@ -10,6 +10,8 @@
 #include <bcrypt.h>
 #else
 #include "posix.h"
+
+#include <cerrno>
 #endif
 
 #include <algorithm>
@@ -28,6 +30,15 @@ namespace launcher {
 namespace {
 
 using json = nlohmann::json;
+
+#ifndef _WIN32
+// The Win32 calls Update::Run moves files with. All its moves are inside the launcher's folder (one file system).
+using DWORD = unsigned;
+constexpr DWORD MOVEFILE_REPLACE_EXISTING = 1, MOVEFILE_COPY_ALLOWED = 2;
+constexpr DWORD ERROR_SHARING_VIOLATION = ETXTBSY, ERROR_ACCESS_DENIED = EBUSY, ERROR_LOCK_VIOLATION = EBUSY;
+bool MoveFileExW(const char* from, const char* to, DWORD) { return posix::Replace(from, to); }
+DWORD GetLastError() { return DWORD(errno); }
+#endif
 
 // The files an update replaced but could not delete (in use), for the next start (CleanUpAfterUpdate).
 constexpr const wchar_t* kLeftovers = L"update-leftovers.txt";
@@ -257,8 +268,12 @@ UpdateCheck CheckForUpdates(const std::string& url) {
       // The zip (the Windows one if there are several), and its .sha256 if published.
       for (const json& asset : *assets) {
         std::string name = String(asset, "name");
+#ifdef _WIN32
         if (!EndsWith(name, ".zip")) continue;
         if (!release.asset_name.empty() && name.find("windows") == std::string::npos) continue;
+#else
+        if (!EndsWith(name, game::kLinuxArchive)) continue;
+#endif
         release.asset_name = name;
         release.asset_url = String(asset, "browser_download_url");
         release.asset_size = asset.value("size", uint64_t(0));
@@ -271,6 +286,9 @@ UpdateCheck CheckForUpdates(const std::string& url) {
         }
       }
     }
+#ifndef _WIN32
+    if (release.asset_url.empty()) continue;  // no Linux archive (yet): nothing to offer
+#endif
     check.releases.push_back(std::move(release));
   }
   std::sort(check.releases.begin(), check.releases.end(),
@@ -319,12 +337,6 @@ void Update::Set(State state) {
 }
 
 void Update::Run(Release release, std::filesystem::path exe_dir) {
-#ifndef _WIN32
-  // The releases are Windows builds: the Linux build is updated by building it again (tools/build-linux.sh).
-  (void)release;
-  (void)exe_dir;
-  Fail("updates are not available in the Linux build");
-#else
   std::error_code ec;
   std::filesystem::path folder = exe_dir / L"update";
   std::filesystem::path staging = folder / L"files";
@@ -382,6 +394,44 @@ void Update::Run(Release release, std::filesystem::path exe_dir) {
 
   // Extracted into update\files, without the archive's top folder.
   Set(State::kInstalling);
+  std::vector<std::string> files;
+#ifndef _WIN32
+  posix::Child tar;
+  posix::Child::Options tar_options;
+  tar_options.quiet = true;
+  if (!tar.Start("/usr/bin/tar", {"-xzf", archive_path.string(), "-C", staging.string(), "--strip-components=1",
+                                  "--no-same-owner"}, tar_options, &error)) {
+    Fail("tar: " + error);
+    clean();
+    return;
+  }
+  tar.Wait(-1);
+  if (tar.ExitCode() != 0) {
+    Fail("tar ended with " + std::to_string(tar.ExitCode()));
+    clean();
+    return;
+  }
+  std::filesystem::recursive_directory_iterator extracted(staging, ec), end;
+  for (; !ec && extracted != end; extracted.increment(ec)) {
+    std::error_code status_error;
+    const std::filesystem::file_status status = extracted->symlink_status(status_error);
+    if (std::filesystem::is_directory(status)) continue;
+    std::string relative = Utf8(extracted->path().lexically_relative(staging));
+    if (!std::filesystem::is_regular_file(status) || !SafeRelative(relative)) {
+      Fail("unsafe path in the archive: " + relative);
+      clean();
+      return;
+    }
+    if (Kept(relative)) continue;
+    if (PlayersOwn(relative) && std::filesystem::exists(exe_dir / FromUtf8(relative), status_error)) continue;
+    files.push_back(relative);
+  }
+  if (ec) {
+    Fail("cannot read " + Utf8(staging) + ": " + ec.message());
+    clean();
+    return;
+  }
+#else
   zip::Archive archive;
   if (!archive.Open(archive_path, &error)) {
     Fail(error);
@@ -408,7 +458,6 @@ void Update::Run(Release release, std::filesystem::path exe_dir) {
       }
     }
   }
-  std::vector<std::string> files;
   std::vector<uint8_t> data;
   for (const zip::Entry& entry : archive.entries()) {
     if (entry.directory()) continue;
@@ -436,6 +485,7 @@ void Update::Run(Release release, std::filesystem::path exe_dir) {
     }
     files.push_back(relative);
   }
+#endif
   auto has = [&](const char* name) { return std::find(files.begin(), files.end(), name) != files.end(); };
   // The launcher's own program may not be there (GXNova inside the game's, gxnova.h). Launchers before GXNova ask for it
   // too: a game they were in ships it still.
@@ -541,7 +591,6 @@ void Update::Run(Release release, std::filesystem::path exe_dir) {
   }
   clean();
   Set(State::kDone);
-#endif
 }
 
 void CleanUpAfterUpdate(const std::filesystem::path& exe_dir) {

@@ -23,8 +23,14 @@ First run
 Retail packages cannot be installed: make fake packages of your copy first. This folder contains no game files, and
 no code of the game.
 
-Not in the Linux version yet: online play, converting custom songs (songs already converted work), and updating from
-the launcher. To update, extract a newer release over this folder.
+Updates
+-------
+The launcher looks for a new version when it opens (Settings > Updates turns that off) and installs it when you choose
+to, keeping your game, add-ons, saves and settings. They come from https://github.com/carlallen/Rock-Band-4-PC/releases
+and need curl and tar, which nearly every distribution has. Version 1.0.9-beta.1 cannot update itself: extract a newer
+release over its folder.
+
+Not in the Linux version yet: online play, and converting custom songs (songs already converted work).
 
 Licenses and source
 -------------------
