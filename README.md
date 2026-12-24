@@ -20,8 +20,6 @@
 > - **You need** a 64-bit distribution with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36, SteamOS 3 and
 >   later) and a graphics driver with Vulkan.
 > - **Updates** come from this fork's releases, in the launcher.
-> - **Converting Clone Hero songs** also needs `libpangoxft-1.0.so.0` (Ubuntu and Debian: `libpangoxft-1.0-0`), which
->   many desktops have.
 > - **Not on Linux yet:** online play.
 >
 > For Windows, use the [original project's releases](https://github.com/Jacxpearce/Rock-Band-4-PC/releases).

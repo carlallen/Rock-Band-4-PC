@@ -11,8 +11,7 @@ Rock Band 4 (PlayStation 4, USA, CUSA02084, update 2.21) on Linux, from your own
   licenses/, LICENSE.txt
 
 Needs a 64-bit PC, glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36, SteamOS 3 and later) and a graphics
-driver with Vulkan. Converting Clone Hero songs also needs Pango with Xft (libpangoxft-1.0.so.0; Ubuntu and Debian:
-libpangoxft-1.0-0), which many desktops have.
+driver with Vulkan.
 
 First run
 ---------
