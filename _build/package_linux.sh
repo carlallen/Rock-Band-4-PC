@@ -37,7 +37,7 @@ out="$releases/$name"
 rm -rf "$out" "$out.tar.gz"
 mkdir -p "$out/licenses"
 install -m 755 "$built/RB4" "$built/Rock Band 4 Launcher" "$out/"
-cp -r "$built/fonts" "$built/native_shaders" "$out/"
+cp -r "$built/fonts" "$built/logos" "$built/native_shaders" "$out/"
 # The song converters (build_convert_tools_linux.sh); no package without them.
 for tool in forgetool/ForgeTool onyx/usr/bin/onyx; do
     [ -x "$built/$tool" ] || { echo "$built/$tool is missing: see the build's log" >&2; exit 1; }

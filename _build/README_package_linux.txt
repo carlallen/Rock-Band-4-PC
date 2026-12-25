@@ -6,6 +6,7 @@ Rock Band 4 (PlayStation 4, USA, CUSA02084, update 2.21) on Linux, from your own
   Rock Band 4 Launcher   start here: options, and on the first run the game's install
   RB4                    Rock Band 4: the game's own code run natively, with the PS4 system and GPU layer
   fonts/                 the fonts of the game's quit prompt
+  logos/                 the logos the game shows on its title screen and in its main menu
   native_shaders/        the shader headers the game's materials are compiled against
   forgetool/, onyx/      what converts custom songs, for the launcher's DLC tab
   licenses/, LICENSE.txt

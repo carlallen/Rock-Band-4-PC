@@ -2,7 +2,7 @@
 # Builds RB4 and its launcher for most Linux distributions: build_linux.sh in a container of
 # Ubuntu 22.04 (linux-portable/Dockerfile), the C++ runtime linked in, so they need glibc 2.35 or
 # later and nothing newer than what any desktop has. Needs Docker (or Podman as docker).
-# Output: build-linux-portable/ (RB4, "Rock Band 4 Launcher", fonts/, native_shaders/, forgetool/,
+# Output: build-linux-portable/ (RB4, "Rock Band 4 Launcher", fonts/, logos/, native_shaders/, forgetool/,
 # onyx/).
 # Log: build-linux-portable.log. ccache-linux/ keeps what was compiled, for the next build (build_linux.sh).
 #
