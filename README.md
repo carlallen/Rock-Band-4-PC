@@ -24,7 +24,7 @@
 >
 > For Windows, use the [original project's releases](https://github.com/Jacxpearce/Rock-Band-4-PC/releases).
 
-**Latest version: 1.0.9**
+**Latest version: 1.1.8**
 
 > [!IMPORTANT]
 > **The game is not included.** This project and its releases contain no game code, data, art or keys. You need your
