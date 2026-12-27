@@ -11,7 +11,7 @@ The runtime's system calls go through platform.h (threads' ids and names, the ex
  src/rb4native/host/discord_presence.cpp | 166 ++++++++++-
  src/rb4native/host/guitar_timing.cpp    |   5 +-
  src/rb4native/host/imports.cpp          |  11 +-
- src/rb4native/host/lib_audio.cpp        |  10 +
+ src/rb4native/host/lib_audio.cpp        |  17 +-
  src/rb4native/host/lib_files.cpp        | 170 +++++++++++-
  src/rb4native/host/lib_kernel.cpp       |  12 +-
  src/rb4native/host/lib_pthread.cpp      | 209 ++++++++++++--
@@ -28,7 +28,7 @@ The runtime's system calls go through platform.h (threads' ids and names, the ex
  src/rb4native/host/search_typing.cpp    |   8 +-
  src/rb4native/host/song_sources.cpp     |  35 ++-
  src/rb4native/host/visuals.cpp          |  16 +-
- 23 files changed, 1189 insertions(+), 205 deletions(-)
+ 23 files changed, 1195 insertions(+), 206 deletions(-)
  create mode 100644 src/rb4native/host/platform.cpp
  create mode 100644 src/rb4native/host/platform.h
 
@@ -483,7 +483,7 @@ index c9bdeced..df96bcac 100644
          }
          return block;
 diff --git a/src/rb4native/host/lib_audio.cpp b/src/rb4native/host/lib_audio.cpp
-index 0b6e49de..28c33a5c 100644
+index 0b6e49de..127fa0b8 100644
 --- a/src/rb4native/host/lib_audio.cpp
 +++ b/src/rb4native/host/lib_audio.cpp
 @@ -26,8 +26,10 @@
@@ -529,6 +529,20 @@ index 0b6e49de..28c33a5c 100644
      g_initialized = true;
      return 0;
  }
+@@ -305,7 +315,12 @@ SYSV s32 sceAudioOutOpen(s32 user, s32 type, s32 index, u32 length, u32 rate, u3
+             port->format.channels, port->format.is_float ? "float" : "16-bit");
+         return handle;
+     }
+-    const SDL_AudioSpec spec{SDL_AUDIO_F32, 2, 48000};
++    SDL_AudioSpec spec{SDL_AUDIO_F32, 2, 48000};
++#ifndef _WIN32
++    // Windows opens a device with its own channels whatever is asked for; the sound servers here with those asked for.
++    SDL_AudioSpec own{};
++    if (SDL_GetAudioDeviceFormat(ChosenDevice(), &own, nullptr) && own.channels > 2) spec.channels = own.channels;
++#endif
+     if (!g_spare_streams.empty()) {
+         port->stream = g_spare_streams.back();
+         g_spare_streams.pop_back();
 diff --git a/src/rb4native/host/lib_files.cpp b/src/rb4native/host/lib_files.cpp
 index 4b0bc888..7b490b58 100644
 --- a/src/rb4native/host/lib_files.cpp
