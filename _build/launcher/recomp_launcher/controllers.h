@@ -36,6 +36,9 @@ void NavigateWith(SDL_JoystickID id);
 // As the SDK's guitar_ps3_protocol (recomp change 71, thirdparty/rexglue-sdk/src/input/sdl/sdl_input_driver.cpp),
 // repeated here: its yellow and blue swapped back in SDL's mapping, and its bar at rest at the middle of its axis.
 bool IsPs3Guitar(SDL_JoystickID id);
+// A PS3 or Wii Rock Band guitar: 12BA:0200, 1BAD:0004, 1BAD:3010. Its tilt is a button, SDL's right shoulder, and its
+// effects switch the right stick's Y (RB4.exe's input/hid_instrument.cpp).
+bool IsPs3RockBandGuitar(SDL_JoystickID id);
 inline constexpr int kPs3GuitarWhammyRest = 128;
 inline constexpr int kPs3GuitarWhammyFull = 32767;
 
@@ -85,6 +88,10 @@ int XboxOneGuitarTilt(SDL_JoystickID id);
 // The SDK's default for that tilt (kGipGuitarTilt): from 0 level to 0xD0 tilted.
 inline constexpr int kXboxOneGuitarTiltRest = 0x00;
 inline constexpr int kXboxOneGuitarTiltFull = 0xD0;
+
+// What SDL takes a controller for; Rock Band 4's own PS4 guitars are guitars over Bluetooth too, where they do not
+// answer SDL.
+SDL_JoystickType KindOf(SDL_JoystickID id);
 
 // A PS4 or PS5 Rock Band guitar SDL reads through its PlayStation drivers, as the SDK's IsPlayStationRockBandGuitar
 // judges it (GHWoRRecomp issue #23): its tilt is the accelerometer's X (its report's byte over 255 times g; SDL also

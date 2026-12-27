@@ -373,7 +373,8 @@ class App {
   int controls_hints_ = 0;
   ImGuiID editing_at_start_ = 0;  // ui::EditingRowId() as the frame began (B ends a row's change)
   // A controller's control, or a control of the song, waiting for a button: from now, for kListenTimeout.
-  void StartPadListen(SDL_JoystickID id, int control);
+  // `song`: for its layout in a song (Rock Band 4's controllers playing guitar), apart from the menus'.
+  void StartPadListen(SDL_JoystickID id, int control, bool song = false);
   // `set`: Guitar Hero III's layout's buttons (0), strummed as a guitar (1), a drum kit's (2).
   void StartSongListen(SDL_JoystickID id, int action, int slot, int set = 0);
   int song_listen_set_ = 0;
@@ -546,6 +547,7 @@ class App {
   bool keyboard_selected_ = false;      // the keyboard was picked instead
   SDL_GamepadType pad_type_ = SDL_GAMEPAD_TYPE_UNKNOWN;  // the chosen controller's type
   int pad_listen_ = -1;  // the control waiting for a button, or -1
+  bool pad_listen_song_ = false;  // that control in a song
   SDL_JoystickID pad_listen_id_ = 0;  // the controller it waits on
   // Each trigger (left, right) was released when the wait began: only then can it be the button pressed.
   std::array<bool, 2> pad_trigger_free_{};

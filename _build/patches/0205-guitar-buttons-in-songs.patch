@@ -1,0 +1,242 @@
+From ee91d49941b023a69f0fa346be362c952ad8a643 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 16:50:57 -0500
+Subject: [PATCH] A controller playing guitar: its own buttons in songs, from
+ the launcher's In a song rows
+
+---
+ src/rb4/controller_remap.cpp   | 63 ++++++++++++++++++++++++----------
+ src/rb4/controller_remap.h     |  5 ++-
+ src/rb4/launcher_mode.cpp      |  3 +-
+ src/rb4native/host/lib_pad.cpp |  5 +++
+ 4 files changed, 56 insertions(+), 20 deletions(-)
+
+diff --git a/src/rb4/controller_remap.cpp b/src/rb4/controller_remap.cpp
+index 57b204c9..c8c18c55 100644
+--- a/src/rb4/controller_remap.cpp
++++ b/src/rb4/controller_remap.cpp
+@@ -175,6 +175,16 @@ void ApplyEntries(std::string_view entries, Sources& sources) {
+ 
+ bool SameController(SDL_Gamepad* gamepad, std::string_view key);
+ 
++// The controller's own section of `text`.
++void ApplyDeviceSection(std::string_view text, SDL_Gamepad* gamepad, Sources& sources) {
++    ForEachPiece(text, ';', [&](std::string_view section) {
++        const size_t colon = section.rfind(':');
++        if (colon != std::string_view::npos && SameController(gamepad, Trim(section.substr(0, colon)))) {
++            ApplyEntries(section.substr(colon + 1), sources);
++        }
++    });
++}
++
+ // The standard layout, then gamepad_remap's "*" sections, then its sections of `type`, then the
+ // controller's own section of gamepad_device_remap.
+ Sources DeviceSources(std::string_view text, std::string_view device_text, std::string_view type,
+@@ -190,12 +200,7 @@ Sources DeviceSources(std::string_view text, std::string_view device_text, std::
+             ApplyEntries(section.substr(section.find(':') + 1), sources);
+         });
+     }
+-    ForEachPiece(device_text, ';', [&](std::string_view section) {
+-        const size_t colon = section.rfind(':');
+-        if (colon != std::string_view::npos && SameController(gamepad, Trim(section.substr(0, colon)))) {
+-            ApplyEntries(section.substr(colon + 1), sources);
+-        }
+-    });
++    ApplyDeviceSection(device_text, gamepad, sources);
+     return sources;
+ }
+ 
+@@ -269,15 +274,25 @@ struct Device {
+     Sources sources = kDefaultSources;
+     std::array<u64, 3> cymbals{}; // yellow, blue, green
+     u64 held_back = 0;            // the cymbals' inputs while a song is played
++    Sources song_sources = kDefaultSources; // playing guitar in a song
++    bool in_song = false;
++    bool song_custom = false; // song_sources differs from the menus' layout
+     bool custom = false; // its layout differs from the standard one
+     Calibration whammy;
+     Calibration tilt;
+     std::array<bool, kControls> pressed{}; // the controls' states as last sent to the game
+     std::array<int, 2> triggers{};         // the triggers' values as last sent
++
++    const Sources& Now() const {
++        return in_song ? song_sources : sources;
++    }
++    bool Mapped() const {
++        return custom || held_back || (in_song && song_custom);
++    }
+ };
+ 
+ std::mutex g_mutex;
+-std::string g_remap, g_device_remap, g_whammy, g_tilt, g_cymbals;
++std::string g_remap, g_device_remap, g_whammy, g_tilt, g_cymbals, g_song;
+ std::unordered_map<SDL_JoystickID, Device> g_devices;
+ 
+ std::string GuidOf(SDL_Gamepad* gamepad) {
+@@ -332,9 +347,15 @@ Device& DeviceOf(SDL_Gamepad* gamepad) {
+     const char* type = SDL_GetGamepadStringForType(SDL_GetGamepadType(gamepad));
+     device.sources = DeviceSources(g_remap, g_device_remap, type ? type : "standard", gamepad);
+     device.custom = device.sources != kDefaultSources;
++    device.song_sources = device.sources;
++    ApplyDeviceSection(g_song, gamepad, device.song_sources);
++    device.song_custom = device.song_sources != device.sources;
+     device.whammy = CalibrationOf(g_whammy, gamepad);
+     device.tilt = CalibrationOf(g_tilt, gamepad);
+     device.cymbals = CymbalsOf(g_cymbals, gamepad);
++    if (device.song_custom) {
++        LOG_INFO(Input, "rb4: controller {} has a layout of its own in songs", key);
++    }
+     if (device.custom || device.whammy.axis >= 0 || device.tilt.axis >= 0 || device.tilt.off) {
+         LOG_INFO(Input, "rb4: controller {} ({}) uses the launcher's layout{}{}", key,
+                  type ? type : "standard", device.whammy.axis >= 0 ? ", whammy calibrated" : "",
+@@ -362,19 +383,19 @@ bool InputPressed(SDL_Gamepad* gamepad, int input) {
+     return SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(input));
+ }
+ 
+-bool ControlPressed(SDL_Gamepad* gamepad, const Device& device, int control) {
++bool ControlPressed(SDL_Gamepad* gamepad, const Device& device, const Sources& sources, int control) {
+     for (int input = 0; input < 64; ++input) {
+-        if ((device.sources[control] & ~device.held_back & Bit(input)) && InputPressed(gamepad, input)) {
++        if ((sources[control] & ~device.held_back & Bit(input)) && InputPressed(gamepad, input)) {
+             return true;
+         }
+     }
+     return false;
+ }
+ 
+-int TriggerValue(SDL_Gamepad* gamepad, const Device& device, int control) {
++int TriggerValue(SDL_Gamepad* gamepad, const Device& device, const Sources& sources, int control) {
+     int value = 0;
+     for (int input = 0; input < 64; ++input) {
+-        if (!(device.sources[control] & ~device.held_back & Bit(input))) {
++        if (!(sources[control] & ~device.held_back & Bit(input))) {
+             continue;
+         }
+         if (input == kInputLeftTrigger || input == kInputRightTrigger) {
+@@ -410,13 +431,14 @@ std::optional<u8> Calibrated(SDL_Gamepad* gamepad, const Calibration& c, double
+ } // namespace
+ 
+ void SetOptions(std::string remap, std::string device_remap, std::string whammy,
+-                std::string tilt, std::string cymbals) {
++                std::string tilt, std::string cymbals, std::string song) {
+     std::scoped_lock lock{g_mutex};
+     g_remap = std::move(remap);
+     g_device_remap = std::move(device_remap);
+     g_whammy = std::move(whammy);
+     g_tilt = std::move(tilt);
+     g_cymbals = std::move(cymbals);
++    g_song = std::move(song);
+     g_devices.clear();
+ }
+ 
+@@ -437,20 +459,20 @@ bool Button(SDL_Gamepad* gamepad, SDL_GamepadButton target) {
+     std::scoped_lock lock{g_mutex};
+     const int control = ControlOfButton(target);
+     const Device& device = DeviceOf(gamepad);
+-    if (control < 0 || !(device.custom || device.held_back)) {
++    if (control < 0 || !device.Mapped()) {
+         return SDL_GetGamepadButton(gamepad, target);
+     }
+-    return ControlPressed(gamepad, device, control);
++    return ControlPressed(gamepad, device, device.Now(), control);
+ }
+ 
+ int Axis(SDL_Gamepad* gamepad, SDL_GamepadAxis target) {
+     std::scoped_lock lock{g_mutex};
+     const Device& device = DeviceOf(gamepad);
+-    if (!(device.custom || device.held_back) ||
++    if (!device.Mapped() ||
+         (target != SDL_GAMEPAD_AXIS_LEFT_TRIGGER && target != SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) {
+         return SDL_GetGamepadAxis(gamepad, target);
+     }
+-    return TriggerValue(gamepad, device, target == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? kLT : kRT);
++    return TriggerValue(gamepad, device, device.Now(), target == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? kLT : kRT);
+ }
+ 
+ std::optional<u8> Whammy(SDL_Gamepad* gamepad) {
+@@ -468,6 +490,11 @@ bool TiltOff(SDL_Gamepad* gamepad) {
+     return DeviceOf(gamepad).tilt.off;
+ }
+ 
++void SetInSong(SDL_Gamepad* gamepad, bool playing) {
++    std::scoped_lock lock{g_mutex};
++    DeviceOf(gamepad).in_song = playing;
++}
++
+ u8 Cymbals(SDL_Gamepad* gamepad, bool playing) {
+     std::scoped_lock lock{g_mutex};
+     Device& device = DeviceOf(gamepad);
+@@ -518,7 +545,7 @@ bool RewriteEvent(const SDL_Event& event, std::vector<SDL_Event>& out) {
+     // Every control again from the controller's state: an event for each that changed.
+     for (int c = 0; c < kControls; ++c) {
+         if (c == kLT || c == kRT) {
+-            const int value = TriggerValue(gamepad, device, c);
++            const int value = TriggerValue(gamepad, device, device.sources, c);
+             int& sent = device.triggers[c == kLT ? 0 : 1];
+             if (value != sent) {
+                 sent = value;
+@@ -532,7 +559,7 @@ bool RewriteEvent(const SDL_Event& event, std::vector<SDL_Event>& out) {
+             }
+             continue;
+         }
+-        const bool pressed = ControlPressed(gamepad, device, c);
++        const bool pressed = ControlPressed(gamepad, device, device.sources, c);
+         if (pressed != device.pressed[c]) {
+             device.pressed[c] = pressed;
+             SDL_Event e{};
+diff --git a/src/rb4/controller_remap.h b/src/rb4/controller_remap.h
+index f1824d91..827830d7 100644
+--- a/src/rb4/controller_remap.h
++++ b/src/rb4/controller_remap.h
+@@ -26,7 +26,7 @@
+ namespace Rb4::Remap {
+ 
+ void SetOptions(std::string remap, std::string device_remap, std::string whammy,
+-                std::string tilt, std::string cymbals = {});
++                std::string tilt, std::string cymbals = {}, std::string song = {});
+ 
+ // The control `target` (the standard Xbox-style button) as the controller's layout presses it.
+ bool Button(SDL_Gamepad* gamepad, SDL_GamepadButton target);
+@@ -43,6 +43,9 @@ bool IsLoneController(SDL_JoystickID id, int connected);
+ // are pressed: 1 yellow, 2 blue, 4 green. While `playing` those buttons are only that: Button and Axis
+ // do not see them.
+ u8 Cymbals(SDL_Gamepad* gamepad, bool playing);
++// While `playing` a guitar in a song, Button and Axis read the controller's layout for songs
++// (gamepad_strum_song_binds, gamepad_device_remap's format: what differs from the menus').
++void SetInSong(SDL_Gamepad* gamepad, bool playing);
+ // A trigger (`target` LEFT_TRIGGER or RIGHT_TRIGGER) as the layout presses it; other axes as they are.
+ int Axis(SDL_Gamepad* gamepad, SDL_GamepadAxis target);
+ 
+diff --git a/src/rb4/launcher_mode.cpp b/src/rb4/launcher_mode.cpp
+index 689aff27..27a9dff9 100644
+--- a/src/rb4/launcher_mode.cpp
++++ b/src/rb4/launcher_mode.cpp
+@@ -600,7 +600,8 @@ void ApplyLauncherOptions() {
+         };
+         Rb4::Remap::SetOptions(text("gamepad_remap"), text("gamepad_device_remap"),
+                                text("gamepad_whammy_calibration"),
+-                               text("gamepad_tilt_calibration"), text("gamepad_drum_song_binds"));
++                               text("gamepad_tilt_calibration"), text("gamepad_drum_song_binds"),
++                               text("gamepad_strum_song_binds"));
+     }
+     // Settings > General > Guitar effects switch: the five positions of a Rock Band guitar's switch, in the
+     // game's order (its fx_switch: 4 is no effect), or the guitar's own.
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index cca917b7..21032fca 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -722,6 +722,11 @@ void ReadController(int player, OrbisPadData& data) {
+     // The cymbals' own buttons (the launcher's Controls), while a drummer plays.
+     const bool drums = Input::Instruments::GetDeviceClass(player) == OrbisPadDeviceClass::Drum;
+     const u8 cymbals = pad ? Rb4::Remap::Cymbals(pad, drums && !InMenus()) : 0;
++    // A guitarist's own buttons in a song.
++    if (pad) {
++        Rb4::Remap::SetInSong(pad, Input::Instruments::GetDeviceClass(player) == OrbisPadDeviceClass::Guitar &&
++                                       !InMenus());
++    }
+     if (pad) {
+         auto button = [pad](SDL_GamepadButton b) { return Rb4::Remap::Button(pad, b); };
+         u32 b = 0;
+-- 
+2.43.0
+

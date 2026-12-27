@@ -1,0 +1,50 @@
+From 4a7d5aba8d9ae77bf43d004186403e69ed365297 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 16:56:20 -0500
+Subject: [PATCH] The game's audio threads go before others; gaps in the sound
+ are logged
+
+---
+ src/rb4native/host/lib_audio.cpp   | 9 +++++++++
+ src/rb4native/host/lib_pthread.cpp | 5 +++--
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/src/rb4native/host/lib_audio.cpp b/src/rb4native/host/lib_audio.cpp
+index 8722c0fa..6f8926a6 100644
+--- a/src/rb4native/host/lib_audio.cpp
++++ b/src/rb4native/host/lib_audio.cpp
+@@ -196,6 +196,15 @@ void Queue(Port& port, const void* data) {
+         ExclusiveQueue().Put(port.source, port.stereo.data(), port.frames);
+         return;
+     }
++    // Nothing left of the last buffer: a gap in the sound. Logged with how long the game took.
++    if (port.last_output_time && SDL_GetAudioStreamQueued(port.stream) == 0) {
++        static std::atomic<int> gaps{0};
++        const u64 since = NowMicroseconds() - port.last_output_time;
++        const int n = ++gaps;
++        if (n <= 100 && since < 1000000) {
++            Log("audio: a gap in the sound (%d): %.1f ms since the last buffer (type %d)", n, double(since) / 1000.0, port.type);
++        }
++    }
+     SDL_PutAudioStreamData(port.stream, port.stereo.data(), int(port.stereo.size() * sizeof(float)));
+     port.last_output_time = NowMicroseconds();
+ }
+diff --git a/src/rb4native/host/lib_pthread.cpp b/src/rb4native/host/lib_pthread.cpp
+index 236f25a7..a96b90c5 100644
+--- a/src/rb4native/host/lib_pthread.cpp
++++ b/src/rb4native/host/lib_pthread.cpp
+@@ -176,8 +176,9 @@ SYSV s32 scePthreadCreate(Thread** out, ThreadAttr** attr, ThreadEntry entry, vo
+         std::wstring wide(thread->name.begin(), thread->name.end());
+         SetThreadDescription(thread->handle, wide.c_str());
+     }
+-    // Low latency audio: the game's mixer has 5 ms for each block, so its two threads go before others.
+-    if (LowLatencyAudio() && (thread->name == "FMOD mixer thread" || thread->name == "FMOD AudioOut thread")) {
++    // The game's mixer has 11 ms for each block (5 with low latency audio), so its two threads go before others: a busy
++    // PC made the sound stutter.
++    if ((thread->name == "FMOD mixer thread" || thread->name == "FMOD AudioOut thread")) {
+         SetThreadPriority(thread->handle, THREAD_PRIORITY_TIME_CRITICAL);
+     }
+     *out = thread;
+-- 
+2.43.0
+

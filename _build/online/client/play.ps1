@@ -21,7 +21,9 @@ $GameHosts = 'rb-rivals-prod-p16.hmxservices.com', 'rb-rivals-dev.hmxservices.co
 # Run by the launcher, without a window: what is said goes to its Online tab, what is asked gets a box of its own, and
 # its Stop button makes this file.
 $Hidden = $env:RB4_ONLINE_HIDDEN -eq '1'
-$StopFile = Join-Path $Game 'userdata\online\stop'
+$Online = Join-Path $Game 'userdata\online' # up to 1.2.6, and until the launcher has moved it
+if (-not (Test-Path -LiteralPath $Online)) { $Online = Join-Path $Game 'user\online' }
+$StopFile = Join-Path $Online 'stop'
 if ($Hidden) { . (Join-Path $PSScriptRoot 'ask.ps1') }
 # Before the game runs: stopped, or the launcher closed, which leaves nobody to see this wait.
 function Test-Stop {
@@ -170,7 +172,7 @@ Write-Host "Starting Rock Band 4 as $($player.online_id). This can take a minute
 $env:RB4_USER_DIR = $user # RB4.exe takes this folder in place of its own user\
 $process = Start-Process -FilePath $exe -WorkingDirectory $Game -PassThru
 if ($process.WaitForExit(20000)) {
-    Stop-With "The game closed again. Its logs are in $(Join-Path $Folder 'logs')."
+    Stop-With "The game closed again. Its logs are in $(Join-Path $Game 'logs')."
 }
 if ($Hidden) {
     # Everything ends with the game. Stopped before that, the game stays open, without its connection.

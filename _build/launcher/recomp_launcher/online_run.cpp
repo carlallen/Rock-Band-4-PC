@@ -14,12 +14,15 @@ bool OnlineRun::Start(const std::filesystem::path& exe_dir, const wchar_t* scrip
 #ifdef _WIN32
   if (Running()) return false;
   log_ = exe_dir / L"logs" / L"online.log";
-  stop_file_ = exe_dir / L"userdata" / L"online" / L"stop";
-  ready_file_ = exe_dir / L"userdata" / L"online" / L"ready";
+  // As online\server\config.mjs has it: userdata\ only while it could not be moved into user\ (dlc.cpp, OneUserFolder).
+  std::error_code ec;
+  const bool old = std::filesystem::is_directory(exe_dir / L"userdata" / L"online", ec);
+  const std::filesystem::path data = exe_dir / (old ? L"userdata" : L"user") / L"online";
+  stop_file_ = data / L"stop";
+  ready_file_ = data / L"ready";
   lines_.clear();
   stopping_ = false;
   read_at_ = {};
-  std::error_code ec;
   std::filesystem::create_directories(log_.parent_path(), ec);
   std::filesystem::create_directories(stop_file_.parent_path(), ec);
   std::filesystem::remove(stop_file_, ec);

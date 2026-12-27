@@ -933,6 +933,8 @@ Options OptionsFromConfig(const Config& c, unsigned primary_dpi) {
   o.gamepad_remap = GetString(c, "gamepad_remap");
   o.device_remap = GetEscapedString(c, "gamepad_device_remap");
 #ifdef GAME_PS4_TITLE_ID
+  // A controller playing guitar's own layout in a song.
+  o.strum_song_binds = GetEscapedString(c, "gamepad_strum_song_binds");
   // The cymbals' own buttons and keys.
   o.drum_song_binds = GetEscapedString(c, "gamepad_drum_song_binds");
   for (int p = 0; p < 5; ++p) {
@@ -1973,6 +1975,8 @@ bool SaveOptions(const Settings& s) {
   f << "gamepad_remap = \"" << o.gamepad_remap << "\"\n";
   f << "gamepad_device_remap = \"" << Escaped(o.device_remap) << "\"\n";
 #ifdef GAME_PS4_TITLE_ID
+  // A controller playing guitar: its layout in a song where it is not the menus' ("<GUID>:a=lb,lb=a").
+  f << "gamepad_strum_song_binds = \"" << Escaped(o.strum_song_binds) << "\"\n";
   // A drummer's cymbals on buttons ("<GUID>:yellow_cymbal=lt,green_cymbal=rt") and keys of their own.
   f << "gamepad_drum_song_binds = \"" << Escaped(o.drum_song_binds) << "\"\n";
   for (int p = 0; p < 5; ++p) {

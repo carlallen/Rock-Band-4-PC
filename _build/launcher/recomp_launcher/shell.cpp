@@ -114,7 +114,7 @@ App::Device App::ConnectedDevice() {
   int count = 0;
   SDL_JoystickID* pads = Gamepads(&count);
   for (int i = 0; pads && i < count; ++i) {
-    SDL_JoystickType type = SDL_GetJoystickTypeForID(pads[i]);
+    SDL_JoystickType type = KindOf(pads[i]);
     int kind = type == SDL_JOYSTICK_TYPE_GUITAR ? 1 : type == SDL_JOYSTICK_TYPE_DRUM_KIT ? 2 : 3;
     if (!device.connected || kind < device.kind) {
       device.connected = true;

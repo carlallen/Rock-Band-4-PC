@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 // Accounts, players' folders and the log: with the launcher's own data, which an update leaves alone.
-export const ONLINE_DATA = join(root, '..', 'userdata', 'online');
+// (In userdata\ up to 1.2.6, and until the launcher has moved it.)
+const OLD_DATA = join(root, '..', 'userdata', 'online');
+export const ONLINE_DATA = existsSync(OLD_DATA) ? OLD_DATA : join(root, '..', 'user', 'online');
 
 export const HOST = join(ONLINE_DATA, 'host.txt'); // the online ID of whoever hosts here
 

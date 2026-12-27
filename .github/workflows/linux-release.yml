@@ -106,5 +106,9 @@ jobs:
           else
             options=()
             if [[ "$TAG" == *-* ]]; then options+=(--prerelease); fi
+            # A release older than one already out does not become the "latest".
+            newest=$( (gh release list --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName'; echo "$TAG") \
+                | sort -V | tail -1)
+            if [ "$newest" != "$TAG" ]; then options+=(--latest=false); fi
             gh release create "$TAG" "$package" --verify-tag --title "$TAG (Linux)" --generate-notes "${options[@]}"
           fi

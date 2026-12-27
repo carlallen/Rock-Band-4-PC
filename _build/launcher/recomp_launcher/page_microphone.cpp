@@ -108,7 +108,7 @@ std::string App::SingersText() {
   int count = 0;
   SDL_JoystickID* ids = Gamepads(&count);
   for (int i = 0; ids && i < count; ++i) {
-    SDL_JoystickType kind = SDL_GetJoystickTypeForID(ids[i]);
+    SDL_JoystickType kind = KindOf(ids[i]);
     if (kind == SDL_JOYSTICK_TYPE_GUITAR || kind == SDL_JOYSTICK_TYPE_DRUM_KIT || !Sings(PadKey(ids[i]))) continue;
     const char* name = SDL_GetGamepadNameForID(ids[i]);
     if (!names.empty()) names += ", ";

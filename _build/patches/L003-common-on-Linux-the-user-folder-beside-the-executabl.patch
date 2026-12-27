@@ -1,4 +1,4 @@
-From 3d4b3389b2d7c9c16d1aa6809cf7e5d0a5f5c78a Mon Sep 17 00:00:00 2001
+From 618279e1ff1b97e4fc48493f2de448490e26c734 Mon Sep 17 00:00:00 2001
 From: RB4Recomp <rb4@local>
 Date: Tue, 22 Dec 2026 21:21:13 +0000
 Subject: [PATCH 3/4] common: on Linux, the user folder beside the executable,
@@ -6,11 +6,11 @@ Subject: [PATCH 3/4] common: on Linux, the user folder beside the executable,
 
 user/ next to RB4, where the launcher reads the trophies and saves (not the working folder's); $XDG_DATA_HOME/RB4Recomp when it already has the player's data or the game's folder cannot be written.
 ---
- src/common/path_util.cpp | 38 ++++++++++++++++++++++++++++++++++++--
- 1 file changed, 36 insertions(+), 2 deletions(-)
+ src/common/path_util.cpp | 40 +++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 37 insertions(+), 3 deletions(-)
 
 diff --git a/src/common/path_util.cpp b/src/common/path_util.cpp
-index 5db12455..fd1b6b53 100644
+index 1aa07355..ec1bc29c 100644
 --- a/src/common/path_util.cpp
 +++ b/src/common/path_util.cpp
 @@ -119,10 +119,44 @@ static std::filesystem::path Rb4UserDir() {
@@ -59,7 +59,16 @@ index 5db12455..fd1b6b53 100644
      auto user_dir = Rb4UserDir();
      if (false) {
  #else
-@@ -176,7 +210,7 @@ static auto UserPaths = [] {
+@@ -160,7 +194,7 @@ static auto UserPaths = [] {
+     // Rock Band 4: every log in one place, logs\ beside user\ (next to the executable, where the
+     // launcher writes its own launcher_*.log), not user\log\.
+     // An online player's too: their user\ is not the one next to the executable.
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__linux__)
+     const fs::path normal_dir = Rb4NormalUserDir();
+ #else
+     const fs::path normal_dir = user_dir;
+@@ -182,7 +216,7 @@ static auto UserPaths = [] {
      create_path(PathType::CacheDir, user_dir / CACHE_DIR);
      create_path(PathType::FontsDir, user_dir / FONTS_DIR);
      create_path(PathType::TrophyDir, user_dir / TROPHY_DIR);
@@ -68,6 +77,3 @@ index 5db12455..fd1b6b53 100644
      // One save, online or not.
      create_path(PathType::HomeDir, Rb4NormalUserDir() / HOME_DIR);
  #else
--- 
-2.53.0
-

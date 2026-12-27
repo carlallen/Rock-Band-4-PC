@@ -1,4 +1,4 @@
-From f293490fd0a21eb071e7e4e6ec9485a1e506717b Mon Sep 17 00:00:00 2001
+From 1ae0b0ca6203f2e8b211cb78f48e6a673686c8bf Mon Sep 17 00:00:00 2001
 From: RB4Recomp <rb4@local>
 Date: Tue, 22 Dec 2026 22:14:23 +0000
 Subject: [PATCH 4/4] rb4: the native renderer's patches of the game's code on
@@ -75,6 +75,3 @@ index 23cd28ae..221619fc 100644
  #endif
      PatchQuality();
      LOG_INFO(Render_Vulkan, "rb4 renderer: {} of {} backend functions are ours", installed,
--- 
-2.53.0
-
