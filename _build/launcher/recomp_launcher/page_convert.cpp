@@ -246,6 +246,7 @@ void App::PollCloneHero() {
 #ifdef GAME_PS4_TITLE_ID
   if (!clone_hero_started_) {
     clone_hero_started_ = true;
+    expert_plus_charts_.Start(exe_dir_);
     StartCloneHeroScan();
   }
   {

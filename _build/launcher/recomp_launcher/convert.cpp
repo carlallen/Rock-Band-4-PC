@@ -25,6 +25,7 @@
 
 #include "clone_hero_library.h"
 #include "dlc.h"
+#include "expert_plus_charts.h"
 #include "launcher_log.h"
 #ifndef _WIN32
 #include "venue.h"
@@ -57,6 +58,28 @@ std::string Trim(std::string text) {
   return text.substr(first, text.find_last_not_of(space) - first + 1);
 }
 
+// A charter's name without its colors ("<color=#FF0000>Name</color>") and quotes, 60 letters at most.
+std::string CharterName(const std::string& written) {
+  std::string name;
+  for (size_t i = 0; i < written.size(); ++i) {
+    if (written[i] == '<') {
+      const size_t end = written.find('>', i);
+      if (end != std::string::npos) {
+        i = end;
+        continue;
+      }
+    }
+    const unsigned char c = static_cast<unsigned char>(written[i]);
+    if (c >= 0x20 && c != '"') name += written[i];
+  }
+  if (name.size() > 60) {
+    size_t cut = 60;
+    while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0) == 0x80) --cut;
+    name.resize(cut);
+  }
+  return Trim(name);
+}
+
 // song.ini's [song] section (Phase Shift's format; "[Song]" in some), its name and artist.
 void ReadSongIni(const fs::path& ini, ConvertSource& source) {
   std::ifstream in(ini, std::ios::binary);
@@ -79,6 +102,7 @@ void ReadSongIni(const fs::path& ini, ConvertSource& source) {
     const std::string value = Trim(line.substr(equals + 1));
     if (key == "name" && !value.empty()) source.title = value;
     if (key == "artist") source.artist = value;
+    if (key == "charter" || (key == "frets" && source.charter.empty())) source.charter = CharterName(value);
   }
 }
 
@@ -113,6 +137,7 @@ bool ReadSngHeader(const fs::path& sng, ConvertSource& source) {
     value = Trim(value);
     if (key == "name" && !value.empty()) source.title = value;
     if (key == "artist") source.artist = value;
+    if (key == "charter" || (key == "frets" && source.charter.empty())) source.charter = CharterName(value);
   }
   return true;
 }
@@ -500,6 +525,17 @@ int RunOnyx(const fs::path& onyx, const std::vector<fs::path>& paths, const std:
 
 }  // namespace
 
+void WriteCharter(const fs::path& addon, const std::string& charter) {
+  if (charter.empty()) return;
+  const fs::path file = addon / "charter.txt";
+  std::string now;
+  {
+    std::ifstream in(file, std::ios::binary);
+    std::getline(in, now);
+  }
+  if (now != charter) std::ofstream(file, std::ios::binary | std::ios::trunc) << charter;
+}
+
 std::vector<ConvertSource> FindConvertSources(const fs::path& path) {
   std::vector<ConvertSource> out;
   std::error_code ec;
@@ -656,6 +692,7 @@ constexpr KnownSourceName kKnownSources[] = {
     {"rbvr", "Rock Band VR"},
     {"rbn", "Rock Band Network"},
     {"ugc_lost", "Lost Rock Band Releases"},
+    {"bh", "Band Hero"},
     {"bh2", "Band Hero 2"},
     {"rb1_dlc", "Rock Band 1 & 2 DLC"},
     {"rb3_dlc", "Rock Band 3 DLC"},
@@ -671,6 +708,12 @@ constexpr KnownSourceName kKnownSources[] = {
     {"stdlc", "Stage Tour DLC"},
     {"djh", "DJ Hero"},
 };
+// Other codes and names community songs have for them, as their letters and digits (song_sources.cpp, PortedCode).
+constexpr KnownSourceName kOtherCodes[] = {
+    {"gdrb", "greenday"},     {"rbgd", "greenday"},      {"greendayrb", "greenday"}, {"greendayrockba", "greenday"},
+    {"rockbandgreenday", "greenday"}, {"greendayrockband", "greenday"},
+    {"bandhero2", "bh2"},     {"bandheroii", "bh2"},     {"lrb", "lego"},
+};
 
 std::string LowerAscii(std::string text) {
   for (char& c : text) {
@@ -681,8 +724,18 @@ std::string LowerAscii(std::string text) {
 
 }  // namespace
 
+// The code of a source written another way ("gdrb": "greenday"), else as it is.
+static std::string UsualCode(const std::string& written) {
+  std::string letters = LowerAscii(written);
+  std::erase_if(letters, [](char c) { return !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')); });
+  for (const KnownSourceName& other : kOtherCodes) {
+    if (letters == other.code) return other.name;
+  }
+  return written;
+}
+
 bool KnownSource(const std::string& typed, std::string* code, std::string* name) {
-  const std::string lower = LowerAscii(typed);
+  const std::string lower = LowerAscii(UsualCode(typed));
   for (const KnownSourceName& known : kKnownSources) {
     if (lower == known.code || lower == LowerAscii(known.name) || SourceCode(typed) == known.code) {
       *code = known.code;
@@ -716,10 +769,10 @@ namespace {
 constexpr KnownSourceName kCloneHeroIcons[] = {
     {"ch", "Clone Hero"},          {"clonehero", "Clone Hero"},   {"customs", "Customs"},
     {"custom", "Customs"},         {"gh", "Guitar Hero"},         {"ghl", "Guitar Hero Live"},
-    {"bh", "Band Hero"},           {"rb1", "Rock Band (Clone Hero)"}, {"rb2", "Rock Band 2 (Clone Hero)"},
+    {"rb1", "Rock Band (Clone Hero)"}, {"rb2", "Rock Band 2 (Clone Hero)"},
     {"rb3", "Rock Band 3 (Clone Hero)"}, {"rb4", "Rock Band 4 (Clone Hero)"},
     {"rbn", "Rock Band Network (Clone Hero)"}, {"tbrb", "The Beatles Rock Band"},
-    {"lrb", "LEGO Rock Band"},     {"gdrb", "Green Day Rock Band"}, {"rbb", "Rock Band Blitz"},
+    {"rbb", "Rock Band Blitz"},
     {"ps", "Phase Shift"},         {"fnf", "Fortnite Festival"},  {"yarg", "YARG"}};
 
 // The song's game_origin, from its song data (.songdta_ps4: 18 bytes at 10).
@@ -738,7 +791,8 @@ std::string SongOrigin(const fs::path& song_folder) {
   return {};
 }
 
-const char* KnownName(const std::string& code) {
+const char* KnownName(const std::string& written) {
+  const std::string code = UsualCode(written);
   for (const KnownSourceName& known : kKnownSources) {
     if (code == known.code) return known.name;
   }
@@ -755,6 +809,8 @@ std::string SourceName(const fs::path& exe_dir, const std::string& code) {
       if (line.empty() || line[0] == '#' || equals == std::string::npos) continue;
       if (Trim(line.substr(0, equals)) == code) {
         const std::string name = Trim(line.substr(equals + 1));
+        // Only its code as a name ("bh2 = BH2", kept from before that source had one): the source's own, as in the game.
+        if (KnownName(code) && SourceCode(name) == code) break;
         if (!name.empty()) return name;
       }
     }
@@ -801,6 +857,12 @@ fs::path SourceFolderName(const std::string& name) {
 }
 
 }  // namespace
+
+std::string SourceOfAddOn(const fs::path& exe_dir, const fs::path& addon) {
+  std::error_code ec;
+  const auto songs = std::distance(fs::directory_iterator(addon / "songs", ec), fs::directory_iterator());
+  return ec || songs != 1 ? std::string() : SourceName(exe_dir, SongOrigin(addon));
+}
 
 bool SetSongDataOrigin(const fs::path& path, const std::string& origin) {
   if (origin.empty() || origin.size() > 17) return false;
@@ -1048,6 +1110,8 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
       SetSong(i, SongState::kFailed, {}, error);
       return;
     }
+    if (!source.con) KeepExpertPlusChart(source.path, song);
+    WriteCharter(song, source.charter);
     std::lock_guard install(install_mutex);  // one song at a time into the add-ons folder
     // Copied as <name>.part first, so that the DLC page never reads a song half written; a song converted again
     // replaces its earlier folder, wherever it was. Each song goes in its source's folder (addcont\CUSA02084\Hazbin

@@ -1,0 +1,70 @@
+From 9605b13dbe5ebf9e5afd299b16408513d5723223 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 10:22:01 -0500
+Subject: [PATCH] rb4 renderer: a slow frame's line says how long the driver
+ took the commands, and no warning built for every picture
+
+---
+ src/core/libraries/videoout/video_out.cpp | 2 +-
+ src/rb4/renderer/gpu.cpp                  | 6 ++++--
+ src/rb4/renderer/gpu.h                    | 1 +
+ 3 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/core/libraries/videoout/video_out.cpp b/src/core/libraries/videoout/video_out.cpp
+index a3da59be..5e6ef311 100644
+--- a/src/core/libraries/videoout/video_out.cpp
++++ b/src/core/libraries/videoout/video_out.cpp
+@@ -161,7 +161,7 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode
+     }
+ 
+     if (flipMode != 1) {
+-        LOG_WARNING(Lib_VideoOut, "flipmode = {}", flipMode);
++        LOG_DEBUG(Lib_VideoOut, "flipmode = {}", flipMode); // rb4: 6 with every picture
+     }
+ 
+     if (bufferIndex < -1 || bufferIndex > 15) {
+diff --git a/src/rb4/renderer/gpu.cpp b/src/rb4/renderer/gpu.cpp
+index fb3e9442..02210ced 100644
+--- a/src/rb4/renderer/gpu.cpp
++++ b/src/rb4/renderer/gpu.cpp
+@@ -643,10 +643,10 @@ void NoteTimes(const Frame& frame) {
+     if (t.between > usual * 1.8f && t.between > usual + 5.0f && told < 30) {
+         ++told;
+         LOG_INFO(Render_Vulkan,
+-                 "rb4 renderer: slow frame at {:.1f} s: {:.1f} ms, usually {:.1f}; waited {:.1f} for the GPU, drew for {:.1f}; GPU {:.1f} after {:.1f} without (rays: "
++                 "rb4 renderer: slow frame at {:.1f} s: {:.1f} ms, usually {:.1f}; waited {:.1f} for the GPU, drew for {:.1f} ({:.1f} of it the driver taking the commands); GPU {:.1f} after {:.1f} without (rays: "
+                  "scene {:.1f}, light {:.1f}); CPU for the rays {:.1f}; {} built, {} new, {}k triangles; {} pipelines; "
+                  "{} KB uploaded; saving {:.1f}",
+-                 t.at, t.between, usual, t.waited, t.drawing, whole, idle, build, rays, t.tracing, t.built, t.new_meshes,
++                 t.at, t.between, usual, t.waited, t.drawing, t.submitting, whole, idle, build, rays, t.tracing, t.built, t.new_meshes,
+                  t.triangles / 1000, t.pipelines, t.uploaded / 1024, t.saving);
+     }
+     usual += t.between > usual ? 0.05f : -0.05f;
+@@ -2341,10 +2341,12 @@ void EndFrame(const ImageRef& picture) {
+                                 .pCommandBuffers = buffers.data(),
+                                 .signalSemaphoreCount = 1,
+                                 .pSignalSemaphores = &g_timeline};
++    const auto handed = std::chrono::steady_clock::now();
+     {
+         std::scoped_lock lock{*g_device.submit_mutex};
+         Check(g_device.queue.submit(submit), "submit");
+     }
++    frame.times.submitting = Since(handed);
+     frame.times.drawing = Since(frame.began);
+     g_current = nullptr;
+     ++g_frame;
+diff --git a/src/rb4/renderer/gpu.h b/src/rb4/renderer/gpu.h
+index 694b8b21..e297cf97 100644
+--- a/src/rb4/renderer/gpu.h
++++ b/src/rb4/renderer/gpu.h
+@@ -60,6 +60,7 @@ struct FrameTimes {
+     float between = 0; // ms, from the end of the frame before to this one's
+     float waited = 0;  // for the GPU, at its beginning
+     float drawing = 0; // from there to its end
++    float submitting = 0; // of it, handing the commands to the driver
+     float at = 0;      // s, since the first
+     float tracing = 0; // the CPU's part of the rays
+     float saving = 0;  // the driver's pipelines
+-- 
+2.43.0
+

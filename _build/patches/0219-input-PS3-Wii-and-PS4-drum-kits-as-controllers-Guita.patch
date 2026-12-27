@@ -1,0 +1,670 @@
+From afdb8f711a0ab31a82c1716e535bf68c959ff587 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 01:43:22 -0500
+Subject: [PATCH 219/219] input: PS3, Wii and PS4 drum kits as controllers,
+ Guitar Hero Live guitars, Rock Band 3 keyboards
+
+A kit plugged in as a controller is read by its own report: pads, cymbals and how
+hard they were hit. Guitar Hero Live's six frets are five lanes, a keyboard is a
+guitar that strums by itself, and Santroller's own HID mode is a controller too.
+---
+ src/input/controller.cpp       |   2 +-
+ src/input/hid_instrument.cpp   | 325 +++++++++++++++++++++++++++------
+ src/input/hid_instrument.h     |  23 ++-
+ src/input/instruments.cpp      |  31 +++-
+ src/rb4/controller_remap.cpp   |   5 +
+ src/rb4/controller_remap.h     |   2 +
+ src/rb4native/host/lib_pad.cpp |   6 +-
+ 7 files changed, 322 insertions(+), 72 deletions(-)
+
+diff --git a/src/input/controller.cpp b/src/input/controller.cpp
+index 0a5bba74..f5145e51 100644
+--- a/src/input/controller.cpp
++++ b/src/input/controller.cpp
+@@ -275,7 +275,7 @@ static bool is_first_check = true;
+ void GameControllers::TryOpenSDLControllers() {
+     using namespace Libraries::UserService;
+     int controller_count;
+-    Input::HidInstrument::MapPs3Guitars();
++    Input::HidInstrument::MapInstruments();
+     SDL_JoystickID* new_joysticks = SDL_GetGamepads(&controller_count);
+     LOG_INFO(Input, "{} controllers are currently connected", controller_count);
+ 
+diff --git a/src/input/hid_instrument.cpp b/src/input/hid_instrument.cpp
+index 8b19779e..008d45c8 100644
+--- a/src/input/hid_instrument.cpp
++++ b/src/input/hid_instrument.cpp
+@@ -37,6 +37,14 @@ enum class Format {
+     SantrollerGuitarHeroGuitar,
+     SantrollerRockBandDrums,
+     SantrollerGuitarHeroDrums,
++    // Guitar Hero Live's six frets as five: the black ones are green, red and yellow, the first two white ones blue and
++    // orange, as its Xbox 360 guitar's buttons are.
++    Ps3LiveGuitar,
++    Ps4LiveGuitar,
++    SantrollerLiveGuitar,
++    // Rock Band 3's keyboard as a guitar: C to G of either octave are green to orange.
++    Ps3Keyboard,
++    WiiKeyboard,
+ };
+ 
+ struct KnownDevice {
+@@ -47,7 +55,7 @@ struct KnownDevice {
+     Format format;
+ };
+ 
+-constexpr std::array<KnownDevice, 27> KnownDevices = {{
++constexpr auto KnownDevices = std::to_array<KnownDevice>({
+     {0x0738, 0x8261, 0, Format::Ps4Guitar}, // Mad Catz Stratocaster
+     {0x0E6F, 0x0173, 0, Format::Ps4Guitar}, // PDP Jaguar
+     {0x0E6F, 0x024A, 0, Format::Ps4Guitar}, // PDP Riffmaster
+@@ -75,7 +83,17 @@ constexpr std::array<KnownDevice, 27> KnownDevices = {{
+     {0x1209, 0x2885, 0x0600, Format::SantrollerRockBandDrums},
+     {0x1209, 0x2882, 0x0500, Format::SantrollerGuitarHeroDrums},
+     {0x1209, 0x2885, 0x0500, Format::SantrollerGuitarHeroDrums},
+-}};
++    {0x12BA, 0x0218, 0, Format::Ps3RockBandDrums}, // MIDI Pro Adapter, drums
++    {0x1BAD, 0x3138, 0, Format::Ps3RockBandDrums}, // Wii, the same
++    {0x12BA, 0x074B, 0, Format::Ps3LiveGuitar}, // also Wii U
++    {0x1430, 0x07BB, 0, Format::Ps4LiveGuitar},
++    {0x1209, 0x2882, 0x0700, Format::SantrollerLiveGuitar},
++    {0x1209, 0x2885, 0x0700, Format::SantrollerLiveGuitar},
++    {0x12BA, 0x2330, 0, Format::Ps3Keyboard},
++    {0x12BA, 0x2338, 0, Format::Ps3Keyboard}, // MIDI Pro Adapter, keyboard
++    {0x1BAD, 0x3330, 0, Format::WiiKeyboard},
++    {0x1BAD, 0x3338, 0, Format::WiiKeyboard}, // MIDI Pro Adapter, keyboard
++});
+ 
+ constexpr size_t MaxReportSize = 64;
+ using Report = std::array<u8, MaxReportSize>;
+@@ -116,9 +134,34 @@ static std::optional<Format> FindFormat(const SDL_hid_device_info& info) {
+     return std::nullopt;
+ }
+ 
++// What some instruments have to be told before they say everything: a Guitar Hero Live guitar every 8 seconds, or its
++// strum bar lets go of the frets, and a PS3 keyboard once.
++static void KeepAwake(const Device& device, bool first) {
++    if (device.format == Format::Ps3LiveGuitar) {
++        constexpr std::array<u8, 9> awake{0x00, 0x02, 0x08, 0x20};
++        SDL_hid_write(device.handle, awake.data(), awake.size());
++    } else if (device.format == Format::Ps4LiveGuitar) {
++        constexpr std::array<u8, 9> awake{0x30, 0x02, 0x08, 0x0A};
++        SDL_hid_write(device.handle, awake.data(), awake.size());
++    } else if (device.format == Format::Ps3Keyboard && first) {
++        constexpr std::array<u8, 41> enable{0x00, 0xE9, 0x00, 0x89, 0x1B, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
++                                            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++                                            0x80, 0x00, 0x00, 0x00, 0x00, 0x89, 0x00, 0x00, 0x00, 0x00, 0x00,
++                                            0xE9, 0x01};
++        if (SDL_hid_send_feature_report(device.handle, enable.data(), enable.size()) < 0) {
++            LOG_ERROR(Input, "The keyboard did not take the report that turns its keys on: {}", SDL_GetError());
++        }
++    }
++}
++
+ static void ReadReports(std::stop_token stop, Device* device) {
+     Report buffer;
++    std::optional<std::chrono::steady_clock::time_point> told;
+     while (!stop.stop_requested()) {
++        if (const auto now = std::chrono::steady_clock::now(); !told || now - *told > std::chrono::seconds{8}) {
++            KeepAwake(*device, !told);
++            told = now;
++        }
+         const int size = SDL_hid_read_timeout(device->handle, buffer.data(), buffer.size(), 100);
+         if (size < 0) {
+             LOG_ERROR(Input, "Lost connection to HID instrument: {}", SDL_GetError());
+@@ -323,23 +366,21 @@ static void DecodePs3GuitarHeroDrums(const Report& r, OrbisPadData& data) {
+ }
+ 
+ // Santroller instruments in their own HID mode, told apart by their release number.
+-static void DecodeSantrollerRockBandGuitar(Device& device, const Report& r, OrbisPadData& data) {
++static OwnGuitar SantrollerRockBandGuitarOf(Device& device, const Report& r) {
+     const int buttons = r[1] | r[2] << 8;
+-    EncodeGuitar({.frets = static_cast<u8>(buttons & 0x1F),
+-                  .solo_frets = static_cast<u8>(buttons >> 5 & 0x1F),
+-                  .pickup = PickupNotch(r[5], device.last_pickup_notch),
+-                  .whammy = r[4],
+-                  .tilt = Scale((r[6] - 0x80) * 2)},
+-                 data);
+-    EncodeNavigation({.hat = r[3], .start = Bit(r, 2, 0x08), .select = Bit(r, 2, 0x04)}, data);
+-}
+-
+-static void DecodeSantrollerGuitarHeroGuitar(const Report& r, OrbisPadData& data) {
+-    EncodeGuitar({.frets = static_cast<u8>(r[1] & 0x1F),
+-                  .whammy = r[4],
+-                  .tilt = Bit(r, 1, 0x20) ? u8{255} : Scale((r[6] - 0x80) * 2)},
+-                 data);
+-    EncodeNavigation({.hat = r[3], .start = Bit(r, 1, 0x80), .select = Bit(r, 1, 0x40)}, data);
++    return {.state = {.frets = static_cast<u8>(buttons & 0x1F),
++                      .solo_frets = static_cast<u8>(buttons >> 5 & 0x1F),
++                      .pickup = PickupNotch(r[5], device.last_pickup_notch),
++                      .whammy = r[4],
++                      .tilt = Scale((r[6] - 0x80) * 2)},
++            .navigation = Navigation{.hat = r[3], .start = Bit(r, 2, 0x08), .select = Bit(r, 2, 0x04)}};
++}
++
++static OwnGuitar SantrollerGuitarHeroGuitarOf(const Report& r) {
++    return {.state = {.frets = static_cast<u8>(r[1] & 0x1F),
++                      .whammy = r[4],
++                      .tilt = Bit(r, 1, 0x20) ? u8{255} : Scale((r[6] - 0x80) * 2)},
++            .navigation = Navigation{.hat = r[3], .start = Bit(r, 1, 0x80), .select = Bit(r, 1, 0x40)}};
+ }
+ 
+ static void DecodeSantrollerRockBandDrums(const Report& r, OrbisPadData& data) {
+@@ -369,6 +410,63 @@ static void DecodeSantrollerGuitarHeroDrums(const Report& r, OrbisPadData& data)
+     EncodeNavigation({.hat = r[3], .start = Bit(r, 1, 0x80), .select = Bit(r, 1, 0x40)}, data);
+ }
+ 
++// A strum bar on the left stick's Y, beside the d-pad.
++static u8 StrumHat(u8 strum, u8 hat) {
++    return strum < 0x40 ? u8{0} : strum > 0xC0 ? u8{4} : hat;
++}
++
++static OwnGuitar Ps3LiveGuitarOf(const Report& r) {
++    return {.state = {.frets = Frets(Bit(r, 0, Ps3Cross), Bit(r, 0, Ps3Circle), Bit(r, 0, Ps3Triangle),
++                                     Bit(r, 0, Ps3Square), Bit(r, 0, Ps3L1)),
++                      .whammy = Scale((r[6] - 0x80) * 2),
++                      .tilt = Scale((r[19] - 0x80) * 2)},
++            .navigation = Navigation{.hat = StrumHat(r[4], r[Ps3Hat]),
++                                     .start = Bit(r, 1, Ps3Start),
++                                     .select = Bit(r, 1, Ps3Select)}};
++}
++
++static OwnGuitar Ps4LiveGuitarOf(const Report& r) {
++    return {.state = {.frets = Frets(Bit(r, 5, 0x20), Bit(r, 5, 0x40), Bit(r, 5, 0x80), Bit(r, 5, 0x10),
++                                     Bit(r, 6, 0x01)),
++                      .whammy = Scale((r[4] - 0x80) * 2),
++                      .tilt = Scale((r[3] - 0x80) * 2)},
++            .navigation = Navigation{.hat = StrumHat(r[2], r[5] & 0x0F),
++                                     .start = Bit(r, 6, 0x20),
++                                     .select = Bit(r, 6, 0x80)}};
++}
++
++static OwnGuitar SantrollerLiveGuitarOf(const Report& r) {
++    return {.state = {.frets = static_cast<u8>(r[1] & 0x1F), .whammy = r[4], .tilt = Scale((r[5] - 0x80) * 2)},
++            .navigation = Navigation{.hat = r[3], .start = Bit(r, 1, 0x80), .select = Bit(r, 1, 0x40)}};
++}
++
++static OwnGuitar KeyboardOf(const Report& r) {
++    // 25 keys from the left, the first one the highest bit. A PS3 one that is not turned on yet has its sticks there, at
++    // rest.
++    const auto rests = [](u8 stick) { return stick == 0x7F || stick == 0x80; };
++    const bool off = rests(r[5]) && rests(r[6]) && r[7] == 0 && r[8] == 0;
++    const u32 keys = off ? 0 : u32{r[5]} << 17 | u32{r[6]} << 9 | u32{r[7]} << 1 | r[8] >> 7;
++    // Its buttons are frets too, for the menus.
++    u8 frets = Frets(Bit(r, 0, Ps3Cross), Bit(r, 0, Ps3Circle), Bit(r, 0, Ps3Triangle), Bit(r, 0, Ps3Square), false);
++    constexpr std::array<u8, 5> lanes{0, 2, 4, 5, 7}; // C D E F G
++    for (u32 key = 0; key < 25; ++key) {
++        for (size_t lane = 0; lane < lanes.size(); ++lane) {
++            if (key % 12 == lanes[lane] && (keys >> (24 - key) & 1) != 0) {
++                frets |= static_cast<u8>(1 << lane);
++            }
++        }
++    }
++    return {.state = {.frets = frets,
++                      .whammy = static_cast<u8>((r[15] & 0x7F) * 2), // its touch strip
++                      .tilt = Bit(r, 13, 0x80) ? u8{255} : u8{0}},   // its Overdrive button
++            .navigation = Ps3Navigation(r)};
++}
++
++static void Encode(const OwnGuitar& guitar, OrbisPadData& data) {
++    EncodeGuitar(guitar.state, data);
++    EncodeNavigation(*guitar.navigation, data);
++}
++
+ static void Decode(Device& device, const Report& r, OrbisPadData& data) {
+     switch (device.format) {
+     case Format::Ps4Guitar:
+@@ -386,13 +484,22 @@ static void Decode(Device& device, const Report& r, OrbisPadData& data) {
+     case Format::Ps3GuitarHeroDrums:
+         return DecodePs3GuitarHeroDrums(r, data);
+     case Format::SantrollerRockBandGuitar:
+-        return DecodeSantrollerRockBandGuitar(device, r, data);
++        return Encode(SantrollerRockBandGuitarOf(device, r), data);
+     case Format::SantrollerGuitarHeroGuitar:
+-        return DecodeSantrollerGuitarHeroGuitar(r, data);
++        return Encode(SantrollerGuitarHeroGuitarOf(r), data);
+     case Format::SantrollerRockBandDrums:
+         return DecodeSantrollerRockBandDrums(r, data);
+     case Format::SantrollerGuitarHeroDrums:
+         return DecodeSantrollerGuitarHeroDrums(r, data);
++    case Format::Ps3LiveGuitar:
++        return Encode(Ps3LiveGuitarOf(r), data);
++    case Format::Ps4LiveGuitar:
++        return Encode(Ps4LiveGuitarOf(r), data);
++    case Format::SantrollerLiveGuitar:
++        return Encode(SantrollerLiveGuitarOf(r), data);
++    case Format::Ps3Keyboard:
++    case Format::WiiKeyboard:
++        return Encode(KeyboardOf(r), data);
+     }
+ }
+ 
+@@ -413,39 +520,68 @@ void Apply(const std::string& path, OrbisPadData& data) {
+     }
+ }
+ 
+-// The guitars whose own report is read beside SDL's gamepad.
+-static std::optional<Format> SonyGuitarFormat(SDL_JoystickID id) {
++static bool IsDrums(Format format) {
++    return format == Format::Ps4Drums || format == Format::Ps3RockBandDrums || format == Format::Ps3GuitarHeroDrums ||
++           format == Format::SantrollerRockBandDrums || format == Format::SantrollerGuitarHeroDrums;
++}
++
++// Those whose report has no ID, and which SDL may have no mapping for.
++static bool IsPs3Guitar(Format format) {
++    return format == Format::Ps3RockBandGuitar || format == Format::Ps3GuitarHeroGuitar;
++}
++
++// The instruments whose own report is read beside SDL's gamepad.
++static std::optional<Format> FormatOf(SDL_JoystickID id) {
+     const u16 vendor = SDL_GetJoystickVendorForID(id), product = SDL_GetJoystickProductForID(id);
++    bool by_release = false;
+     for (const auto& known : KnownDevices) {
+-        if (known.vendor_id == vendor && known.product_id == product &&
+-            (known.format == Format::Ps3RockBandGuitar || known.format == Format::Ps3GuitarHeroGuitar ||
+-             known.format == Format::Ps4Guitar || known.format == Format::Ps5Guitar)) {
+-            return known.format;
++        if (known.vendor_id == vendor && known.product_id == product) {
++            if (known.release == 0) {
++                return known.format;
++            }
++            by_release = true;
+         }
+     }
+-    return std::nullopt;
++    if (!by_release) {
++        return std::nullopt;
++    }
++    // Santroller: the release says which instrument, and SDL does not always know it. Asked for once.
++    static std::mutex mutex;
++    static std::unordered_map<SDL_JoystickID, std::optional<Format>> asked;
++    std::scoped_lock lock{mutex};
++    const auto [entry, fresh] = asked.try_emplace(id);
++    if (fresh && SDL_hid_init() == 0) {
++        SDL_hid_device_info* const found = SDL_hid_enumerate(vendor, product);
++        for (const auto* info = found; info && !entry->second; info = info->next) {
++            // (In its Xbox 360 mode, "IG_" in Windows' path, it is XInput's and its report another one.)
++            if (std::string_view{info->path}.find("IG_") == std::string_view::npos) {
++                entry->second = FindFormat(*info);
++            }
++        }
++        SDL_hid_free_enumeration(found);
++    }
++    return entry->second;
+ }
+ 
+-static bool IsPs3(Format format) {
+-    return format == Format::Ps3RockBandGuitar || format == Format::Ps3GuitarHeroGuitar;
++bool IsPs3Guitar(SDL_JoystickID id) {
++    const auto format = FormatOf(id);
++    return format && IsPs3Guitar(*format);
+ }
+ 
+-bool IsPs3Guitar(SDL_JoystickID id) {
+-    const auto format = SonyGuitarFormat(id);
+-    return format && IsPs3(*format);
++bool IsKnownGuitar(SDL_JoystickID id) {
++    const auto format = FormatOf(id);
++    return format && !IsDrums(*format);
+ }
+ 
+-bool IsSonyGuitar(SDL_JoystickID id) {
+-    return SonyGuitarFormat(id).has_value();
++bool IsKeyboard(SDL_JoystickID id) {
++    const auto format = FormatOf(id);
++    return format == Format::Ps3Keyboard || format == Format::WiiKeyboard;
+ }
+ 
+-std::optional<GuitarState> ReadSonyGuitar(SDL_Gamepad* gamepad) {
++// The device behind a gamepad, open; null when it is not found.
++static Device* DeviceOf(SDL_Gamepad* gamepad) {
+     const SDL_JoystickID id = SDL_GetGamepadID(gamepad);
+-    const auto format = SonyGuitarFormat(id);
+-    if (!format) {
+-        return std::nullopt;
+-    }
+-    // (SDL gives a guitar that is plugged in again another number.)
++    // (SDL gives an instrument that is plugged in again another number.)
+     static std::mutex paths_mutex;
+     static std::unordered_map<SDL_JoystickID, std::string> paths;
+     std::string path;
+@@ -453,7 +589,7 @@ std::optional<GuitarState> ReadSonyGuitar(SDL_Gamepad* gamepad) {
+         std::scoped_lock lock{paths_mutex};
+         auto [entry, fresh] = paths.try_emplace(id);
+         if (fresh) {
+-            // SDL's own path is the HID one when its HID driver reads the guitar; Windows writes it in other cases.
++            // SDL's own path is the HID one when its HID driver reads it; Windows writes it in other cases.
+             const char* const own = SDL_GetGamepadPath(gamepad);
+             const auto same = [](std::string_view a, std::string_view b) {
+                 return std::ranges::equal(a, b, [](unsigned char x, unsigned char y) {
+@@ -470,7 +606,7 @@ std::optional<GuitarState> ReadSonyGuitar(SDL_Gamepad* gamepad) {
+             }
+             SDL_hid_free_enumeration(found);
+             if (entry->second.empty()) {
+-                LOG_ERROR(Input, "The guitar's own report was not found: no solo frets");
++                LOG_ERROR(Input, "An instrument's own report was not found; SDL's is used");
+             } else {
+                 // One that was unplugged left a closed handle at the same port.
+                 std::scoped_lock devices_lock{devices_mutex};
+@@ -479,35 +615,105 @@ std::optional<GuitarState> ReadSonyGuitar(SDL_Gamepad* gamepad) {
+         }
+         path = entry->second;
+     }
+-    if (path.empty()) {
++    return path.empty() ? nullptr : DeviceAt(path);
++}
++
++std::optional<OwnGuitar> ReadGuitar(SDL_Gamepad* gamepad) {
++    const auto format = FormatOf(SDL_GetGamepadID(gamepad));
++    if (!format || IsDrums(*format)) {
++        return std::nullopt;
++    }
++    Device* const device = DeviceOf(gamepad);
++    if (!device) {
+         return std::nullopt;
+     }
+-    Device* const device = DeviceAt(path);
+     std::scoped_lock lock{device->report_mutex};
++    const Report& r = device->report;
+     if (device->report_size == 0) {
+         return std::nullopt;
+     }
+-    if (*format == Format::Ps4Guitar || *format == Format::Ps5Guitar) {
+-        const size_t needed = *format == Format::Ps4Guitar ? 48 : 45;
+-        if (device->report_size < needed || device->report[0] != 0x01) {
++    switch (*format) {
++    case Format::Ps4Guitar:
++    case Format::Ps5Guitar:
++        if (device->report_size < (*format == Format::Ps4Guitar ? 48u : 45u) || r[0] != 0x01) {
+             return std::nullopt; // a short Bluetooth report has no whammy and tilt
+         }
+-        return *format == Format::Ps4Guitar ? Ps4GuitarOf(device->report) : Ps5GuitarOf(device->report);
++        return OwnGuitar{.state = *format == Format::Ps4Guitar ? Ps4GuitarOf(r) : Ps5GuitarOf(r)};
++    case Format::Ps3RockBandGuitar:
++        return OwnGuitar{.state = Ps3RockBandGuitarOf(*device, r)};
++    case Format::Ps3GuitarHeroGuitar:
++        return OwnGuitar{.state = Ps3GuitarHeroGuitarOf(r)};
++    case Format::Ps3LiveGuitar:
++        return Ps3LiveGuitarOf(r);
++    case Format::Ps4LiveGuitar:
++        return Ps4LiveGuitarOf(r);
++    case Format::SantrollerLiveGuitar:
++        return SantrollerLiveGuitarOf(r);
++    case Format::SantrollerRockBandGuitar:
++        return SantrollerRockBandGuitarOf(*device, r);
++    case Format::SantrollerGuitarHeroGuitar:
++        return SantrollerGuitarHeroGuitarOf(r);
++    case Format::Ps3Keyboard:
++    case Format::WiiKeyboard:
++        return KeyboardOf(r);
++    default:
++        return std::nullopt;
+     }
+-    return *format == Format::Ps3RockBandGuitar ? Ps3RockBandGuitarOf(*device, device->report)
+-                                                : Ps3GuitarHeroGuitarOf(device->report);
+ }
+ 
+-void MapPs3Guitars() {
++bool ApplyDrums(SDL_Gamepad* gamepad, OrbisPadData& data) {
++    const auto format = FormatOf(SDL_GetGamepadID(gamepad));
++    if (!format || !IsDrums(*format)) {
++        return false;
++    }
++    Device* const device = DeviceOf(gamepad);
++    if (!device) {
++        return false;
++    }
++    std::scoped_lock lock{device->report_mutex};
++    if (device->report_size == 0 ||
++        (*format == Format::Ps4Drums && (device->report_size < 50 || device->report[0] != 0x01))) {
++        return false;
++    }
++    ClearInstrumentButtons(data);
++    Decode(*device, device->report, data);
++    return true;
++}
++
++// Santroller's buttons in its own HID mode: the lanes first, then others by instrument.
++static std::string SantrollerMapping(Format format) {
++    int select = 6;
++    switch (format) {
++    case Format::SantrollerRockBandGuitar:
++        select = 10;
++        break;
++    case Format::SantrollerRockBandDrums:
++        select = 8;
++        break;
++    case Format::SantrollerGuitarHeroGuitar:
++    case Format::SantrollerGuitarHeroDrums:
++    case Format::SantrollerLiveGuitar:
++        break;
++    default:
++        return {};
++    }
++    // (The Rock Band kit has blue before yellow.)
++    return std::string{"Santroller instrument,a:b0,b:b1,"} +
++           (format == Format::SantrollerRockBandDrums ? "x:b2,y:b3," : "y:b2,x:b3,") +
++           "leftshoulder:b4,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,"
++           "back:b" + std::to_string(select) + ",start:b" + std::to_string(select + 1) + ",";
++}
++
++void MapInstruments() {
+     // As Windows reads one without SDL's PS3 driver, which asks the device for a feature report first.
+     constexpr std::string_view kDirect =
+-        "PS3 guitar,a:b1,b:b2,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b4,"
++        "PS3 instrument,a:b1,b:b2,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b4,"
+         "leftstick:b10,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b11,rightx:a2,righty:a3,start:b9,";
+     int count = 0;
+     SDL_JoystickID* const ids = SDL_GetJoysticks(&count);
+     for (int i = 0; i < count; ++i) {
+-        const auto format = SonyGuitarFormat(ids[i]);
+-        if (!format || !IsPs3(*format)) {
++        const auto format = FormatOf(ids[i]);
++        if (!format) {
+             continue;
+         }
+         const bool guitar_hero = *format == Format::Ps3GuitarHeroGuitar;
+@@ -525,12 +731,17 @@ void MapPs3Guitars() {
+         } else {
+             char guid[33] = {};
+             SDL_GUIDToString(SDL_GetJoystickGUIDForID(ids[i]), guid, sizeof(guid));
+-            mapping = std::string{guid} + "," + std::string{kDirect} + (guitar_hero ? "x:b3,y:b0," : "x:b0,y:b3,");
++            mapping = std::string{guid} + ",";
++            if (const auto santroller = SantrollerMapping(*format); !santroller.empty()) {
++                mapping += santroller;
++            } else {
++                mapping += std::string{kDirect} + (guitar_hero ? "x:b3,y:b0," : "x:b0,y:b3,");
++            }
+         }
+         if (SDL_SetGamepadMapping(ids[i], mapping.c_str())) {
+-            LOG_INFO(Input, "A PS3 {} guitar: {}", guitar_hero ? "Guitar Hero" : "Rock Band", mapping);
++            LOG_INFO(Input, "An instrument's mapping: {}", mapping);
+         } else {
+-            LOG_ERROR(Input, "A PS3 guitar's mapping failed: {}", SDL_GetError());
++            LOG_ERROR(Input, "An instrument's mapping failed: {}", SDL_GetError());
+         }
+     }
+     SDL_free(ids);
+diff --git a/src/input/hid_instrument.h b/src/input/hid_instrument.h
+index 2c8801bb..b24e34fb 100644
+--- a/src/input/hid_instrument.h
++++ b/src/input/hid_instrument.h
+@@ -18,18 +18,29 @@ namespace Input::HidInstrument {
+ 
+ // Merges the latest input of the USB instrument or instrument dongle at the HID path into a pad
+ // data report. Supports the Rock Band and Guitar Hero instruments of the PS3, Wii, PS4 and PS5,
+-// and Santroller instruments.
++// Guitar Hero Live guitars, Rock Band 3 keyboards (as a guitar) and Santroller instruments.
+ void Apply(const std::string& path, Libraries::Pad::OrbisPadData& data);
+ 
+ // Whether the controller is a PS3 or Wii guitar, of Rock Band or Guitar Hero (also a World Tour PC one).
+ bool IsPs3Guitar(SDL_JoystickID id);
+-// The same, or a Rock Band guitar of the PS4 or PS5.
+-bool IsSonyGuitar(SDL_JoystickID id);
++// Whether it is any of the guitars above, or a keyboard.
++bool IsKnownGuitar(SDL_JoystickID id);
++// A Rock Band 3 keyboard: it has nothing to strum with.
++bool IsKeyboard(SDL_JoystickID id);
++
++struct OwnGuitar {
++    InstrumentReport::GuitarState state;
++    // Of those that SDL's gamepad says nothing sure about: then the frets are the state's too.
++    std::optional<InstrumentReport::Navigation> navigation;
++};
+ // Its own report, which has what SDL leaves out: the solo frets' flag, the tilt, and the effects switch
+ // where SDL has it as a stick. None for another controller, or until its first report.
+-std::optional<InstrumentReport::GuitarState> ReadSonyGuitar(SDL_Gamepad* gamepad);
++std::optional<OwnGuitar> ReadGuitar(SDL_Gamepad* gamepad);
++// The same for a drum kit of the PS3, Wii or PS4, or a Santroller one: its hits and how hard they were go into `data`.
++// False for another controller, or until its first report.
++bool ApplyDrums(SDL_Gamepad* gamepad, Libraries::Pad::OrbisPadData& data);
+ // A mapping for those SDL has none for, and the Guitar Hero ones' yellow and blue put right, in every
+-// guitar connected. Before the gamepads are listed: without a mapping it is not one.
+-void MapPs3Guitars();
++// instrument connected. Before the gamepads are listed: without a mapping it is not one.
++void MapInstruments();
+ 
+ } // namespace Input::HidInstrument
+diff --git a/src/input/instruments.cpp b/src/input/instruments.cpp
+index f8643b01..b181066a 100644
+--- a/src/input/instruments.cpp
++++ b/src/input/instruments.cpp
+@@ -71,10 +71,14 @@ public:
+     // standing in for one.
+     bool IsGuitar() const {
+         return SDL_GetJoystickType(SDL_GetGamepadJoystick(gamepad)) == SDL_JOYSTICK_TYPE_GUITAR ||
+-               IsSonyGuitar();
++               IsKnownGuitar();
+     }
+-    bool IsSonyGuitar() const {
+-        return HidInstrument::IsSonyGuitar(SDL_GetGamepadID(gamepad));
++    bool IsKnownGuitar() const {
++        return HidInstrument::IsKnownGuitar(SDL_GetGamepadID(gamepad));
++    }
++    // Guitar Hero Live's for the Xbox 360, whose whammy and tilt have each other's axis.
++    bool IsXboxLiveGuitar() const {
++        return SDL_GetGamepadVendor(gamepad) == 0x1430 && SDL_GetGamepadProduct(gamepad) == 0x070B;
+     }
+     bool IsPs3Guitar() const {
+         return HidInstrument::IsPs3Guitar(SDL_GetGamepadID(gamepad));
+@@ -113,6 +117,9 @@ static u8 GuitarWhammy(const ControllerState& controller) {
+     if (const auto whammy = Rb4::Remap::Whammy(controller.Gamepad())) {
+         return *whammy;
+     }
++    if (controller.IsXboxLiveGuitar()) {
++        return Scale(-controller.Axis(SDL_GAMEPAD_AXIS_RIGHTY) >> 7);
++    }
+     if (controller.IsGuitar()) {
+         return Scale((controller.Axis(SDL_GAMEPAD_AXIS_RIGHTX) + 32768) >> 8);
+     }
+@@ -135,6 +142,9 @@ static u8 GuitarTilt(const ControllerState& controller) {
+     if (!controller.IsGuitar() && controller.Button(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) {
+         return 255;
+     }
++    if (controller.IsXboxLiveGuitar()) {
++        return Scale(controller.Axis(SDL_GAMEPAD_AXIS_RIGHTX) >> 7);
++    }
+     // SDL points the Y axes down, while the guitars report tilting up as positive.
+     return Scale(-controller.Axis(SDL_GAMEPAD_AXIS_RIGHTY) >> 7);
+ }
+@@ -145,10 +155,11 @@ static void ApplyControllerGuitar(const ControllerState& controller, OrbisPadDat
+                                      controller.Button(SDL_GAMEPAD_BUTTON_NORTH) << 2 |
+                                      controller.Button(SDL_GAMEPAD_BUTTON_WEST) << 3 |
+                                      controller.Button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) << 4);
+-    if (controller.IsSonyGuitar()) {
++    if (controller.IsKnownGuitar()) {
+         // Its sticks are other things than an Xbox 360 guitar's, and SDL leaves some out. (The frets are SDL's: the
+         // launcher's layout can change them.) Without its own report: what SDL has.
+-        const auto own = HidInstrument::ReadSonyGuitar(controller.Gamepad());
++        const auto read = HidInstrument::ReadGuitar(controller.Gamepad());
++        const GuitarState* const own = read ? &read->state : nullptr;
+         const bool solo = own                        ? own->solo_frets != 0
+                           : controller.IsPs3Guitar() ? controller.Axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0x4000
+                                                      : controller.Button(SDL_GAMEPAD_BUTTON_LEFT_STICK);
+@@ -158,6 +169,10 @@ static void ApplyControllerGuitar(const ControllerState& controller, OrbisPadDat
+                           .whammy = own ? own->whammy : u8{0},
+                           .tilt = own ? own->tilt
+                                       : u8(controller.Button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) ? 255 : 0)};
++        if (read && read->navigation) {
++            state.frets = own->frets;
++            state.solo_frets = own->solo_frets;
++        }
+         if (const auto whammy = Rb4::Remap::Whammy(controller.Gamepad())) {
+             state.whammy = *whammy;
+         }
+@@ -168,7 +183,7 @@ static void ApplyControllerGuitar(const ControllerState& controller, OrbisPadDat
+         }
+         ClearInstrumentButtons(data);
+         EncodeGuitar(state, data);
+-        EncodeNavigation(controller.GetNavigation(), data);
++        EncodeNavigation(read && read->navigation ? *read->navigation : controller.GetNavigation(), data);
+         return;
+     }
+     const bool solo = controller.Button(SDL_GAMEPAD_BUTTON_LEFT_STICK);
+@@ -289,6 +304,10 @@ void Apply(s32 player, SDL_Gamepad* gamepad, OrbisPadData& data) {
+         ApplyControllerGuitar(controller, data);
+         break;
+     case OrbisPadDeviceClass::Drum:
++        // A layout of the player's own is for SDL's buttons.
++        if (!Rb4::Remap::HasLayout(gamepad) && HidInstrument::ApplyDrums(gamepad, data)) {
++            break;
++        }
+         if (device == GuitarHeroDrums) {
+             ApplyControllerGuitarHeroDrums(controller, data);
+         } else {
+diff --git a/src/rb4/controller_remap.cpp b/src/rb4/controller_remap.cpp
+index c8c18c55..148705d0 100644
+--- a/src/rb4/controller_remap.cpp
++++ b/src/rb4/controller_remap.cpp
+@@ -465,6 +465,11 @@ bool Button(SDL_Gamepad* gamepad, SDL_GamepadButton target) {
+     return ControlPressed(gamepad, device, device.Now(), control);
+ }
+ 
++bool HasLayout(SDL_Gamepad* gamepad) {
++    std::scoped_lock lock{g_mutex};
++    return DeviceOf(gamepad).Mapped();
++}
++
+ int Axis(SDL_Gamepad* gamepad, SDL_GamepadAxis target) {
+     std::scoped_lock lock{g_mutex};
+     const Device& device = DeviceOf(gamepad);
+diff --git a/src/rb4/controller_remap.h b/src/rb4/controller_remap.h
+index 827830d7..cf24716c 100644
+--- a/src/rb4/controller_remap.h
++++ b/src/rb4/controller_remap.h
+@@ -30,6 +30,8 @@ void SetOptions(std::string remap, std::string device_remap, std::string whammy,
+ 
+ // The control `target` (the standard Xbox-style button) as the controller's layout presses it.
+ bool Button(SDL_Gamepad* gamepad, SDL_GamepadButton target);
++// Whether the launcher has a layout for it.
++bool HasLayout(SDL_Gamepad* gamepad);
+ // Whether `key`, the launcher's name of a controller (its serial number, else its GUID), names
+ // `gamepad`: its serial number, its GUID, or a GUID of the same bus, vendor and product. Another
+ // driver gives the same controller another GUID and maybe a serial number (XInput in the launcher,
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index 17953256..f2e57909 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -139,7 +139,7 @@ void ScanControllers() {
+     const auto now = std::chrono::steady_clock::now();
+     if (now - g_last_scan < std::chrono::milliseconds(250)) return;
+     g_last_scan = now;
+-    Input::HidInstrument::MapPs3Guitars();
++    Input::HidInstrument::MapInstruments();
+     int count = 0;
+     SDL_JoystickID* ids = SDL_GetGamepads(&count);
+     std::vector<SDL_JoystickID> connected(ids, ids + std::max(count, 0));
+@@ -599,7 +599,9 @@ std::mutex g_auto_mutex;
+ 
+ void ApplyAutoStrum(int player, OrbisPadData& data) {
+     AutoStrum& a = AutoStrums()[size_t(player - 1)];
+-    if (!a.on || data.deviceUniqueDataLen == 0) return;
++    SDL_Gamepad* const pad = g_players[size_t(player - 1)].gamepad;
++    const bool keys = pad && Input::HidInstrument::IsKeyboard(SDL_GetGamepadID(pad));  // nothing to strum with
++    if ((!a.on && !keys) || data.deviceUniqueDataLen == 0) return;
+     constexpr auto kPulse = std::chrono::milliseconds(30), kGap = std::chrono::milliseconds(20);
+     const auto guitar = Input::InstrumentReport::ReadGuitar(data);
+     const u8 frets = guitar.frets | guitar.solo_frets;
+-- 
+2.43.0
+

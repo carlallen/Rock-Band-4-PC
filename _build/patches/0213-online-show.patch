@@ -1,0 +1,702 @@
+From 2e01d340ffcb9a4dd0131639ce2618681631106a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 00:43:33 -0500
+Subject: [PATCH] Play a Show online: the band votes for each song
+
+---
+ CMakeLists.txt                        |   3 +
+ src/rb4/replacements/online_message.h | 111 +++++++++
+ src/rb4/replacements/online_song.cpp  |  79 +------
+ src/rb4native/host/lib_pad.cpp        |   7 +-
+ src/rb4native/host/online_show.cpp    | 321 ++++++++++++++++++++++++++
+ src/rb4native/host/online_show.h      |  16 ++
+ src/rb4native/host/runtime.cpp        |   2 +
+ src/rb4native/host/start_menu.cpp     |  12 +
+ 8 files changed, 472 insertions(+), 79 deletions(-)
+ create mode 100644 src/rb4/replacements/online_message.h
+ create mode 100644 src/rb4native/host/online_show.cpp
+ create mode 100644 src/rb4native/host/online_show.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 124e5e17..81c80156 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1004,6 +1004,7 @@ set(SHADPS4_OBJECT_SOURCES
+     src/rb4/profiler.h
+     src/rb4/replacements/lookups.cpp
+     src/rb4/replacements/math.cpp
++    src/rb4/replacements/online_message.h
+     src/rb4/replacements/online_song.cpp
+     src/rb4/native_hooks.cpp
+     src/rb4/native_hooks.h
+@@ -1239,6 +1240,8 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/game_font.h
+     src/rb4native/host/lyrics.cpp
+     src/rb4native/host/lyrics_text.h
++    src/rb4native/host/online_show.cpp
++    src/rb4native/host/online_show.h
+     src/rb4native/host/play_options.cpp
+     src/rb4native/host/play_options.h
+     src/rb4native/host/quit_prompt.cpp
+diff --git a/src/rb4/replacements/online_message.h b/src/rb4/replacements/online_message.h
+new file mode 100644
+index 00000000..8a2f8630
+--- /dev/null
++++ b/src/rb4/replacements/online_message.h
+@@ -0,0 +1,111 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Messages of ours between this game and the band's server, over the game's own connection to it: how a song's score is
++// shared (online_song.cpp) and the votes of a show (rb4native/host/online_show.cpp). Addresses are eboot.bin 2.21's.
++
++#pragma once
++
++#include <array>
++#include <bit>
++#include <cstring>
++#include <vector>
++
++#include "rb4/hooks.h"
++
++namespace Rb4::Replacements {
++
++template <typename T>
++inline T Load(const void* base, size_t offset) {
++    T value;
++    std::memcpy(&value, static_cast<const u8*>(base) + offset, sizeof(T));
++    return value;
++}
++
++template <typename T>
++inline void Store(void* base, size_t offset, T value) {
++    std::memcpy(static_cast<u8*>(base) + offset, &value, sizeof(T));
++}
++
++template <typename Return, typename... Args>
++inline Return Call(u64 address, Args... args) {
++    using Function = Return(PS4_SYSV_ABI*)(Args...);
++    return reinterpret_cast<Function>(Hooks::game_base + address)(args...);
++}
++
++template <typename Return, typename... Args>
++inline Return CallVirtual(void* object, size_t offset, Args... args) {
++    using Function = Return(PS4_SYSV_ABI*)(void*, Args...);
++    return Load<Function>(Load<const void*>(object, 0), offset)(object, args...);
++}
++
++template <typename T = u8*>
++inline T Global(u64 address) {
++    return Load<T>(reinterpret_cast<const void*>(Hooks::game_base + address), 0);
++}
++
++// A message as the game writes and sends its own (98b690), but under a name of ours.
++class Message {
++public:
++    Message() {
++        Call<void>(0x11b30e0, stream.data());
++    }
++    ~Message() {
++        Call<void>(0x11b3220, stream.data());
++    }
++    Message(const Message&) = delete;
++    Message& operator=(const Message&) = delete;
++
++    Message& Number(u32 value) {
++        const u32 swapped = std::byteswap(value);
++        Call<void>(0x11b42c0, stream.data(), &swapped, u32{32}, true);
++        return *this;
++    }
++    Message& Float(float value) {
++        const u32 swapped = std::byteswap(std::bit_cast<u32>(value));
++        Call<void>(0x11b3470, stream.data(), &swapped, u32{32}, true);
++        return *this;
++    }
++    Message& Flag(bool value) {
++        Call<void>(value ? 0x11b3c70 : 0x11b3b80, stream.data());
++        return *this;
++    }
++
++    enum Reliability : s32 { kLatestOnly = 1, kReliable = 3 }; // RakNet's: sequenced, ordered
++    void Send(u8* client, const char* name, Reliability reliability) {
++        auto* peer = Load<u8*>(client, 8);
++        alignas(16) std::array<u8, 0x40> server{};
++        Load<void(PS4_SYSV_ABI*)(void*, void*, u32)>(Load<const void*>(peer, 0),
++                                                     0xf8)(server.data(), peer, 0);
++        alignas(16) std::array<u8, 0x40> to{};
++        Call<void>(0x8f0970, to.data());
++        Call<void>(0x8f0380, to.data() + 0x10);
++        Store(to.data(), 0, Global<u64>(0x1ae5030)); // no GUID: the address says who
++        Store(to.data(), 8, Global<u16>(0x1ae5038));
++        Call<void>(0x8efda0, to.data() + 0x10, server.data());
++        Call<void>(0x11e8c30, client + 0x140, name, stream.data(), s32{1}, s32{reliability}, s32{0},
++                   to.data(), false, false);
++    }
++
++private:
++    alignas(16) std::array<u8, 0x140> stream{};
++};
++
++// The numbers of a message from our server: four bytes each, the first one the highest. `stream` is a
++// RakNet::BitStream (4.081; its constructor is 11b30e0).
++inline std::vector<u32> ReadNumbers(const void* stream) {
++    const u32 bits = Load<u32>(stream, 0);
++    u32 at = Load<u32>(stream, 8);
++    const u8* data = Load<const u8*>(stream, 0x10);
++    std::vector<u32> numbers;
++    for (; at <= bits && bits - at >= 32; at += 32) {
++        u32 number = 0;
++        for (u32 i = at; i < at + 32; ++i) {
++            number = number << 1 | (data[i / 8] >> (7 - i % 8) & 1);
++        }
++        numbers.push_back(number);
++    }
++    return numbers;
++}
++
++} // namespace Rb4::Replacements
+diff --git a/src/rb4/replacements/online_song.cpp b/src/rb4/replacements/online_song.cpp
+index 1ef3ff4f..1f6d0b10 100644
+--- a/src/rb4/replacements/online_song.cpp
++++ b/src/rb4/replacements/online_song.cpp
+@@ -21,6 +21,7 @@
+ #include <fmt/format.h>
+ 
+ #include "rb4/hooks.h"
++#include "rb4/replacements/online_message.h"
+ 
+ namespace Rb4::Replacements {
+ 
+@@ -28,35 +29,6 @@ namespace {
+ 
+ // --- The game's objects ---
+ 
+-template <typename T>
+-T Load(const void* base, size_t offset) {
+-    T value;
+-    std::memcpy(&value, static_cast<const u8*>(base) + offset, sizeof(T));
+-    return value;
+-}
+-
+-template <typename T>
+-void Store(void* base, size_t offset, T value) {
+-    std::memcpy(static_cast<u8*>(base) + offset, &value, sizeof(T));
+-}
+-
+-template <typename Return, typename... Args>
+-Return Call(u64 address, Args... args) {
+-    using Function = Return(PS4_SYSV_ABI*)(Args...);
+-    return reinterpret_cast<Function>(Hooks::game_base + address)(args...);
+-}
+-
+-template <typename Return, typename... Args>
+-Return CallVirtual(void* object, size_t offset, Args... args) {
+-    using Function = Return(PS4_SYSV_ABI*)(void*, Args...);
+-    return Load<Function>(Load<const void*>(object, 0), offset)(object, args...);
+-}
+-
+-template <typename T = u8*>
+-T Global(u64 address) {
+-    return Load<T>(reinterpret_cast<const void*>(Hooks::game_base + address), 0);
+-}
+-
+ constexpr u64 kSong = 0x1aef770; // the song being played, and the tempo it is played at
+ constexpr u64 kTempo = 0x1aefce0;
+ constexpr size_t kTracks = 6; // drums, guitar, bass, vocals, and two places that are not used
+@@ -104,55 +76,6 @@ u32 State(const u8* player) {
+     return Load<u32>(player, 0x514);
+ }
+ 
+-// --- Messages ---
+-
+-// A message as the game writes and sends its own (98b690), but under a name of ours.
+-class Message {
+-public:
+-    Message() {
+-        Call<void>(0x11b30e0, stream.data());
+-    }
+-    ~Message() {
+-        Call<void>(0x11b3220, stream.data());
+-    }
+-    Message(const Message&) = delete;
+-    Message& operator=(const Message&) = delete;
+-
+-    Message& Number(u32 value) {
+-        const u32 swapped = std::byteswap(value);
+-        Call<void>(0x11b42c0, stream.data(), &swapped, u32{32}, true);
+-        return *this;
+-    }
+-    Message& Float(float value) {
+-        const u32 swapped = std::byteswap(std::bit_cast<u32>(value));
+-        Call<void>(0x11b3470, stream.data(), &swapped, u32{32}, true);
+-        return *this;
+-    }
+-    Message& Flag(bool value) {
+-        Call<void>(value ? 0x11b3c70 : 0x11b3b80, stream.data());
+-        return *this;
+-    }
+-
+-    enum Reliability : s32 { kLatestOnly = 1, kReliable = 3 }; // RakNet's: sequenced, ordered
+-    void Send(u8* client, const char* name, Reliability reliability) {
+-        auto* peer = Load<u8*>(client, 8);
+-        alignas(16) std::array<u8, 0x40> server{};
+-        Load<void(PS4_SYSV_ABI*)(void*, void*, u32)>(Load<const void*>(peer, 0),
+-                                                     0xf8)(server.data(), peer, 0);
+-        alignas(16) std::array<u8, 0x40> to{};
+-        Call<void>(0x8f0970, to.data());
+-        Call<void>(0x8f0380, to.data() + 0x10);
+-        Store(to.data(), 0, Global<u64>(0x1ae5030)); // no GUID: the address says who
+-        Store(to.data(), 8, Global<u16>(0x1ae5038));
+-        Call<void>(0x8efda0, to.data() + 0x10, server.data());
+-        Call<void>(0x11e8c30, client + 0x140, name, stream.data(), s32{1}, s32{reliability}, s32{0},
+-                   to.data(), false, false);
+-    }
+-
+-private:
+-    alignas(16) std::array<u8, 0x140> stream{};
+-};
+-
+ // --- The local player ---
+ 
+ // The band's own meter is empty, and nothing is left that could fill it: what the game itself asks
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index 21032fca..17953256 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -45,6 +45,7 @@
+ namespace rb4 {
+ 
+ void QuitPromptFilter(s32 handle, Libraries::Pad::OrbisPadData* data, s32 count);
++void OnlineShowFilter(s32 handle, Libraries::Pad::OrbisPadData* data);  // online_show.cpp
+ bool InMenus();  // quit_prompt.cpp: no song, or the song paused or over
+ bool IsTypingKey(SDL_Scancode key);  // search_typing.cpp: the song search takes it
+ u64 GameImageBase();  // runtime.cpp
+@@ -918,7 +919,10 @@ SYSV s32 scePadRead(s32 handle, OrbisPadData* data, s32 count) {
+             h->samples.pop_front();
+         }
+     }
+-    for (s32 i = 0; i < read; ++i) QuitPromptFilter(handle, &data[i], 1);  // each press seen
++    for (s32 i = 0; i < read; ++i) {  // each press seen
++        OnlineShowFilter(handle, &data[i]);
++        QuitPromptFilter(handle, &data[i], 1);
++    }
+     return read;
+ }
+ 
+@@ -935,6 +939,7 @@ SYSV s32 scePadReadState(s32 handle, OrbisPadData* data) {
+             ReadController(h->player, *data);  // before the first sample
+         }
+     }
++    OnlineShowFilter(handle, data);
+     QuitPromptFilter(handle, data, 1);
+     return 0;
+ }
+diff --git a/src/rb4native/host/online_show.cpp b/src/rb4native/host/online_show.cpp
+new file mode 100644
+index 00000000..d8514247
+--- /dev/null
++++ b/src/rb4native/host/online_show.cpp
+@@ -0,0 +1,321 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Play a Show online: several songs, each voted for by the band. The game knows shows only without a session, so our
++// server runs it (online/somp/src/show.cpp): it takes the band to the song library, asks every game which of some songs
++// it has notes for, and offers four. Here the vote is shown over the library and the player's button is their vote; the
++// pads do nothing else meanwhile. The song that won then starts as any other online song.
++//
++//   9879a0   the client's registering of the messages it takes from its server: ours after it
++//   d2e1c0   the session's, each frame of the game: what we send goes from here
++//   f2e650   a song's data by its number: +0x20 its title, +0x120 its artist, +0x3a8 a bit for each part (f29310),
++//            +0x3ad its short name
++
++#include <algorithm>
++#include <cfloat>
++#include <chrono>
++#include <iterator>
++#include <map>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <imgui.h>
++
++#include "common/types.h"
++#include "core/libraries/pad/pad.h"
++#include "imgui/imgui_layer.h"
++#include "rb4/replacements/online_message.h"
++#include "rb4native/host/log.h"
++#include "rb4native/host/online_show.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++
++ImFont* LauncherFont();  // quit_prompt.cpp
++
++namespace {
++
++using namespace Rb4::Replacements;
++using Clock = std::chrono::steady_clock;
++using std::chrono::milliseconds;
++using std::chrono::seconds;
++using Libraries::Pad::OrbisPadData;
++
++constexpr u64 kSongMgr = 0x1b43a10, kGetMetadata = 0xf2e650, kRegisterSlot = 0x11e6e50;
++constexpr size_t kInSession = 0x8990, kSessionClient = 0x28, kClientRpc = 0x140;
++constexpr u32 kNone = 0xffffffff;
++
++constexpr u32 kLengths[] = {0, 3, 5, 8};  // songs
++size_t g_length = 0;                      // off each time the game starts
++
++struct Option {
++    u32 song = 0;
++    u32 votes = 0;
++    std::string title, artist;
++};
++struct Vote {
++    u32 number = 0, place = 0, songs = 0, winner = kNone;
++    Clock::time_point ends{};   // the vote
++    Clock::time_point until{};  // shown
++    std::vector<Option> options;
++    size_t mine = kNone;
++};
++
++std::mutex g_mutex;
++Vote g_vote;
++std::vector<u32> g_asked;  // the vote's number, then the songs our server asks about
++bool g_vote_to_send = false;
++std::string g_note;  // that the show is over
++Clock::time_point g_note_until{};
++
++bool Open(Clock::time_point now) {  // g_mutex held
++    return now < g_vote.until;
++}
++
++const u8* SongData(u32 song) {
++    u8* songs = Global(kSongMgr);
++    return songs ? Call<const u8*>(kGetMetadata, songs, song, true) : nullptr;
++}
++
++// ---- From the server
++
++SYSV void OnAsk(void* stream, void*) {
++    std::vector<u32> numbers = ReadNumbers(stream);
++    if (numbers.size() < 2 || numbers.size() - 2 != numbers[1]) return;
++    numbers.erase(numbers.begin() + 1);
++    std::lock_guard lock(g_mutex);
++    g_asked = std::move(numbers);
++    g_note_until = {};
++}
++
++SYSV void OnVoting(void* stream, void*) {
++    enum : size_t { kNumber, kPlace, kSongs, kLeft, kWinner, kCount, kOptions };
++    const std::vector<u32> numbers = ReadNumbers(stream);
++    if (numbers.size() < kOptions || numbers.size() != kOptions + numbers[kCount] * u64{2}) return;
++    const auto now = Clock::now();
++    std::lock_guard lock(g_mutex);
++    if (g_vote.number != numbers[kNumber]) {
++        g_vote = {.number = numbers[kNumber]};
++        for (size_t i = kOptions; i < numbers.size(); i += 2) {
++            const u8* data = SongData(numbers[i]);
++            g_vote.options.push_back({.song = numbers[i],
++                                      .title = data ? reinterpret_cast<const char*>(data + 0x20) : "?",
++                                      .artist = data ? reinterpret_cast<const char*>(data + 0x120) : ""});
++        }
++        Log("online show: song %u of %u, a vote between %zu", numbers[kPlace], numbers[kSongs], g_vote.options.size());
++    }
++    if (g_vote.options.size() != numbers[kCount]) return;
++    g_vote.place = numbers[kPlace];
++    g_vote.songs = numbers[kSongs];
++    g_vote.winner = numbers[kWinner];
++    for (size_t i = 0; i < g_vote.options.size(); ++i) g_vote.options[i].votes = numbers[kOptions + i * 2 + 1];
++    g_vote.ends = now + milliseconds(numbers[kLeft]);
++    // Without a word from the server the pads are the game's again.
++    g_vote.until = g_vote.winner == kNone ? g_vote.ends + seconds(5) : now + milliseconds(2500);
++    if (g_vote.winner < g_vote.options.size()) Log("online show: %s", g_vote.options[g_vote.winner].title.c_str());
++}
++
++SYSV void OnOver(void* stream, void*) {
++    const std::vector<u32> numbers = ReadNumbers(stream);
++    if (numbers.size() < 3) return;
++    std::string score = std::to_string(numbers[2]);
++    for (size_t at = score.size(); at > 3; at -= 3) score.insert(at - 3, ",");
++    std::lock_guard lock(g_mutex);
++    g_vote.until = {};
++    g_asked.clear();
++    if (numbers[0] == 0) return;
++    g_note = "Show over: " + std::to_string(numbers[0]) + (numbers[0] == 1 ? " song, " : " songs, ") + score + " points";
++    g_note_until = Clock::now() + seconds(10);
++    Log("online show: %s", g_note.c_str());
++}
++
++void(PS4_SYSV_ABI* original_register)(u8* client);
++
++void PS4_SYSV_ABI RegisterMessages(u8* client) {
++    original_register(client);
++    const auto add = [&](const char* name, SYSV void (*slot)(void*, void*)) {
++        Call<void>(kRegisterSlot, client + kClientRpc, name, slot, s32{0});
++    };
++    add("RB4PC_ShowAsk", &OnAsk);
++    add("RB4PC_ShowVoting", &OnVoting);
++    add("RB4PC_ShowOver", &OnOver);
++}
++RB4_REPLACE_ONLINE(0x9879a0, "OnlineShow::RegisterMessages", RegisterMessages, &original_register);
++
++// ---- To the server
++
++void SendSongs(u8* client, const std::vector<u32>& asked) {
++    Message message;
++    message.Number(asked[0]).Number(u32(asked.size() - 1));
++    for (size_t i = 1; i < asked.size(); ++i) {
++        const u8* data = SongData(asked[i]);
++        const std::string name = data ? reinterpret_cast<const char*>(data + 0x3ad) : "";
++        message.Number(data ? Load<u32>(data, 0x3a8) : 0).Number(u32(name.size()));
++        for (const char c : name) message.Number(u8(c));
++    }
++    message.Send(client, "RB4PC_ShowSongs", Message::kReliable);
++}
++
++void(PS4_SYSV_ABI* original_poll)(u8* session);
++
++void PS4_SYSV_ABI Poll(u8* session) {
++    original_poll(session);
++    static Clock::time_point told_at{};
++    static u32 told = kNone;
++    u8* client = Load<u8*>(session, kSessionClient);
++    if (!client || !Load<bool>(session, kInSession)) {
++        told = kNone;
++        std::lock_guard lock(g_mutex);
++        g_vote.until = {};
++        g_asked.clear();
++        return;
++    }
++    // Said again now and then: whoever leads the band may change.
++    const auto now = Clock::now();
++    if (told != kLengths[g_length] || now - told_at > seconds(5)) {
++        told = kLengths[g_length];
++        told_at = now;
++        Message{}.Number(told).Send(client, "RB4PC_Show", Message::kReliable);
++    }
++    std::vector<u32> asked;
++    u32 number = 0;
++    size_t vote = kNone;
++    {
++        std::lock_guard lock(g_mutex);
++        asked.swap(g_asked);
++        if (std::exchange(g_vote_to_send, false)) {
++            number = g_vote.number;
++            vote = g_vote.mine;
++        }
++    }
++    if (!asked.empty()) SendSongs(client, asked);
++    if (vote != kNone) Message{}.Number(number).Number(u32(vote)).Send(client, "RB4PC_ShowVote", Message::kReliable);
++}
++RB4_REPLACE_ONLINE(0xd2e1c0, "OnlineShow::Poll", Poll, &original_poll);
++
++// ---- On screen
++
++struct Choice {
++    u32 button;  // of a pad; a guitar's fret and a drum of that color are the same
++    ImU32 color;
++};
++constexpr Choice kChoices[] = {{0x4000, IM_COL32(74, 190, 84, 255)},
++                               {0x2000, IM_COL32(226, 58, 58, 255)},
++                               {0x1000, IM_COL32(240, 200, 48, 255)},
++                               {0x8000, IM_COL32(58, 120, 232, 255)}};
++
++class ShowLayer final : public ImGui::Layer {
++public:
++    void Draw() override {
++        const auto now = Clock::now();
++        std::lock_guard lock(g_mutex);
++        const ImGuiViewport* viewport = ImGui::GetMainViewport();
++        ImDrawList* draw = ImGui::GetForegroundDrawList();
++        ImFont* font = LauncherFont();
++        const float k = viewport->Size.y / 1080.0f;  // laid out for 1080 lines
++        const float centre = viewport->Pos.x + viewport->Size.x * 0.5f;
++        const auto text = [&](float x, float y, float size, ImU32 color, const std::string& words, float widest) {
++            const float w = font->CalcTextSizeA(size, FLT_MAX, 0.0f, words.c_str()).x;
++            if (w > widest) size *= widest / w;
++            draw->AddText(font, size, ImVec2(x, y), color, words.c_str());
++        };
++        const auto middle = [&](float y, float size, ImU32 color, const std::string& words) {
++            text(centre - font->CalcTextSizeA(size, FLT_MAX, 0.0f, words.c_str()).x * 0.5f, y, size, color, words, FLT_MAX);
++        };
++        if (!Open(now)) {
++            if (now >= g_note_until) return;
++            const float half = font->CalcTextSizeA(34.0f * k, FLT_MAX, 0.0f, g_note.c_str()).x * 0.5f + 32.0f * k;
++            const float top = viewport->Pos.y + 40.0f * k;
++            draw->AddRectFilled(ImVec2(centre - half, top), ImVec2(centre + half, top + 70.0f * k), IM_COL32(16, 16, 20, 235), 18.0f * k);
++            middle(top + 16.0f * k, 34.0f * k, IM_COL32(255, 159, 46, 255), g_note);
++            return;
++        }
++        const bool decided = g_vote.winner != kNone;
++        const float row_h = 104.0f * k, gap = 12.0f * k, half = 520.0f * k, pad = 36.0f * k;
++        const float height = 150.0f * k + float(g_vote.options.size()) * (row_h + gap) + 34.0f * k;
++        const float top = viewport->Pos.y + (viewport->Size.y - height) * 0.5f;
++        draw->AddRectFilled(viewport->Pos, ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y), IM_COL32(0, 0, 0, 150));
++        draw->AddRectFilled(ImVec2(centre - half, top), ImVec2(centre + half, top + height), IM_COL32(16, 16, 20, 245), 26.0f * k);
++        middle(top + 28.0f * k, 26.0f * k, IM_COL32(170, 170, 180, 255),
++               "Song " + std::to_string(g_vote.place) + " of " + std::to_string(g_vote.songs));
++        middle(top + 62.0f * k, 46.0f * k, IM_COL32(255, 255, 255, 255), decided ? "Next song" : "Vote for the next song");
++        float y = top + 134.0f * k;
++        for (size_t i = 0; i < g_vote.options.size() && i < std::size(kChoices); ++i, y += row_h + gap) {
++            const Option& option = g_vote.options[i];
++            const bool lit = decided ? g_vote.winner == i : g_vote.mine == i;
++            const int alpha = decided && !lit ? 70 : 255;
++            const auto faded = [&](ImU32 color) { return (color & ~IM_COL32_A_MASK) | (ImU32(alpha) << IM_COL32_A_SHIFT); };
++            const ImVec2 a(centre - half + pad, y), b(centre + half - pad, y + row_h);
++            draw->AddRectFilled(a, b, lit ? IM_COL32(52, 52, 62, 255) : IM_COL32(30, 30, 36, 255), 18.0f * k);
++            if (lit) draw->AddRect(a, b, kChoices[i].color, 18.0f * k, 0, 4.0f * k);
++            const float cy = y + row_h * 0.5f;
++            draw->AddCircleFilled(ImVec2(a.x + 54.0f * k, cy), 26.0f * k, faded(kChoices[i].color), 40);
++            const float x = a.x + 104.0f * k, widest = b.x - 170.0f * k - x;
++            text(x, y + 16.0f * k, 38.0f * k, faded(IM_COL32(255, 255, 255, 255)), option.title, widest);
++            text(x, y + 61.0f * k, 26.0f * k, faded(IM_COL32(180, 180, 190, 255)), option.artist, widest);
++            for (u32 v = 0; v < std::min(option.votes, 4u); ++v) {
++                draw->AddCircleFilled(ImVec2(b.x - (34.0f + 34.0f * float(v)) * k, cy), 11.0f * k, faded(IM_COL32(255, 159, 46, 255)), 24);
++            }
++        }
++        if (!decided) {
++            constexpr float kWhole = 20.0f;  // seconds, the server's
++            const float left = std::clamp(std::chrono::duration<float>(g_vote.ends - now).count() / kWhole, 0.0f, 1.0f);
++            const float x = centre - half + pad, w = 2.0f * (half - pad);
++            draw->AddRectFilled(ImVec2(x, y + 8.0f * k), ImVec2(x + w * left, y + 16.0f * k), IM_COL32(255, 159, 46, 255), 4.0f * k);
++        }
++    }
++    bool ShouldKeepDrawing() override {
++        const auto now = Clock::now();
++        std::lock_guard lock(g_mutex);
++        return Open(now) || now < g_note_until;
++    }
++};
++
++ShowLayer g_layer;
++
++} // namespace
++
++std::string OnlineShowName() {
++    return kLengths[g_length] ? std::to_string(kLengths[g_length]) + " Songs" : "Off";
++}
++
++void NextOnlineShow() {
++    g_length = (g_length + 1) % std::size(kLengths);
++    Log("online show: %s", OnlineShowName().c_str());
++}
++
++void RegisterOnlineShow() {
++    ImGui::Layer::AddLayer(&g_layer);
++}
++
++// A pad's latest read, before the game sees it (lib_pad.cpp): while the band votes, only for that. Start still opens its
++// menu.
++void OnlineShowFilter(s32 handle, OrbisPadData* data) {
++    constexpr u32 kStart = 0x8;
++    struct Held {
++        u32 before = 0, hidden = 0;  // hidden: still held from the vote
++    };
++    static std::map<s32, Held> pads;
++    const auto now = Clock::now();
++    std::lock_guard lock(g_mutex);
++    auto& [before, hidden] = pads[handle];
++    const u32 buttons = u32(data->buttons);
++    const u32 pressed = buttons & ~std::exchange(before, buttons);
++    hidden &= buttons;
++    if (Open(now)) {
++        hidden |= buttons & ~kStart;
++        for (size_t i = 0; i < g_vote.options.size() && i < std::size(kChoices); ++i) {
++            if (g_vote.winner != kNone || !(pressed & kChoices[i].button)) continue;
++            g_vote.mine = i;
++            g_vote_to_send = true;
++        }
++        data->leftStick = data->rightStick = {128, 128};
++        data->analogButtons = {};
++        std::fill(std::begin(data->deviceUniqueData), std::end(data->deviceUniqueData), u8(0));
++    }
++    data->buttons = decltype(data->buttons)(buttons & ~hidden);
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/online_show.h b/src/rb4native/host/online_show.h
+new file mode 100644
+index 00000000..35fd6a1b
+--- /dev/null
++++ b/src/rb4native/host/online_show.h
+@@ -0,0 +1,16 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Play a Show online (online_show.cpp).
++
++#pragma once
++
++#include <string>
++
++namespace rb4 {
++
++/// How many songs the shows have that this player leads, for the Start menu: "Off" or "5 Songs".
++std::string OnlineShowName();
++void NextOnlineShow();
++
++} // namespace rb4
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 2f2e08a7..cb576694 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -51,6 +51,7 @@ void RegisterSaveData();
+ void RegisterTrophies();
+ void RegisterAudio();
+ void RegisterQuitPrompt();
++void RegisterOnlineShow();  // online_show.cpp
+ void RegisterPad();
+ void RegisterNetwork();
+ void RegisterDiscordPresence();
+@@ -68,6 +69,7 @@ void RegisterAllImports() {
+     RegisterTrophies();
+     RegisterAudio();
+     RegisterQuitPrompt();
++    RegisterOnlineShow();
+     RegisterPad();
+     RegisterNetwork();
+     RegisterDiscordPresence();
+diff --git a/src/rb4native/host/start_menu.cpp b/src/rb4native/host/start_menu.cpp
+index 91e84528..91006d73 100644
+--- a/src/rb4native/host/start_menu.cpp
++++ b/src/rb4native/host/start_menu.cpp
+@@ -23,6 +23,7 @@
+ #include <string>
+ #include <utility>
+ 
++#include "rb4native/host/online_show.h"
+ #include "rb4native/host/play_options.h"
+ #include "rb4native/host/redirect.h"
+ #include "rb4native/host/stage.h"
+@@ -331,6 +332,16 @@ SYSV Node* MenuLogo(Node* result, Array* command) {
+     return result;
+ }
+ 
++// {rb4pc_online_show}, {rb4pc_online_show 1 list 3}: how many songs an online show has, as the logo above.
++SYSV Node* OnlineShow(Node* result, Array* command) {
++    const bool change = command->size > 3 && command->nodes[3].type == kInt;
++    if (change) NextOnlineShow();
++    const Node words = Words(("Online Show: " + OnlineShowName()).c_str());
++    if (change) SetRow(command, u64(command->nodes[3].integer), words);
++    *result = words;
++    return result;
++}
++
+ // {rb4pc_lyrics_color}, {rb4pc_lyrics_color 1 list 4}: the karaoke lyrics' color, as the logo above.
+ SYSV Node* LyricsColor(Node* result, Array* command) {
+     const bool change = command->size > 3 && command->nodes[3].type == kInt;
+@@ -439,6 +450,7 @@ SYSV void RegisterFunctions(const char* name, void* function) {
+     reg(MakeSymbol("rb4pc_stage_move"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&StageMove)));
+     reg(MakeSymbol("rb4pc_menu_logo"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&MenuLogo)));
+     reg(MakeSymbol("rb4pc_lyrics_color"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&LyricsColor)));
++    reg(MakeSymbol("rb4pc_online_show"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&OnlineShow)));
+     reg(MakeSymbol("rb4pc_performance"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&Performance)));
+ }
+ 
+-- 
+2.43.0
+

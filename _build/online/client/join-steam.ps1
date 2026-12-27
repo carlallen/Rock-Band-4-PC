@@ -2,7 +2,9 @@
 # play.ps1 has the host's server make the account, once Steam connects the two.
 $ErrorActionPreference = 'Stop'
 $Game = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-$Folder = Join-Path $Game 'userdata\online\friend'
+$Online = Join-Path $Game 'userdata\online' # up to 1.2.6, and until the launcher has moved it
+if (-not (Test-Path -LiteralPath $Online)) { $Online = Join-Path $Game 'user\online' }
+$Folder = Join-Path $Online 'friend'
 $playerFile = Join-Path $Folder 'player.json'
 $Hidden = $env:RB4_ONLINE_HIDDEN -eq '1' # run by the launcher, without a window
 if ($Hidden) { . (Join-Path $PSScriptRoot 'ask.ps1') }

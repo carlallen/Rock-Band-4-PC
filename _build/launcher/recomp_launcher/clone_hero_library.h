@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "convert.h"
@@ -42,6 +43,8 @@ struct CloneHeroScan {
 };
 // Reads the folder against the index (a thread's work: a big library takes a while).
 CloneHeroScan ScanCloneHero(const std::filesystem::path& exe_dir);
+// The songs made (the index): their add-on folders' names and the songs' paths, UTF-8.
+std::vector<std::pair<std::string, std::string>> CloneHeroMadeSongs(const std::filesystem::path& exe_dir);
 // Records what a conversion of the library made, and what failed (not tried again until it changes).
 void SaveCloneHeroIndex(const std::filesystem::path& exe_dir, const Conversion::Progress& made);
 

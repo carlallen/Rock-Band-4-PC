@@ -387,6 +387,44 @@ template <class F>
 bool Fields(F& f, Is<BigEndingReport> auto& m) {
     return All(f, m.song, m.hit);
 }
+template <class F>
+bool Fields(F& f, Is<ShowLength> auto& m) {
+    return All(f, m.songs);
+}
+template <class F>
+bool Fields(F& f, Is<ShowSongs> auto& m) {
+    // The game's side writes nothing but numbers and flags: a text is its length and its characters.
+    uint32_t count = static_cast<uint32_t>(m.songs.size());
+    if (!All(f, m.vote, count) || count > kMaxShowSongs) {
+        return false;
+    }
+    if constexpr (requires { m.songs.resize(count); }) {
+        m.songs.resize(count);
+    }
+    for (auto& song : m.songs) {
+        uint32_t length = static_cast<uint32_t>(song.name.size());
+        if (!All(f, song.parts, length) || length > kMaxTextBytes) {
+            return false;
+        }
+        if constexpr (requires { song.name.resize(length); }) {
+            song.name.resize(length);
+        }
+        for (auto& each : song.name) {
+            uint32_t character = static_cast<unsigned char>(each);
+            if (!f(character)) {
+                return false;
+            }
+            if constexpr (requires { each = 'a'; }) {
+                each = static_cast<char>(character);
+            }
+        }
+    }
+    return true;
+}
+template <class F>
+bool Fields(F& f, Is<ShowVote> auto& m) {
+    return All(f, m.vote, m.option);
+}
 
 // The layout of a player's results (40a74b60, and 40a764b0 to read them). When reading, every number
 // but the score is skipped. When writing, it is 0.
@@ -500,6 +538,9 @@ SOMP_MESSAGE(PlayerReport)
 SOMP_MESSAGE(SaveReport)
 SOMP_MESSAGE(PhraseReport)
 SOMP_MESSAGE(BigEndingReport)
+SOMP_MESSAGE(ShowLength)
+SOMP_MESSAGE(ShowSongs)
+SOMP_MESSAGE(ShowVote)
 #undef SOMP_MESSAGE
 
 } // namespace Somp

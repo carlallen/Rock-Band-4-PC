@@ -1,0 +1,36 @@
+From 3230778c28820f2bc08e426ddaf12ac325c700ae Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 11:08:10 -0500
+Subject: [PATCH] rb4 renderer: shadow maps without squares: filtered, and
+ larger ones for point lights
+
+---
+ src/rb4/renderer/backend.cpp | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/rb4/renderer/backend.cpp b/src/rb4/renderer/backend.cpp
+index 23cd28ae..b7dc629e 100644
+--- a/src/rb4/renderer/backend.cpp
++++ b/src/rb4/renderer/backend.cpp
+@@ -197,9 +197,15 @@ void AddPixels(std::vector<Gpu::Pixels>& pixels, const PixelData* data, u32 laye
+ // smaller than the engine's texture says, which its draws and reads, in shares of it, do not see.
+ float ShadowScale(const TextureObject& t) {
+     const int size = LauncherPicture().shadow_size;
+-    return size && t.Width() && t.Name() && std::strcmp(t.Name(), "Spot Shadow Depth TexArray") == 0
+-               ? float(size) / float(t.Width())
+-               : 1.0f;
++    const char* const name = t.Name();
++    if (!t.Width() || !name) {
++        return 1.0f;
++    }
++    if (std::strcmp(name, "Point Light Shadowmap") == 0) { // six of them, 256 to 1024
++        const u32 least = size == 8192 ? 2048 : size == 0 ? 1024 : 0;
++        return std::max(1.0f, float(least) / float(t.Width()));
++    }
++    return size && std::strcmp(name, "Spot Shadow Depth TexArray") == 0 ? float(size) / float(t.Width()) : 1.0f;
+ }
+ 
+ // Which of the game's logos a texture is, known by its pixels: the title screen's (rb4_logo_temp), or one of
+-- 
+2.43.0
+

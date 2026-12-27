@@ -1,0 +1,1261 @@
+From 6c2f499a0610d96373e60d4759a0ac4b8124783c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 18:11:42 -0500
+Subject: [PATCH] Local Band, step 2: the host's songs on each friend's own PC,
+ judged in the host's game
+
+---
+ CMakeLists.txt                         |   1 +
+ src/rb4native/host/lib_audioin.cpp     |  20 +-
+ src/rb4native/host/lib_files.cpp       |   4 +
+ src/rb4native/host/lib_pad.cpp         |  27 +-
+ src/rb4native/host/local_band.cpp      | 352 ++++++++++++++++++++---
+ src/rb4native/host/local_band.h        |  67 ++++-
+ src/rb4native/host/local_band_song.cpp | 380 +++++++++++++++++++++++++
+ src/rb4native/host/play_options.cpp    |   2 +
+ src/rb4native/host/runtime.cpp         |   2 +
+ src/rb4native/host/start_menu.cpp      |  10 +
+ 10 files changed, 825 insertions(+), 40 deletions(-)
+ create mode 100644 src/rb4native/host/local_band_song.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5fc9e9d5..6cfe9d7e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1232,6 +1232,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/lib_trophy.cpp
+     src/rb4native/host/local_band.cpp
+     src/rb4native/host/local_band.h
++    src/rb4native/host/local_band_song.cpp
+     src/rb4native/host/log.cpp
+     src/rb4native/host/log.h
+     src/rb4native/host/mounts.cpp
+diff --git a/src/rb4native/host/lib_audioin.cpp b/src/rb4native/host/lib_audioin.cpp
+index 1c2bf745..60d1e208 100644
+--- a/src/rb4native/host/lib_audioin.cpp
++++ b/src/rb4native/host/lib_audioin.cpp
+@@ -20,9 +20,13 @@
+ #include "core/user_settings.h"
+ #include "imports.h"
+ #include "input/instruments.h"
++#include "local_band.h"
+ #include "log.h"
+ 
+ namespace rb4 {
++
++int SeatOfUser(s32 user);  // lib_pad.cpp
++
+ namespace {
+ 
+ constexpr s32 kInvalidHandle = s32(0x80260101);
+@@ -34,6 +38,7 @@ constexpr s32 kPortFull = s32(0x80260107);
+ constexpr s32 kNotOpened = s32(0x80260109);
+ constexpr u32 kSilentDeviceNone = 1;
+ constexpr size_t kPorts = 7;
++constexpr s32 kFirstUser = 1000;  // player 1's PS4 user
+ 
+ // The device with exactly this name, else one differing only by the number Windows gives a device
+ // plugged in again.
+@@ -57,6 +62,7 @@ std::optional<SDL_AudioDeviceID> FindRecordingDevice(const std::string& name) {
+ 
+ struct Port {
+     std::mutex mutex;
++    s32 user = 0;
+     u32 frames = 0;     // per Input call
+     u32 freq = 0;
+     u32 channels = 0;   // 1 or 2, 16-bit
+@@ -171,6 +177,7 @@ SYSV s32 sceAudioInOpen(s32 user, u32 type, u32 index, u32 frames, u32 freq, u32
+     if (format != 0 && format != 2) return kInvalidParam;  // 16-bit mono, 16-bit stereo
+     if (freq != 16000 && freq != 48000) return kInvalidFreq;
+     auto port = std::make_shared<Port>();
++    port->user = user;
+     port->frames = frames;
+     port->freq = freq;
+     port->channels = format == 2 ? 2 : 1;
+@@ -214,13 +221,22 @@ SYSV s32 sceAudioInInput(s32 handle, void* out) {
+     const auto port = PortOf(handle);
+     if (!port) return kNotOpened;
+     std::lock_guard lock(port->mutex);
+-    return port->Read(static_cast<s16*>(out));
++    auto* samples = static_cast<s16*>(out);
++    // Local Band: a friend's microphone comes from their PC, and this player's goes to the host's.
++    if (const int seat = SeatOfUser(port->user)) {
++        band::TakeVoice(seat, samples, port->frames, port->freq);
++        for (u32 f = port->channels == 2 ? port->frames : 0; f-- > 0;) samples[f * 2] = samples[f * 2 + 1] = samples[f];
++        return s32(port->frames);
++    }
++    const s32 read = port->Read(samples);
++    if (read > 0 && port->user == kFirstUser) band::SendVoice(samples, u32(read), port->channels, port->freq);
++    return read;
+ }
+ 
+ SYSV s32 sceAudioInGetSilentState(s32 handle) {
+     const auto port = PortOf(handle);
+     if (!port) return kNotOpened;
+-    return port->none ? s32(kSilentDeviceNone) : 0;
++    return port->none && !SeatOfUser(port->user) ? s32(kSilentDeviceNone) : 0;
+ }
+ 
+ }  // namespace
+diff --git a/src/rb4native/host/lib_files.cpp b/src/rb4native/host/lib_files.cpp
+index 4b0bc888..e55ee767 100644
+--- a/src/rb4native/host/lib_files.cpp
++++ b/src/rb4native/host/lib_files.cpp
+@@ -31,6 +31,9 @@ namespace fs = std::filesystem;
+ namespace rb4 {
+ 
+ void DiscordNoteFile(const std::filesystem::path& host);  // discord_presence.cpp: a song about to play
++namespace band {
++void NoteFile(const std::filesystem::path& host);  // local_band_song.cpp: the same
++}
+ 
+ // Set by main: the folder /app0 is (the installed game), and where the writable ones live.
+ fs::path g_app0;
+@@ -212,6 +215,7 @@ s32 Open(const char* guest_path, s32 flags, s32 mode) {
+         file->append = flags & O_APPEND;
+         if (access == 0) {  // read only
+             DiscordNoteFile(host);
++            band::NoteFile(host);
+         }
+     }
+     std::lock_guard lock(g_mutex);
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index b7e9d5af..53de560d 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -905,12 +905,23 @@ void SamplePads() {
+                 latest = NoController();
+                 if (Connected(player)) ReadController(player, *latest);
+             }
+-            if (band::Watching()) {
++            if (band::Playing() && !band::Watching()) {
++                // The host's song on this PC: both games have the controller. Only the host's pauses.
++                band::SendPad(ToHost(*g_latest[0], DeviceClass(1)), true);
++                constexpr u32 kPause = 0x8;  // Options
++                g_latest[0]->buttons = static_cast<Buttons>(static_cast<u32>(g_latest[0]->buttons) & ~kPause);
++            } else if (band::Watching()) {
+                 // The host's game has this player's controller, and this one none.
+-                band::SendPad(ToHost(*g_latest[0], DeviceClass(1)));
++                band::SendPad(ToHost(*g_latest[0], DeviceClass(1)), false);
+                 g_latest[0] = NoController();
+                 g_latest[0]->connected = true;
+                 g_latest[0]->connectedCount = 1;
++                // Behind the host's picture, this game goes to its main menu by itself, for the songs.
++                constexpr u32 kCross = 0x4000;
++                const auto time = std::chrono::steady_clock::now().time_since_epoch();
++                if (band::Pressing() && time % std::chrono::milliseconds(1500) < std::chrono::milliseconds(100)) {
++                    g_latest[0]->buttons = static_cast<Buttons>(kCross);
++                }
+             }
+             for (auto& [handle, info] : g_handles) {
+                 if (info.samples.size() >= size_t(kMaxData)) info.samples.pop_front();
+@@ -929,6 +940,7 @@ SYSV s32 scePadInit() {
+     Input::MidiDrums::SetMenuCheck(&MenusHere);
+     ScanControllers();
+     LoginDevicePlayers();
++    band::Start();
+     static std::once_flag sampling;
+     std::call_once(sampling, [] { std::thread(SamplePads).detach(); });
+     return 0;
+@@ -1116,6 +1128,17 @@ void SeatGuests() {
+     }
+ }
+ 
++// The player a friend is here, or 0; and the seat of the friend who is this PS4 user, or 0.
++int PlayerOfSeat(int seat) {
++    std::lock_guard lock(g_mutex);
++    return g_guests[size_t(seat - 1)];
++}
++int SeatOfUser(s32 user) {
++    if (!band::IsHost()) return 0;
++    std::lock_guard lock(g_mutex);
++    return GuestSeat(user - kFirstUser + 1);
++}
++
+ // The friend who is this PS4 user, or an empty name.
+ std::string GuestName(s32 user) {
+     if (!band::IsHost()) return {};
+diff --git a/src/rb4native/host/local_band.cpp b/src/rb4native/host/local_band.cpp
+index 71537b38..5c259ace 100644
+--- a/src/rb4native/host/local_band.cpp
++++ b/src/rb4native/host/local_band.cpp
+@@ -12,6 +12,7 @@
+ #include <optional>
+ #include <string_view>
+ #include <thread>
++#include <utility>
+ 
+ #ifdef _WIN32
+ #include <winsock2.h>
+@@ -32,10 +33,6 @@ constexpr SOCKET INVALID_SOCKET = -1;
+ #include "core/user_settings.h"
+ #include "log.h"
+ 
+-namespace rb4 {
+-bool InMenus();  // quit_prompt.cpp
+-}
+-
+ namespace rb4::band {
+ namespace {
+ 
+@@ -43,7 +40,11 @@ using Clock = std::chrono::steady_clock;
+ using Bytes = std::vector<std::uint8_t>;
+ 
+ constexpr std::uint16_t kPort = 8460;  // the server's (_build/online/server/config.mjs, apiPort)
+-enum Kind : std::uint8_t { kPad = 1, kHere = 2, kGone = 3, kHost = 4, kPicture = 5, kShown = 6 };
++// 2 to 4 are the server's own. A pad is followed by the song's time it was made at (kNoTime: none).
++enum Kind : std::uint8_t {
++    kPad = 1, kHere = 2, kGone = 3, kHost = 4, kPicture = 5, kShown = 6,
++    kState = 7, kSong = 8, kGo = 9, kHolding = 10, kWithout = 11, kPing = 12, kPong = 13, kVoice = 14,
++};
+ constexpr std::uint32_t kMaxMessage = 1024 * 1024 + 2;
+ constexpr std::uint32_t kMaxWidth = 1920, kMaxHeight = 540;
+ constexpr auto kPictureTime = std::chrono::milliseconds(66);
+@@ -53,27 +54,82 @@ constexpr auto kSilent = std::chrono::seconds(2);    // no pad for this long: ne
+ constexpr auto kStale = std::chrono::seconds(5);     // no picture for this long: this game's own again
+ constexpr auto kPadAgain = std::chrono::milliseconds(250);
+ 
++struct Timed {
++    Pad pad;
++    float time;
++};
++static_assert(sizeof(Timed) == 28);
++
++struct Voice {
++    float time;  // of the song, at its end
++    std::vector<std::int16_t> samples;
++};
++
+ struct Seat {
+     std::string name;
+-    std::deque<Pad> pads;
++    std::deque<Voice> voice;
++    size_t voice_at = 0;  // in the first of them
++    std::deque<Timed> pads;
+     Pad pad;
+     Clock::time_point heard{};
+     int underway = 0;
++    With with = With::kNothing;
++    Holding holding;
++    std::uint32_t song = 0;
++    float delay = 60.0f;  // ms, until measured
++    // How the song's pads came: for the log.
++    int stamped = 0, late = 0;
++    float latest = 0.0f;
+ };
+ 
+-std::mutex g_mutex;  // all of these
+-std::condition_variable g_work;
++// Never destroyed, what the connection's threads use: they run until the program is gone.
++std::mutex& g_mutex = *new std::mutex;  // all of these
++std::condition_variable& g_work = *new std::condition_variable;
+ bool g_connected = false;
+-std::deque<Bytes> g_out;
+-std::array<Seat, kSeats> g_seats;
+-std::optional<Picture> g_raw;  // the host's next picture, not compressed yet
++std::deque<Bytes>& g_out = *new std::deque<Bytes>;
++std::array<Seat, kSeats>& g_seats = *new std::array<Seat, kSeats>;
++std::optional<Picture>& g_raw = *new std::optional<Picture>;  // the host's next picture, not compressed yet
+ bool g_compressing = false;
+ Clock::time_point g_next_picture{};
+ bool g_host_here = false;
+-std::shared_ptr<const Picture> g_shown;
++std::shared_ptr<const Picture>& g_shown = *new std::shared_ptr<const Picture>;
+ Clock::time_point g_shown_at{}, g_pad_at{};
+ Pad g_pad;
+-std::atomic<bool> g_host_menus{true};
++bool g_host_menus = true, g_host_song = false;
++std::optional<Song> g_song;
++std::uint32_t g_go = 0;
++bool g_playing = false;
++std::atomic<bool> g_pressing{false};
++// The song's clock, from its last frame.
++float g_song_ms = kNoTime, g_song_rate = 1.0f;
++std::array<float, kSeats> g_offsets{};
++Clock::time_point g_song_at{};
++bool g_running = false;  // the host: a song is on and not paused
++int g_state_told = -1;
++Clock::time_point g_ping_at{};
++
++bool g_singing = false;
++
++// The song's time now, with what is added to judge a hit; kNoTime without a song that runs. g_mutex held.
++float SongTime(int seat = 0) {
++    const auto since = Clock::now() - g_song_at;
++    if (g_song_ms == kNoTime || since > std::chrono::milliseconds(250)) return kNoTime;
++    return g_song_ms + std::chrono::duration<float, std::milli>(since).count() * g_song_rate +
++           (seat ? g_offsets[size_t(seat - 1)] : 0.0f);
++}
++
++std::uint32_t Milliseconds() {
++    return std::uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
++}
++
++void SayHowLate(Seat& s) {
++    if (s.stamped) {
++        Log("local band: %s: %d changes of the controller, %d too late (at most %.0f ms)", s.name.c_str(), s.stamped,
++            s.late, s.latest);
++    }
++    s.stamped = s.late = 0;
++    s.latest = 0.0f;
++}
+ 
+ Bytes Pack(Kind kind, int seat, const void* data, size_t size) {
+     Bytes message(6 + size);
+@@ -170,11 +226,11 @@ void TakePicture(const Bytes& data) {
+     int w = 0, h = 0, channels = 0;
+     auto picture = std::make_shared<Picture>();
+     // The sizes first: what comes from another PC decides no more than kMaxWidth by kMaxHeight here.
+-    if (data.size() < 2 || !stbi_info_from_memory(data.data() + 1, int(data.size() - 1), &w, &h, &channels) || w < 1 ||
++    if (data.empty() || !stbi_info_from_memory(data.data(), int(data.size()), &w, &h, &channels) || w < 1 ||
+         h < 1 || std::uint32_t(w) > kMaxWidth || std::uint32_t(h) > kMaxHeight) {
+         return;
+     }
+-    stbi_uc* pixels = stbi_load_from_memory(data.data() + 1, int(data.size() - 1), &w, &h, &channels, 4);
++    stbi_uc* pixels = stbi_load_from_memory(data.data(), int(data.size()), &w, &h, &channels, 4);
+     if (!pixels) return;
+     picture->rgba.assign(pixels, pixels + size_t(w) * size_t(h) * 4);
+     stbi_image_free(pixels);
+@@ -182,7 +238,6 @@ void TakePicture(const Bytes& data) {
+     picture->height = std::uint32_t(h);
+     static std::uint32_t number = 0;
+     picture->number = ++number;
+-    g_host_menus = data[0] != 0;
+     std::lock_guard lock(g_mutex);
+     if (number == 1) Log("local band: the host's picture is here (%d x %d)", w, h);
+     g_shown = std::move(picture);
+@@ -199,6 +254,22 @@ void Take(std::uint8_t kind, std::uint8_t seat, const Bytes& data) {
+             std::lock_guard lock(g_mutex);
+             g_host_here = data[0] != 0;
+             Log("local band: the host is %s", g_host_here ? "there" : "not there");
++        } else if (kind == kState && data.size() == 2) {
++            std::lock_guard lock(g_mutex);
++            g_host_menus = data[0] != 0;
++            g_host_song = data[1] != 0;
++        } else if (kind == kSong && data.size() == sizeof(Song)) {
++            std::lock_guard lock(g_mutex);
++            g_song.emplace();
++            std::memcpy(&*g_song, data.data(), sizeof(Song));
++            g_song->name[sizeof(g_song->name) - 1] = 0;
++            g_song->speed = std::clamp(g_song->speed, 50, 200);
++        } else if (kind == kGo && data.size() == 4) {
++            std::lock_guard lock(g_mutex);
++            std::memcpy(&g_go, data.data(), 4);
++        } else if (kind == kPing) {
++            std::lock_guard lock(g_mutex);
++            Queue(Pack(kPong, 0, data.data(), data.size()));
+         }
+         return;
+     }
+@@ -211,18 +282,46 @@ void Take(std::uint8_t kind, std::uint8_t seat, const Bytes& data) {
+         Log("local band: %s joined (seat %d)", s.name.c_str(), seat);
+     } else if (kind == kGone) {
+         Log("local band: %s left (seat %d)", s.name.c_str(), seat);
++        SayHowLate(s);
+         s = {};
+     } else if (kind == kShown) {
+         s.underway = std::max(0, s.underway - 1);
+-    } else if (kind == kPad && data.size() == sizeof(Pad)) {
+-        Pad pad;
+-        std::memcpy(&pad, data.data(), sizeof(pad));
+-        pad.unique_size = std::min<std::uint8_t>(pad.unique_size, sizeof(pad.unique));
++    } else if (kind == kPad && data.size() == sizeof(Timed)) {
++        Timed timed;
++        std::memcpy(&timed, data.data(), sizeof(timed));
++        timed.pad.unique_size = std::min<std::uint8_t>(timed.pad.unique_size, sizeof(timed.pad.unique));
+         s.heard = Clock::now();
+-        if (s.pads.size() < 64) s.pads.push_back(pad);
++        if (s.pads.size() < 2048) s.pads.push_back(timed);
++    } else if (kind == kVoice && data.size() > 4) {
++        Voice voice;
++        std::memcpy(&voice.time, data.data(), 4);
++        voice.samples.resize((data.size() - 4) / 2);
++        std::memcpy(voice.samples.data(), data.data() + 4, voice.samples.size() * 2);
++        if (s.voice.size() < 1024) s.voice.push_back(std::move(voice));
++    } else if (kind == kHolding && data.size() == sizeof(Holding)) {
++        std::memcpy(&s.holding, data.data(), sizeof(Holding));
++        if (s.holding.number == s.song && s.with != With::kWithout) s.with = With::kHolding;
++    } else if (kind == kWithout && data.size() == 4) {
++        std::uint32_t number = 0;
++        std::memcpy(&number, data.data(), 4);
++        if (number == s.song) {
++            s.with = With::kWithout;
++            Log("local band: %s cannot play this song on their PC, and watches it", s.name.c_str());
++        }
++    } else if (kind == kPong && data.size() == 4) {
++        std::uint32_t sent = 0;
++        std::memcpy(&sent, data.data(), 4);
++        const float one_way = float(Milliseconds() - sent) * 0.5f;
++        // Quickly up, slowly down: a start must not count on a delay that was good once.
++        if (one_way < 5000.0f) s.delay += (one_way - s.delay) * (one_way > s.delay ? 0.5f : 0.1f);
+     }
+ }
+ 
++// Whether a friend is to get a picture: not one who plays the song on their own PC.
++bool Waits(const Seat& s) {
++    return !s.name.empty() && s.underway < kUnderway && !(g_running && s.with == With::kPlaying);
++}
++
+ // The host: its picture compressed, for the friends who are ready for one.
+ void Compress() {
+     for (;;) {
+@@ -233,7 +332,7 @@ void Compress() {
+             raw = std::move(*g_raw);
+             g_raw.reset();
+         }
+-        Bytes out{std::uint8_t(InMenus() ? 1 : 0)};
++        Bytes out;
+         out.reserve(100'000);
+         stbi_write_jpg_to_func(
+             [](void* context, void* data, int size) {
+@@ -245,7 +344,7 @@ void Compress() {
+         g_compressing = false;
+         for (int i = 0; i < kSeats; ++i) {
+             Seat& s = g_seats[size_t(i)];
+-            if (s.name.empty() || s.underway >= kUnderway) continue;
++            if (!Waits(s)) continue;
+             ++s.underway;
+             Queue(Pack(kPicture, i + 1, out.data(), out.size()));
+         }
+@@ -291,7 +390,9 @@ void Run() {
+         }
+         {
+             std::lock_guard lock(g_mutex);
+-            g_connected = g_host_here = false;
++            g_connected = g_host_here = g_host_song = false;
++            g_host_menus = true;
++            g_state_told = -1;
+             for (Seat& seat : g_seats) seat = {};
+             g_work.notify_all();
+         }
+@@ -308,8 +409,6 @@ int Role() {
+         const std::string_view name = chosen ? chosen : "";
+         return name == "host" ? 1 : name == "guest" ? 2 : 0;
+     }();
+-    static std::once_flag started;
+-    if (role) std::call_once(started, [] { std::thread(Run).detach(); });
+     return role;
+ }
+ 
+@@ -323,6 +422,11 @@ bool IsGuest() {
+     return Role() == 2;
+ }
+ 
++void Start() {
++    static std::once_flag started;
++    if (Role()) std::call_once(started, [] { std::thread(Run).detach(); });
++}
++
+ std::string GuestIn(int seat) {
+     std::lock_guard lock(g_mutex);
+     return g_seats[size_t(seat - 1)].name;
+@@ -332,8 +436,22 @@ Pad NextPad(int seat) {
+     std::lock_guard lock(g_mutex);
+     Seat& s = g_seats[size_t(seat - 1)];
+     // One state a sample, as they were made there; after a hitch of the connection, faster until they are used up.
+-    for (size_t take = s.pads.size() > 12 ? 3 : 1; take && !s.pads.empty(); --take) {
+-        s.pad = s.pads.front();
++    // Those of a song when it is there: a hit ahead of time would be judged as early.
++    const float now = SongTime(seat);
++    size_t due = 0;
++    while (due < s.pads.size() && (s.pads[due].time == kNoTime || !g_running || s.pads[due].time <= now)) ++due;
++    for (size_t take = due > 12 ? 3 : 1; take && due; --take, --due) {
++        const Timed& next = s.pads.front();
++        if (next.time != kNoTime && g_running) {
++            ++s.stamped;
++            const float late = now - next.time;
++            if (late > 25.0f) {
++                ++s.late;
++                s.latest = std::max(s.latest, late);
++            }
++        }
++        // Played before the host paused: not for the menu.
++        s.pad = next.time != kNoTime && !g_running ? Pad{.device_class = next.pad.device_class} : next.pad;
+         s.pads.pop_front();
+     }
+     if (Clock::now() - s.heard > kSilent) s.pad = {.device_class = s.pad.device_class};
+@@ -344,7 +462,7 @@ bool WantsPicture() {
+     if (!IsHost()) return false;
+     std::lock_guard lock(g_mutex);
+     return !g_compressing && Clock::now() >= g_next_picture &&
+-           std::ranges::any_of(g_seats, [](const Seat& s) { return !s.name.empty() && s.underway < kUnderway; });
++           std::ranges::any_of(g_seats, &Waits);
+ }
+ 
+ void SendPicture(std::vector<std::uint8_t> rgba, std::uint32_t width, std::uint32_t height) {
+@@ -360,7 +478,7 @@ void SendPicture(std::vector<std::uint8_t> rgba, std::uint32_t width, std::uint3
+ bool Watching() {
+     if (!IsGuest()) return false;
+     std::lock_guard lock(g_mutex);
+-    return g_host_here && g_shown && Clock::now() - g_shown_at < kStale;
++    return g_host_here && g_shown && Clock::now() - g_shown_at < kStale && !(g_playing && !g_host_menus);
+ }
+ 
+ std::shared_ptr<const Picture> HostPicture() {
+@@ -369,16 +487,186 @@ std::shared_ptr<const Picture> HostPicture() {
+ }
+ 
+ bool HostInMenus() {
++    std::lock_guard lock(g_mutex);
+     return g_host_menus;
+ }
+ 
+-void SendPad(const Pad& pad) {
++bool HostInSong() {
++    std::lock_guard lock(g_mutex);
++    return g_host_song;
++}
++
++bool HostHere() {
++    std::lock_guard lock(g_mutex);
++    return g_host_here;
++}
++
++void SendPad(const Pad& pad, bool stamped) {
+     std::lock_guard lock(g_mutex);
+     const auto now = Clock::now();
+     if (pad == g_pad && now - g_pad_at < kPadAgain) return;
+     g_pad = pad;
+     g_pad_at = now;
+-    if (g_out.size() < 64) Queue(Pack(kPad, 0, &pad, sizeof(pad)));
++    const Timed timed{pad, stamped ? SongTime(1) : kNoTime};
++    if (g_out.size() < 256) Queue(Pack(kPad, 0, &timed, sizeof(timed)));
++}
++
++std::optional<Song> TakeSong() {
++    std::lock_guard lock(g_mutex);
++    return std::exchange(g_song, std::nullopt);
++}
++
++void SendHolding(const Holding& holding) {
++    std::lock_guard lock(g_mutex);
++    Queue(Pack(kHolding, 0, &holding, sizeof(holding)));
++}
++
++void SendWithout(std::uint32_t number) {
++    std::lock_guard lock(g_mutex);
++    Queue(Pack(kWithout, 0, &number, sizeof(number)));
++}
++
++bool TakeGo(std::uint32_t number) {
++    std::lock_guard lock(g_mutex);
++    if (g_go != number) return false;
++    g_go = 0;
++    return true;
++}
++
++void SetPlaying(bool playing) {
++    std::lock_guard lock(g_mutex);
++    g_playing = playing;
++}
++
++bool Playing() {
++    if (!IsGuest()) return false;
++    std::lock_guard lock(g_mutex);
++    return g_playing;
++}
++
++void SetPressing(bool pressing) {
++    g_pressing = pressing;
++}
++
++bool Pressing() {
++    return g_pressing;
++}
++
++With SongWith(int seat) {
++    std::lock_guard lock(g_mutex);
++    const Seat& s = g_seats[size_t(seat - 1)];
++    return s.name.empty() ? With::kNothing : s.with;
++}
++
++Holding HoldingOf(int seat) {
++    std::lock_guard lock(g_mutex);
++    return g_seats[size_t(seat - 1)].holding;
++}
++
++float DelayTo(int seat) {
++    std::lock_guard lock(g_mutex);
++    return g_seats[size_t(seat - 1)].delay;
++}
++
++void SendSong(int seat, const Song& song) {
++    std::lock_guard lock(g_mutex);
++    Seat& s = g_seats[size_t(seat - 1)];
++    if (s.name.empty()) return;
++    SayHowLate(s);
++    s.with = With::kLoading;
++    s.song = song.number;
++    Queue(Pack(kSong, seat, &song, sizeof(song)));
++}
++
++void SendGo(int seat, std::uint32_t number, float in_ms) {
++    {
++        std::lock_guard lock(g_mutex);
++        Seat& s = g_seats[size_t(seat - 1)];
++        if (s.with == With::kHolding) s.with = With::kPlaying;
++    }
++    std::thread([seat, number, in_ms] {
++        if (in_ms > 0.0f) std::this_thread::sleep_for(std::chrono::duration<float, std::milli>(in_ms));
++        std::lock_guard lock(g_mutex);
++        Queue(Pack(kGo, seat, &number, sizeof(number)));
++    }).detach();
++}
++
++void PlayWithout(int seat) {
++    std::lock_guard lock(g_mutex);
++    g_seats[size_t(seat - 1)].with = With::kWithout;
++}
++
++void SendState(bool menus, bool in_song) {
++    std::lock_guard lock(g_mutex);
++    g_running = in_song && !menus;
++    const int state = menus | in_song << 1;
++    const auto now = Clock::now();
++    const bool ping = now - g_ping_at > std::chrono::seconds(1);  // the state too: a friend may have just come
++    if (state == g_state_told && !ping) return;
++    g_state_told = state;
++    if (ping) g_ping_at = now;
++    const std::uint8_t data[] = {menus, in_song};
++    const std::uint32_t time = Milliseconds();
++    for (int i = 0; i < kSeats; ++i) {
++        if (g_seats[size_t(i)].name.empty()) continue;
++        Queue(Pack(kState, i + 1, data, sizeof(data)));
++        if (ping) Queue(Pack(kPing, i + 1, &time, sizeof(time)));
++    }
++}
++
++void SongFrame(float ms, float rate, const float (&offsets)[kSeats]) {
++    std::lock_guard lock(g_mutex);
++    g_song_ms = ms;
++    g_song_rate = rate;
++    g_song_at = Clock::now();
++    std::ranges::copy(offsets, g_offsets.begin());
++}
++
++void SetSinging(bool singing) {
++    std::lock_guard lock(g_mutex);
++    g_singing = singing;
++}
++
++void SendVoice(const std::int16_t* samples, std::uint32_t frames, std::uint32_t channels, std::uint32_t rate) {
++    if (!IsGuest() || rate != 48000 || !frames || frames > 2048 || !channels) return;
++    std::lock_guard lock(g_mutex);
++    const float time = SongTime();
++    if (!g_singing || !g_playing || time == kNoTime || g_out.size() >= 256) return;
++    std::vector<std::uint8_t> data(4 + frames * 2);
++    std::memcpy(data.data(), &time, 4);
++    for (std::uint32_t i = 0; i < frames; ++i) std::memcpy(data.data() + 4 + i * 2, samples + i * channels, 2);
++    Queue(Pack(kVoice, 0, data.data(), data.size()));
++}
++
++void TakeVoice(int seat, std::int16_t* out, std::uint32_t frames, std::uint32_t rate) {
++    static std::array<Clock::time_point, kSeats> due{};  // one reader a seat
++    auto& next = due[size_t(seat - 1)];
++    const auto last = std::chrono::microseconds(std::uint64_t(frames) * 1'000'000 / std::max(rate, 1u));
++    const auto now = Clock::now();
++    next = next < now - std::chrono::milliseconds(200) ? now : next + last;
++    std::this_thread::sleep_until(next);
++
++    std::fill_n(out, frames, std::int16_t(0));
++    std::lock_guard lock(g_mutex);
++    Seat& s = g_seats[size_t(seat - 1)];
++    const float time = SongTime();
++    if (!g_running || time == kNoTime || rate != 48000) {
++        s.voice.clear();
++        s.voice_at = 0;
++        return;
++    }
++    constexpr float kTooLate = 100.0f;
++    while (!s.voice.empty() && time - s.voice.front().time > kTooLate) {
++        s.voice.pop_front();
++        s.voice_at = 0;
++    }
++    for (std::uint32_t i = 0; i < frames && !s.voice.empty() && s.voice.front().time <= time; ++i) {
++        out[i] = s.voice.front().samples[s.voice_at];
++        if (++s.voice_at == s.voice.front().samples.size()) {
++            s.voice.pop_front();
++            s.voice_at = 0;
++        }
++    }
+ }
+ 
+ }  // namespace rb4::band
+diff --git a/src/rb4native/host/local_band.h b/src/rb4native/host/local_band.h
+index 45c50f07..3f27fb19 100644
+--- a/src/rb4native/host/local_band.h
++++ b/src/rb4native/host/local_band.h
+@@ -1,19 +1,23 @@
+ // Local Band (the launcher's Online tab): friends play as local players 2 to 4 of the host's own game, so what the game
+ // has for one PC only (Rockudrama, Play a Show, Tour) can be played together. A friend's game sends its player's
+ // controller and shows the host's picture; the host's game has the controller as a local player's and sends its
+-// picture. Both are connected to RB4PC Online's server on 127.0.0.1 (a friend's through steam_join), which passes the
++// picture. A song runs on each PC: a friend's game plays it by itself, a moment ahead of the host's, and sends each
++// change of the controller with the time of the song it was made at. The host's game gets it when its own song is there,
++// so it judges what was played as if it had been played beside it. Both are connected to RB4PC Online's server on 127.0.0.1 (a friend's through steam_join), which passes the
+ // messages on (_build/online/server/band.mjs).
+ 
+ #pragma once
+ 
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+ namespace rb4::band {
+ 
+ constexpr int kSeats = 3;  // the friends, 1 to 3
++constexpr float kNoTime = -1e9f;
+ 
+ // A controller's state, as it goes over the connection.
+ struct Pad {
+@@ -33,9 +37,26 @@ struct Picture {
+     std::uint32_t number = 0;  // a new one for each
+ };
+ 
+-/// What the launcher chose (RB4_LOCAL_BAND). Connects at the first call, and again whenever the connection ends.
++/// A song the host's game loads, for one friend: what their game needs to play it too.
++struct Song {
++    std::uint32_t number = 0;  // of this start: a new one also when the song starts again
++    std::int32_t track = 0, difficulty = 0, score = 0, controller = 0;  // the player's, as BandUser has them
++    std::int32_t speed = 100;  // percent
++    char name[64] = {};
++};
++
++/// A game that has the song ready and waits for the word to start it, or to go on after a pause.
++struct Holding {
++    std::uint32_t number = 0;
++    std::uint32_t again = 0;  // after a pause: 1, and from which time of the song
++    float from = 0.0f;
++};
++
++/// What the launcher chose (RB4_LOCAL_BAND).
+ bool IsHost();
+ bool IsGuest();
++/// Connects, and again whenever the connection ends. Once the players are known: a friend signs in as theirs.
++void Start();
+ 
+ // ---- The host
+ 
+@@ -43,16 +64,54 @@ bool IsGuest();
+ std::string GuestIn(int seat);
+ /// The next state of their controller since the last call, or the same again; neutral when nothing comes any more.
+ Pad NextPad(int seat);
+-/// Whether a friend waits for a picture; then SendPicture takes one (any thread).
++/// Whether a friend waits for a picture; then SendPicture takes one (any thread). Not while they play the song.
+ bool WantsPicture();
+ void SendPicture(std::vector<std::uint8_t> rgba, std::uint32_t width, std::uint32_t height);
+ 
++/// How a friend's game is with the song that was sent last.
++enum class With { kNothing, kLoading, kHolding, kPlaying, kWithout };
++With SongWith(int seat);
++Holding HoldingOf(int seat);
++float DelayTo(int seat);  // ms, one way
++void SendSong(int seat, const Song& song);
++void SendGo(int seat, std::uint32_t number, float in_ms);
++void PlayWithout(int seat);  // too late: they watch, and their controller plays as it comes
++/// Each frame: whether the host's menus are up, and whether a song is on.
++void SendState(bool menus, bool in_song);
++/// `frames` of a friend's microphone (16-bit mono) as sung at this time of the song; silence without. Takes as long as
++/// they last, as a microphone does.
++void TakeVoice(int seat, std::int16_t* out, std::uint32_t frames, std::uint32_t rate);
++
+ // ---- A friend
+ 
+ /// The host's picture is there: it is shown in place of this game's, which gets no controller and is silent.
+ bool Watching();
+ std::shared_ptr<const Picture> HostPicture();
+ bool HostInMenus();  // InMenus() of the host's game
+-void SendPad(const Pad& pad);
++bool HostInSong();
++bool HostHere();
++/// `stamped`: with the song's time it was made at (SongFrame's).
++void SendPad(const Pad& pad, bool stamped);
++/// The song the host loads, once.
++std::optional<Song> TakeSong();
++void SendHolding(const Holding& holding);
++void SendWithout(std::uint32_t number);
++bool TakeGo(std::uint32_t number);
++/// This game plays the host's song.
++void SetPlaying(bool playing);
++bool Playing();
++/// This game is not in its main menu yet: Cross is pressed for it.
++void SetPressing(bool pressing);
++bool Pressing();
++/// This game's microphone, while its player sings the host's song.
++void SetSinging(bool singing);
++void SendVoice(const std::int16_t* samples, std::uint32_t frames, std::uint32_t channels, std::uint32_t rate);
++
++// ---- Both, each frame of a song
++
++/// The song's time in ms, how fast it goes, and what is added to it to judge each friend's hits (the friend: the first).
++void SongFrame(float ms, float rate, const float (&offsets)[kSeats]);
++
++void PatchLocalBand();  // local_band_song.cpp
+ 
+ }  // namespace rb4::band
+diff --git a/src/rb4native/host/local_band_song.cpp b/src/rb4native/host/local_band_song.cpp
+new file mode 100644
+index 00000000..75c3b6fe
+--- /dev/null
++++ b/src/rb4native/host/local_band_song.cpp
+@@ -0,0 +1,380 @@
++// Local Band's songs (local_band.h): the host's song played by each friend's own game, and both kept together.
++//
++//   000284   the main loop's poll of the meta state (bb58c0): each frame, everywhere.
++//   1962588  the Game's question whether a song still has to wait (9ae9a0), asked each frame from when it is loaded, and
++//            again after a pause, once it has gone back a little. The host's waits until its friends' games ask too, then
++//            sends the word, and starts so much later that what a friend plays is here when its own song is there.
++//   19625a0  the Game's each frame of a song (9aea30): the song's time.
++//
++// A friend's game starts the song as it does on Harmonix's server's word (98f4b0): the mode, the setlist, the player's
++// part, then the loading screen. Its score is not kept, and nobody fails in it: that is all the host's.
++//
++// With the game's names from rb4-decomp's headers: BandUser, RBMetaState, Game.
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <filesystem>
++#include <mutex>
++#include <string>
++
++#include "rb4native/host/local_band.h"
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++
++bool InMenus();                // quit_prompt.cpp
++int PlayerOfSeat(int seat);    // lib_pad.cpp
++int SongSpeed();               // start_menu.cpp, these two
++void SetSongSpeed(int percent);
++
++namespace band {
++namespace {
++
++using Clock = std::chrono::steady_clock;
++
++constexpr u64 kMetaPollCall = 0x284, kMetaPoll = 0xBB58C0;
++constexpr u64 kWaitsSlot = 0x1962588, kWaits = 0x9AE9A0;
++constexpr u64 kFrameSlot = 0x19625A0, kFrame = 0x9AEA30;
++
++constexpr u64 kMetaState = 0x1AFF588;  // theRBMetaState: +0x18 its layout, +0x1c the one it goes to
++constexpr u64 kGoto = 0xBB5D40;
++constexpr u64 kSession = 0x1960AA8, kSetMode = 0x966F80, kSetSongs = 0x969190;
++constexpr u64 kUsers = 0x1AEF5D8, kUserInSlot = 0xA40C50;
++constexpr u64 kSetController = 0xA3F430, kSetTrack = 0xA3F080, kSetScore = 0xA3F290, kSetDifficulty = 0xA3EE60;
++constexpr u64 kSongs = 0x1B43A10, kFindSong = 0xF2E840;
++constexpr u64 kGame = 0x1AEF770, kPlayers = 0xA45F40, kSetPaused = 0xA48300;
++constexpr u64 kMakeSymbol = 0x256FD0;
++
++enum Layout : s32 { kNone = -1, kTitle = 0, kInGame = 3, kMainMenu = 4, kLoading = 9, kStartup = 44 };
++constexpr s32 kQuickplay = 1, kVocals = 3, kNoTrack = 6;
++constexpr s32 kFirstUser = 1000;
++
++// How far ahead of the host a friend's song is, beside the connection's delay: a frame of each game, and what the
++// delay changes by.
++constexpr float kMargin = 120.0f;
++constexpr auto kWaitForSong = std::chrono::seconds(45);  // from when the host has it loaded
++constexpr auto kWaitAgain = std::chrono::seconds(8);     // after a pause
++
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++template <typename T>
++T Load(const void* at, size_t offset = 0) {
++    T value;
++    std::memcpy(&value, static_cast<const u8*>(at) + offset, sizeof(T));
++    return value;
++}
++template <typename T>
++T Global(u64 at) {
++    return Load<T>(Game<u8>(at));
++}
++
++const char* MakeSymbol(const char* text) {
++    const char* symbol = nullptr;
++    Game<SYSV void(const char**, const char*)>(kMakeSymbol)(&symbol, text);
++    return symbol;
++}
++
++s32 PlatformId(const u8* user) {
++    using Get = SYSV s32(const u8*);
++    return Load<Get*>(Load<const u8*>(user), 0x20)(user);
++}
++
++// The band's user who is this PS4 user, taking part; or null.
++u8* UserOf(s32 platform_id) {
++    u8* users = Global<u8*>(kUsers);
++    for (u64 slot = 0; users && slot < 4; ++slot) {
++        u8* user = Game<SYSV u8*(u8*, u64)>(kUserInSlot)(users, slot);
++        if (user && Load<bool>(user, 0x47) && PlatformId(user) == platform_id) return user;
++    }
++    return nullptr;
++}
++
++// What this player's hits are moved by to be judged: their part's own (guitar_timing.cpp, Watcher::offset).
++float OffsetOf(u8* game, s32 platform_id) {
++    const auto* players = Game<SYSV const u8*(u8*)>(kPlayers)(game);
++    for (auto at = Load<u8* const*>(players), end = Load<u8* const*>(players, 8); at != end; ++at) {
++        const u8* user = Load<const u8*>(*at, 0x508);
++        if (Load<s32>(*at, 0x510) >= kVocals || !user || PlatformId(user) != platform_id) continue;
++        const u8* matcher = Load<const u8*>(*at, 0x6A0);
++        const u8* holder = matcher ? Load<const u8*>(matcher, 0x80) : nullptr;
++        const u8* watcher = holder ? Load<const u8*>(holder) : nullptr;
++        return watcher ? Load<float>(watcher, 0x70) : 0.0f;
++    }
++    return 0.0f;
++}
++
++s32 Now() {
++    return Global<s32>(kMetaState + 0x18);
++}
++s32 Pending() {
++    return Global<s32>(kMetaState + 0x1C);
++}
++void GoTo(s32 layout) {
++    Game<SYSV void(u8*, s32, bool)>(kGoto)(Game<u8>(kMetaState), layout, false);
++}
++
++// A pause's going back: +0xf8 the time it was paused at, -1 without; +0xe0 the song's time.
++bool GoesOn(const u8* game) {
++    return Load<float>(game, 0xF8) != -1.0f;
++}
++
++SYSV void (*g_frame)(u8*, const void*, float) = nullptr;
++SYSV bool (*g_waits)(u8*, u8*) = nullptr;
++
++// ---- The host
++
++std::mutex g_mutex;
++std::string g_opened;      // the song whose chart was opened, until it is sent
++std::string g_song_name;   // and the one that was sent
++std::uint32_t g_number = 0;
++bool g_started = false;    // that one has begun
++bool g_waiting = false, g_leaving = false;
++Clock::time_point g_since{}, g_leave_at{};
++
++void SendSongs() {
++    ++g_number;
++    g_started = g_waiting = g_leaving = false;
++    for (int seat = 1; seat <= kSeats; ++seat) {
++        const int player = PlayerOfSeat(seat);
++        if (!player) continue;
++        Song song{.number = g_number, .track = kNoTrack, .speed = SongSpeed()};
++        if (const u8* user = UserOf(kFirstUser + player - 1)) {
++            song.difficulty = Load<s32>(user, 0x20);
++            song.track = Load<s32>(user, 0x24);
++            song.controller = Load<s32>(user, 0x28);
++            song.score = Load<s32>(user, 0x2C);
++        }
++        g_song_name.copy(song.name, sizeof(song.name) - 1);
++        SendSong(seat, song);
++        Log("local band: song %u, %s: player %d on track %d, difficulty %d", g_number, song.name, player, song.track,
++            song.difficulty);
++    }
++}
++
++// `now`: also while a song is on. The next one's chart can be opened before this one is over.
++void SendOpened(bool now) {
++    if (!now && !InMenus()) return;
++    {
++        std::lock_guard lock(g_mutex);
++        if (g_opened.empty()) return;
++        g_song_name = std::exchange(g_opened, {});
++    }
++    SendSongs();
++}
++
++// Whether the host's song still waits. Asked only when the song is ready.
++bool HostWaits(const u8* game) {
++    SendOpened(true);
++    const auto now = Clock::now();
++    const bool again = GoesOn(game);
++    if (!g_waiting) {
++        if (g_started && !again) SendSongs();  // the song starts from its beginning once more
++        g_waiting = true;
++        g_leaving = false;
++        g_since = now;
++    }
++    if (g_leaving) {
++        if (now < g_leave_at) return true;
++        g_waiting = false;
++        g_started = true;
++        return false;
++    }
++    bool all = true;
++    for (int seat = 1; seat <= kSeats; ++seat) {
++        const With with = SongWith(seat);
++        if (with != With::kLoading && with != With::kPlaying) continue;
++        if (now - g_since > (again ? kWaitAgain : kWaitForSong)) {
++            Log("local band: seat %d's game did not get ready in time", seat);
++            PlayWithout(seat);
++        } else {
++            all = false;
++        }
++    }
++    if (!all) return true;
++
++    // Each friend's song is to be `ahead` of this one. After a pause it is already, by how much later it paused.
++    float leave = 0.0f;
++    float lead[kSeats]{};
++    for (int seat = 1; seat <= kSeats; ++seat) {
++        if (SongWith(seat) != With::kHolding) continue;
++        const Holding holding = HoldingOf(seat);
++        const float ahead = DelayTo(seat) + kMargin;
++        const float already = again && holding.again ? (holding.from - Load<float>(game, 0xE0)) * 100.0f / float(SongSpeed()) : 0.0f;
++        lead[seat - 1] = ahead - already + DelayTo(seat);  // from the sending of the word to this song's start
++        leave = std::max(leave, lead[seat - 1]);
++    }
++    for (int seat = 1; seat <= kSeats; ++seat) {
++        if (SongWith(seat) != With::kHolding) continue;
++        Log("local band: seat %d is ready (one way %.0f ms); this song starts %.0f ms after the word", seat, DelayTo(seat),
++            lead[seat - 1]);
++        SendGo(seat, g_number, leave - lead[seat - 1]);
++    }
++    g_leaving = true;
++    g_leave_at = now + std::chrono::microseconds(s64(leave * 1000.0f));
++    return true;
++}
++
++// ---- A friend
++
++std::optional<Song> g_wanted;
++Clock::time_point g_wanted_at{};
++Song g_mine;               // the song this game plays or loads for the host
++bool g_have = false, g_held = false, g_paused = false, g_begun = false;
++bool g_host_began = false, g_host_played = false;  // since: the host's game is in the song, and was out of its menus
++
++bool Play(const Song& song) {
++    u8* songs = Global<u8*>(kSongs);
++    const char* name = MakeSymbol(song.name);
++    if (!songs || !Game<SYSV void*(u8*, const char*, s32)>(kFindSong)(songs, name, 0)) {
++        Log("local band: this PC does not have %s", song.name);
++        return false;
++    }
++    u8* user = UserOf(kFirstUser);
++    u8* session = Global<u8*>(kSession);
++    if (!user || !session || song.track >= kNoTrack || song.track < 0) {
++        Log("local band: %s", user ? "no part to play" : "this game's player has not joined");
++        return false;
++    }
++    if (u8* game = Global<u8*>(kGame); game && g_paused) Game<SYSV bool(u8*, bool)>(kSetPaused)(game, false);
++    g_paused = false;
++    Game<SYSV void(u8*, s32)>(kSetController)(user, song.controller);
++    Game<SYSV void(u8*, s32)>(kSetTrack)(user, song.track);
++    Game<SYSV void(u8*, s32)>(kSetScore)(user, song.score);
++    Game<SYSV void(u8*, s32, bool)>(kSetDifficulty)(user, song.difficulty, true);
++    const char* why = MakeSymbol("rb4pc_local_band");
++    Game<SYSV void(u8*, s32, const char**, u8*)>(kSetMode)(session, kQuickplay, &why, user);
++    struct {
++        const char **first, **last, **end;
++        u64 allocator;
++    } list{&name, &name + 1, &name + 1, 0};
++    Game<SYSV void(u8*, void*, bool, u64)>(kSetSongs)(session, &list, false, 0);
++    const s32 after = kMainMenu;
++    std::memcpy(session + 0x2408, &after, 4);  // where it goes when the song is over
++    SetSongSpeed(song.speed);
++    SetSinging(song.track == kVocals);
++    Log("local band: loading %s, track %d, difficulty %d", song.name, song.track, song.difficulty);
++    GoTo(kLoading);
++    return true;
++}
++
++void GuestFrame() {
++    const s32 now = Now(), pending = Pending();
++    SetPressing(HostHere() && pending == kNone && (now == kStartup || now == kTitle));
++    if (auto song = TakeSong()) {
++        g_wanted = song;
++        g_wanted_at = Clock::now();
++        SetPlaying(false);
++        g_have = g_begun = g_host_began = false;
++    }
++    if (g_wanted && pending == kNone && now != kStartup && now != kTitle && now != kLoading) {
++        const Song song = *std::exchange(g_wanted, std::nullopt);
++        g_have = Play(song);
++        g_held = g_begun = false;
++        if (g_have) {
++            g_mine = song;
++        } else {
++            SendWithout(song.number);
++        }
++    } else if (g_wanted && Clock::now() - g_wanted_at > kWaitForSong) {
++        Log("local band: this game was not ready for a song (layout %d, going to %d)", now, pending);
++        SendWithout(g_wanted->number);
++        g_wanted.reset();
++    }
++    if (!g_have) return;
++    // As the host's: its pause (each frame until the game takes it: it does not before the song's beginning), and the end.
++    const bool menus = HostInMenus();
++    g_host_began |= HostInSong();
++    g_host_played = g_begun && (g_host_played || !menus);
++    if (g_host_played && menus != g_paused) {
++        if (u8* game = Global<u8*>(kGame);
++            game && now == kInGame && Game<SYSV bool(u8*, bool)>(kSetPaused)(game, menus)) {
++            g_paused = menus;
++        }
++    }
++    if ((!HostHere() || (g_host_began && !HostInSong())) && pending == kNone && now != kLoading) {
++        Log("local band: the host's song is over");
++        g_have = g_begun = false;
++        SetPlaying(false);
++        SetSinging(false);
++        if (u8* game = Global<u8*>(kGame); game && g_paused) Game<SYSV bool(u8*, bool)>(kSetPaused)(game, false);
++        g_paused = false;
++        if (now == kInGame) GoTo(kMainMenu);
++    }
++}
++
++bool GuestWaits(const u8* game) {
++    if (!g_have || !HostHere()) return false;
++    if (!g_held) {
++        g_held = true;
++        TakeGo(g_mine.number);  // none from before
++        SendHolding({.number = g_mine.number, .again = GoesOn(game), .from = Load<float>(game, 0xE0)});
++    }
++    if (!TakeGo(g_mine.number)) return true;
++    g_held = false;
++    if (!g_begun) Log("local band: the song starts");
++    g_begun = true;
++    SetPlaying(true);
++    return false;
++}
++
++// ---- Both
++
++SYSV void MetaPoll(u8* state) {
++    Game<SYSV void(u8*)>(kMetaPoll)(state);
++    if (IsGuest()) return GuestFrame();
++    SendOpened(false);
++    const auto song = [](s32 layout) { return layout == kInGame || layout == kLoading; };
++    SendState(InMenus(), song(Now()) || song(Pending()));
++}
++
++SYSV bool Waits(u8* game, u8* waits) {
++    if (g_waits(game, waits)) return true;
++    return IsGuest() ? GuestWaits(game) : HostWaits(game);  // `waits` is 0, as the game's own leaves it
++}
++
++SYSV void Frame(u8* game, const void* position, float ms) {
++    g_frame(game, position, ms);
++    float offsets[kSeats]{};
++    if (IsGuest()) {
++        offsets[0] = OffsetOf(game, kFirstUser);
++    } else {
++        for (int seat = 1; seat <= kSeats; ++seat) {
++            if (const int player = PlayerOfSeat(seat)) offsets[seat - 1] = OffsetOf(game, kFirstUser + player - 1);
++        }
++    }
++    SongFrame(ms, float(SongSpeed()) / 100.0f, offsets);
++}
++
++}  // namespace
++
++// lib_files.cpp, for each file the game opens: a song's chart names the song it is about to play.
++void NoteFile(const std::filesystem::path& host) {
++    if (!IsHost() || host.extension() != L".rbmid_ps4") return;
++    std::lock_guard lock(g_mutex);
++    g_opened = host.stem().string();
++}
++
++void PatchLocalBand() {
++    if (!IsHost() && !IsGuest()) return;
++    const u64 base = GameImageBase();
++    auto* waits = Game<u64>(kWaitsSlot);
++    auto* frame = Game<u64>(kFrameSlot);
++    if (*waits != base + kWaits || *frame != base + kFrame) {
++        Log("local band: the songs are not where version 2.21 has them; played through the picture");
++        return;
++    }
++    const GameCall calls[] = {{kMetaPollCall, kMetaPoll, reinterpret_cast<void*>(&MetaPoll)}};
++    if (!RedirectCalls("local band", calls)) return;
++    g_waits = reinterpret_cast<decltype(g_waits)>(*waits);
++    g_frame = reinterpret_cast<decltype(g_frame)>(*frame);
++    *waits = reinterpret_cast<u64>(&Waits);
++    *frame = reinterpret_cast<u64>(&Frame);
++    Log("local band: this game is %s", IsHost() ? "the host's" : "a friend's");
++}
++
++}  // namespace band
++}  // namespace rb4
+diff --git a/src/rb4native/host/play_options.cpp b/src/rb4native/host/play_options.cpp
+index 064c8f29..7f86cb14 100644
+--- a/src/rb4native/host/play_options.cpp
++++ b/src/rb4native/host/play_options.cpp
+@@ -24,6 +24,7 @@
+ #include <unordered_map>
+ #include <utility>
+ 
++#include "rb4native/host/local_band.h"
+ #include "rb4native/host/options.h"
+ #include "rb4native/host/play_options.h"
+ #include "rb4native/host/redirect.h"
+@@ -97,6 +98,7 @@ void ApplyToSettings() {
+     const bool practice = g_settings[0x19] != 0 && IsOn(PlayOption::PracticeOverdrive);
+     g_settings[0x1A] = (g_phrases || practice) && (IsOn(PlayOption::OverdriveGain) || Online());
+     g_settings[0x29] = g_overdrive || practice;
++    if (band::IsGuest()) g_settings[0x2D] = 0;  // can_lose: the host's game says who fails (Local Band)
+ }
+ 
+ SYSV void ReadSettings(u8* settings, void* mode) {
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 2f2e08a7..116c63a9 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -28,6 +28,7 @@
+ #include "rb4native/host/audio_exclusive.h"
+ #include "rb4native/host/game.h"
+ #include "rb4native/host/imports.h"
++#include "rb4native/host/local_band.h"
+ #include "rb4native/host/log.h"
+ #include "rb4native/host/options.h"
+ #include "rb4native/host/play_options.h"
+@@ -747,6 +748,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchLyrics();
+     PatchVisuals();
+     PatchSearchTyping();
++    band::PatchLocalBand();
+     InstallDrumTiming(g_image.base);
+     InstallExpertPlus(g_image.base);
+     g_prepared = true;
+diff --git a/src/rb4native/host/start_menu.cpp b/src/rb4native/host/start_menu.cpp
+index 91e84528..861d28de 100644
+--- a/src/rb4native/host/start_menu.cpp
++++ b/src/rb4native/host/start_menu.cpp
+@@ -23,6 +23,7 @@
+ #include <string>
+ #include <utility>
+ 
++#include "rb4native/host/local_band.h"
+ #include "rb4native/host/play_options.h"
+ #include "rb4native/host/redirect.h"
+ #include "rb4native/host/stage.h"
+@@ -470,6 +471,8 @@ SYSV void SetStartSpeed(void* time_manager, float speed) {
+ }
+ 
+ SYSV bool ScoreCounts(void* game_data, void* player, void* song) {
++    // A friend's in Local Band is the host's game's to count.
++    if (band::IsGuest()) return false;
+     if (g_slowed || WasAutoplayed() || WasDrunk()) {
+         Log("this score does not count: %s",
+             g_slowed ? "slower than normal" : WasAutoplayed() ? "autoplay" : "Drunk Mode");
+@@ -480,6 +483,13 @@ SYSV bool ScoreCounts(void* game_data, void* player, void* song) {
+ 
+ } // namespace
+ 
++int SongSpeed() {
++    return g_speed;
++}
++void SetSongSpeed(int percent) {
++    g_speed = std::clamp(percent, kSlowest, kFastest);
++}
++
+ void PatchStartMenu() {
+     const GameCall calls[] = {
+         {0x257672, kRegisterFunction, reinterpret_cast<void*>(&RegisterFunctions)},
+-- 
+2.43.0
+

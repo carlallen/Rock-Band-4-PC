@@ -125,6 +125,16 @@ export class SompHost {
       this.log.say(`${member.name} cannot go on to the songs: ${event.reason}.`);
     } else if (name === 'library') {
       this.log.say(`The band is choosing songs. The ${event.players} players have ${event.shared_songs} songs in common, and each picks one.`);
+    } else if (name === 'show') {
+      this.log.say(`A show of ${event.songs} songs. The band votes for each one: everybody presses a color.`);
+    } else if (name === 'show_refused') {
+      this.log.say(`No show: ${event.name} has an older version of Rock Band 4 PC. The band picks songs as usual.`);
+    } else if (name === 'show_song') {
+      this.log.say(`The vote for song ${event.place} of ${event.of}: "${event.song}" (${event.votes} votes).`);
+    } else if (name === 'show_stopped') {
+      this.log.say(`The show ends: ${event.reason}.`);
+    } else if (name === 'show_over') {
+      this.log.say(`The show is over: ${event.played} of ${event.of} songs, ${event.score} points.`);
     } else if (name === 'song_picked' && member) {
       this.log.say(`${member.name} picked "${event.song}".`);
     } else if (name === 'song_refused' && member) {

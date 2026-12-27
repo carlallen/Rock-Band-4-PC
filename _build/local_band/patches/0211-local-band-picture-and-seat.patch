@@ -1,0 +1,158 @@
+From d32c53f51050ccfbc51342baa83544b3a1696120 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 21:52:47 -0500
+Subject: [PATCH] Local Band: a friend who comes late is one player, and more
+ pictures a second
+
+---
+ src/rb4native/host/lib_pad.cpp    | 38 +++++++++++++++++++------------
+ src/rb4native/host/local_band.cpp | 13 +++++++----
+ src/rb4native/host/local_band.h   |  2 ++
+ 3 files changed, 35 insertions(+), 18 deletions(-)
+
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index 53de560d..7f7670af 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -877,6 +877,17 @@ OrbisPadDeviceClass DeviceClass(int player) {
+     return player ? Input::Instruments::GetDeviceClass(player) : OrbisPadDeviceClass::Standard;
+ }
+ 
++// A player with an instrument plays on the special port, the others on the standard one; the other has nothing behind it.
++s32 PortOfPlayer(int player) {
++    return DeviceClass(player) != OrbisPadDeviceClass::Standard ? kPortSpecial : kPortStandard;
++}
++
++// Who is behind an open port. A friend's instrument can come after their port was opened as a controller's: the game
++// keeps a port for as long as it is connected (0x8D07F2), and had them twice, once on each.
++int PlayerOf(const Handle& handle) {
++    return GuestSeat(handle.player) && handle.type != PortOfPlayer(handle.player) ? 0 : handle.player;
++}
++
+ Handle* FindHandle(s32 handle) {
+     auto it = g_handles.find(handle);
+     return it == g_handles.end() ? nullptr : &it->second;
+@@ -925,7 +936,8 @@ void SamplePads() {
+             }
+             for (auto& [handle, info] : g_handles) {
+                 if (info.samples.size() >= size_t(kMaxData)) info.samples.pop_front();
+-                info.samples.push_back(info.player ? *g_latest[size_t(info.player - 1)] : NoController());
++                const int player = PlayerOf(info);
++                info.samples.push_back(player ? *g_latest[size_t(player - 1)] : NoController());
+             }
+         }
+         Common::AccurateSleep(std::chrono::milliseconds(4), nullptr, false);
+@@ -960,11 +972,7 @@ SYSV s32 scePadOpen(s32 user, s32 type, s32 index, const void*) {
+         if (type == kPortRemote) return kInvalidArg;
+         const s32 player = user - kFirstUser + 1;
+         if (player < 1 || player > 4) return kUserNotLogin;
+-        // A player with an instrument plays on the special port, the others on the standard one;
+-        // the other port is open with nothing behind it.
+-        const bool special = DeviceClass(player) != OrbisPadDeviceClass::Standard;
+-        const s32 wanted = special ? kPortSpecial : kPortStandard;
+-        info.player = type == wanted ? player : 0;
++        info.player = type == PortOfPlayer(player) ? player : 0;
+     }
+     const s32 handle = g_next_handle++;
+     g_handles[handle] = info;
+@@ -1010,10 +1018,11 @@ SYSV s32 scePadReadState(s32 handle, OrbisPadData* data) {
+         const Handle* h = FindHandle(handle);
+         if (!h) return kInvalidHandle;
+         *data = NoController();
+-        if (h->player && g_latest[size_t(h->player - 1)]) {
+-            *data = *g_latest[size_t(h->player - 1)];
+-        } else if (h->player && Connected(h->player)) {
+-            ReadController(h->player, *data);  // before the first sample
++        const int player = PlayerOf(*h);
++        if (player && g_latest[size_t(player - 1)]) {
++            *data = *g_latest[size_t(player - 1)];
++        } else if (player && Connected(player)) {
++            ReadController(player, *data);  // before the first sample
+         }
+     }
+     QuitPromptFilter(handle, data, 1);
+@@ -1032,9 +1041,10 @@ SYSV s32 scePadGetControllerInformation(s32 handle, OrbisPadControllerInformatio
+     info->touchPadInfo.resolution.y = 950;
+     info->stickInfo.deadZoneLeft = info->stickInfo.deadZoneRight = 1;
+     info->connectionType = 0;  // local
+-    info->connected = h->player && Connected(h->player);
++    const int player = PlayerOf(*h);
++    info->connected = player && Connected(player);
+     info->connectedCount = info->connected ? 1 : 0;
+-    info->deviceClass = info->connected ? DeviceClass(h->player) : OrbisPadDeviceClass::Standard;
++    info->deviceClass = info->connected ? DeviceClass(player) : OrbisPadDeviceClass::Standard;
+     return 0;
+ }
+ 
+@@ -1051,7 +1061,7 @@ SYSV s32 scePadDeviceClassGetExtendedInformation(s32 handle,
+     if (!h) return kInvalidHandle;
+     if (!info) return kInvalidArg;
+     std::memset(info, 0, sizeof(*info));
+-    info->deviceClass = DeviceClass(h->player);
++    info->deviceClass = DeviceClass(PlayerOf(*h));
+     if (info->deviceClass == OrbisPadDeviceClass::Drum) {
+         info->classData.drum.capability = 0x03;  // velocity-sensitive pads and cymbals
+     }
+@@ -1114,7 +1124,7 @@ void SeatGuests() {
+             const int left = player;
+             player = 0;
+             if (!Connected(left)) UserManagement.LogoutUser(UserManagement.GetUserByPlayerIndex(left));
+-        } else if (!name.empty() && !player) {
++        } else if (!name.empty() && !player && band::PadCame(seat)) {  // what they play with is known
+             for (int p = 2; p <= 4 && !player; ++p) {
+                 if (!Connected(p)) player = p;
+             }
+diff --git a/src/rb4native/host/local_band.cpp b/src/rb4native/host/local_band.cpp
+index 5c259ace..f50cf759 100644
+--- a/src/rb4native/host/local_band.cpp
++++ b/src/rb4native/host/local_band.cpp
+@@ -47,9 +47,9 @@ enum Kind : std::uint8_t {
+ };
+ constexpr std::uint32_t kMaxMessage = 1024 * 1024 + 2;
+ constexpr std::uint32_t kMaxWidth = 1920, kMaxHeight = 540;
+-constexpr auto kPictureTime = std::chrono::milliseconds(66);
+-constexpr int kUnderway = 2;     // pictures sent to a friend and not shown there yet, at most
+-constexpr int kQuality = 65;     // JPEG's
++constexpr auto kPictureTime = std::chrono::milliseconds(33);  // for one friend; for more, as many times as long
++constexpr int kUnderway = 3;     // pictures sent to a friend and not shown there yet, at most
++constexpr int kQuality = 50;     // JPEG's
+ constexpr auto kSilent = std::chrono::seconds(2);    // no pad for this long: neutral
+ constexpr auto kStale = std::chrono::seconds(5);     // no picture for this long: this game's own again
+ constexpr auto kPadAgain = std::chrono::milliseconds(250);
+@@ -432,6 +432,11 @@ std::string GuestIn(int seat) {
+     return g_seats[size_t(seat - 1)].name;
+ }
+ 
++bool PadCame(int seat) {
++    std::lock_guard lock(g_mutex);
++    return g_seats[size_t(seat - 1)].heard != Clock::time_point{};
++}
++
+ Pad NextPad(int seat) {
+     std::lock_guard lock(g_mutex);
+     Seat& s = g_seats[size_t(seat - 1)];
+@@ -470,7 +475,7 @@ void SendPicture(std::vector<std::uint8_t> rgba, std::uint32_t width, std::uint3
+     std::lock_guard lock(g_mutex);
+     if (g_compressing) return;
+     g_compressing = true;
+-    g_next_picture = Clock::now() + kPictureTime;
++    g_next_picture = Clock::now() + kPictureTime * std::max<int>(1, int(std::ranges::count_if(g_seats, &Waits)));
+     g_raw = Picture{std::move(rgba), width, height, 0};
+     g_work.notify_all();
+ }
+diff --git a/src/rb4native/host/local_band.h b/src/rb4native/host/local_band.h
+index 3f27fb19..d3d96e2f 100644
+--- a/src/rb4native/host/local_band.h
++++ b/src/rb4native/host/local_band.h
+@@ -62,6 +62,8 @@ void Start();
+ 
+ /// The friend in a seat: their name, or empty when nobody is there.
+ std::string GuestIn(int seat);
++/// Whether their controller has come: from the first picture on.
++bool PadCame(int seat);
+ /// The next state of their controller since the last call, or the same again; neutral when nothing comes any more.
+ Pad NextPad(int seat);
+ /// Whether a friend waits for a picture; then SendPicture takes one (any thread). Not while they play the song.
+-- 
+2.43.0
+

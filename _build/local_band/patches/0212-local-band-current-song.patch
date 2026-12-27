@@ -1,0 +1,195 @@
+From 5796a1047efbdc47a3e765d21c854d46d69e1417 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 21:58:45 -0500
+Subject: [PATCH] Local Band: the friends' games get every song, those of the
+ disc too
+
+---
+ src/rb4native/host/lib_files.cpp       |  4 --
+ src/rb4native/host/local_band_song.cpp | 91 +++++++++++++++++---------
+ 2 files changed, 59 insertions(+), 36 deletions(-)
+
+diff --git a/src/rb4native/host/lib_files.cpp b/src/rb4native/host/lib_files.cpp
+index e55ee767..4b0bc888 100644
+--- a/src/rb4native/host/lib_files.cpp
++++ b/src/rb4native/host/lib_files.cpp
+@@ -31,9 +31,6 @@ namespace fs = std::filesystem;
+ namespace rb4 {
+ 
+ void DiscordNoteFile(const std::filesystem::path& host);  // discord_presence.cpp: a song about to play
+-namespace band {
+-void NoteFile(const std::filesystem::path& host);  // local_band_song.cpp: the same
+-}
+ 
+ // Set by main: the folder /app0 is (the installed game), and where the writable ones live.
+ fs::path g_app0;
+@@ -215,7 +212,6 @@ s32 Open(const char* guest_path, s32 flags, s32 mode) {
+         file->append = flags & O_APPEND;
+         if (access == 0) {  // read only
+             DiscordNoteFile(host);
+-            band::NoteFile(host);
+         }
+     }
+     std::lock_guard lock(g_mutex);
+diff --git a/src/rb4native/host/local_band_song.cpp b/src/rb4native/host/local_band_song.cpp
+index 75c3b6fe..ddb50db8 100644
+--- a/src/rb4native/host/local_band_song.cpp
++++ b/src/rb4native/host/local_band_song.cpp
+@@ -12,11 +12,11 @@
+ // With the game's names from rb4-decomp's headers: BandUser, RBMetaState, Game.
+ 
+ #include <algorithm>
++#include <array>
+ #include <chrono>
+ #include <cstring>
+-#include <filesystem>
+-#include <mutex>
+ #include <string>
++#include <utility>
+ 
+ #include "rb4native/host/local_band.h"
+ #include "rb4native/host/redirect.h"
+@@ -41,6 +41,7 @@ constexpr u64 kFrameSlot = 0x19625A0, kFrame = 0x9AEA30;
+ constexpr u64 kMetaState = 0x1AFF588;  // theRBMetaState: +0x18 its layout, +0x1c the one it goes to
+ constexpr u64 kGoto = 0xBB5D40;
+ constexpr u64 kSession = 0x1960AA8, kSetMode = 0x966F80, kSetSongs = 0x969190;
++constexpr u64 kCurrentSong = 0x966F00;  // of the session: the first of its songs still to play, as the game sets one up
+ constexpr u64 kUsers = 0x1AEF5D8, kUserInSlot = 0xA40C50;
+ constexpr u64 kSetController = 0xA3F430, kSetTrack = 0xA3F080, kSetScore = 0xA3F290, kSetDifficulty = 0xA3EE60;
+ constexpr u64 kSongs = 0x1B43A10, kFindSong = 0xF2E840;
+@@ -127,52 +128,84 @@ SYSV bool (*g_waits)(u8*, u8*) = nullptr;
+ 
+ // ---- The host
+ 
+-std::mutex g_mutex;
+-std::string g_opened;      // the song whose chart was opened, until it is sent
+-std::string g_song_name;   // and the one that was sent
++std::string g_song_name;   // the song that was sent, until the host is out of its songs
++std::array<Song, kSeats> g_sent{};
+ std::uint32_t g_number = 0;
+ bool g_started = false;    // that one has begun
+ bool g_waiting = false, g_leaving = false;
+ Clock::time_point g_since{}, g_leave_at{};
+ 
++// The session's song, wherever its files are: those of the disc are in the archives, not opened by their own names.
++std::string CurrentSong() {
++    u8* session = Global<u8*>(kSession);
++    const char* name = session ? Game<SYSV const char*(u8*)>(kCurrentSong)(session) : nullptr;
++    return name ? name : "";
++}
++
++Song SongFor(int player) {
++    Song song{.track = kNoTrack, .speed = SongSpeed()};
++    if (const u8* user = UserOf(kFirstUser + player - 1)) {
++        song.difficulty = Load<s32>(user, 0x20);
++        song.track = Load<s32>(user, 0x24);
++        song.controller = Load<s32>(user, 0x28);
++        song.score = Load<s32>(user, 0x2C);
++    }
++    g_song_name.copy(song.name, sizeof(song.name) - 1);
++    return song;
++}
++
++// Whether a friend's part is another one than was sent, or one came since.
++bool PartsChanged() {
++    for (int seat = 1; seat <= kSeats; ++seat) {
++        const int player = PlayerOfSeat(seat);
++        if (!player) continue;
++        if (SongWith(seat) == With::kNothing) return true;
++        Song song = SongFor(player);
++        song.number = g_number;
++        if (std::memcmp(&song, &g_sent[size_t(seat - 1)], sizeof(song)) != 0) return true;
++    }
++    return false;
++}
++
+ void SendSongs() {
+     ++g_number;
+     g_started = g_waiting = g_leaving = false;
+     for (int seat = 1; seat <= kSeats; ++seat) {
+         const int player = PlayerOfSeat(seat);
+         if (!player) continue;
+-        Song song{.number = g_number, .track = kNoTrack, .speed = SongSpeed()};
+-        if (const u8* user = UserOf(kFirstUser + player - 1)) {
+-            song.difficulty = Load<s32>(user, 0x20);
+-            song.track = Load<s32>(user, 0x24);
+-            song.controller = Load<s32>(user, 0x28);
+-            song.score = Load<s32>(user, 0x2C);
+-        }
+-        g_song_name.copy(song.name, sizeof(song.name) - 1);
++        Song& song = g_sent[size_t(seat - 1)];
++        song = SongFor(player);
++        song.number = g_number;
+         SendSong(seat, song);
+         Log("local band: song %u, %s: player %d on track %d, difficulty %d", g_number, song.name, player, song.track,
+             song.difficulty);
+     }
+ }
+ 
+-// `now`: also while a song is on. The next one's chart can be opened before this one is over.
+-void SendOpened(bool now) {
+-    if (!now && !InMenus()) return;
+-    {
+-        std::lock_guard lock(g_mutex);
+-        if (g_opened.empty()) return;
+-        g_song_name = std::exchange(g_opened, {});
++// As early as it is known, so that the friends' games load it while this one does: on the way to a song, and between
++// two of a setlist.
++void SendNext(bool to_song) {
++    if (!to_song) {
++        g_song_name.clear();
++    } else if (InMenus()) {
++        if (std::string name = CurrentSong(); !name.empty() && name != g_song_name) {
++            g_song_name = std::move(name);
++            SendSongs();
++        }
+     }
+-    SendSongs();
+ }
+ 
+ // Whether the host's song still waits. Asked only when the song is ready.
+ bool HostWaits(const u8* game) {
+-    SendOpened(true);
+     const auto now = Clock::now();
+     const bool again = GoesOn(game);
+     if (!g_waiting) {
+-        if (g_started && !again) SendSongs();  // the song starts from its beginning once more
++        if (!again) {
++            const std::string name = std::exchange(g_song_name, CurrentSong());
++            if (g_song_name.empty()) Log("local band: the game does not say which song this is");
++            // Another one than was sent, from its beginning once more, or with other parts.
++            if (g_started || name != g_song_name || PartsChanged()) SendSongs();
++        }
+         g_waiting = true;
+         g_leaving = false;
+         g_since = now;
+@@ -326,9 +359,10 @@ bool GuestWaits(const u8* game) {
+ SYSV void MetaPoll(u8* state) {
+     Game<SYSV void(u8*)>(kMetaPoll)(state);
+     if (IsGuest()) return GuestFrame();
+-    SendOpened(false);
+     const auto song = [](s32 layout) { return layout == kInGame || layout == kLoading; };
+-    SendState(InMenus(), song(Now()) || song(Pending()));
++    const bool to_song = song(Now()) || song(Pending());
++    SendNext(to_song);
++    SendState(InMenus(), to_song);
+ }
+ 
+ SYSV bool Waits(u8* game, u8* waits) {
+@@ -351,13 +385,6 @@ SYSV void Frame(u8* game, const void* position, float ms) {
+ 
+ }  // namespace
+ 
+-// lib_files.cpp, for each file the game opens: a song's chart names the song it is about to play.
+-void NoteFile(const std::filesystem::path& host) {
+-    if (!IsHost() || host.extension() != L".rbmid_ps4") return;
+-    std::lock_guard lock(g_mutex);
+-    g_opened = host.stem().string();
+-}
+-
+ void PatchLocalBand() {
+     if (!IsHost() && !IsGuest()) return;
+     const u64 base = GameImageBase();
+-- 
+2.43.0
+

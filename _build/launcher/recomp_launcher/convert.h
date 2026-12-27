@@ -33,6 +33,7 @@ struct ConvertSource {
   bool con = false;
   std::string title;   // UTF-8; the folder's or file's name when the song has none
   std::string artist;  // UTF-8; may be empty
+  std::string charter;  // who charted it, as its song.ini or .sng says; may be empty
   // A PlayStation 4 game: this song's source code (ForgeTool's --origin), over the conversion's (SetOrigin).
   std::string origin;
   // "Artist - Title", or the title alone.
@@ -43,6 +44,10 @@ struct ConvertSource {
 // game, an rb3con), else every song folder and .sng file (and rb3con) below it (6 folders deep at most, 50000 songs at most). Sorted by their labels.
 std::vector<ConvertSource> FindConvertSources(const std::filesystem::path& path);
 
+// Writes who charted a song into its add-on's folder (charter.txt), for the game's song list (RB4.exe's song_sources.cpp).
+// Nothing without a name, or when it is there already.
+void WriteCharter(const std::filesystem::path& addon, const std::string& charter);
+
 // Onyx's program next to the launcher (empty when it is not there).
 std::filesystem::path OnyxProgram(const std::filesystem::path& exe_dir);
 
@@ -52,6 +57,8 @@ std::string SourceCode(const std::string& name);
 // A song source of community songs ported from other games (Guitar Hero III, ...), typed as its code ("gh3") or its
 // name in any case: true, with the code and the name every player gets for it.
 bool KnownSource(const std::string& typed, std::string* code, std::string* name);
+// The source of an add-on of one song, as the game shows it; empty for a pack of several.
+std::string SourceOfAddOn(const std::filesystem::path& exe_dir, const std::filesystem::path& addon);
 // rb4_sources.txt next to the game ("code = Name" lines): the name the game's song list shows for a source of the
 // player's (RB4Native.exe, song_sources.cpp). The code's line is replaced, the others kept.
 void SaveSourceName(const std::filesystem::path& exe_dir, const std::string& code, const std::string& name);

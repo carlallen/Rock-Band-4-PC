@@ -1,0 +1,214 @@
+From 64b9637a6a36b11a420d681a4ac15d0bcbff00fd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 17:48:00 -0500
+Subject: [PATCH] song list: who charted the song, between its artist and its
+ score
+
+---
+ src/rb4native/host/song_sources.cpp | 34 +++++++++++-
+ src/rb4native/host/visuals.cpp      | 81 ++++++++++++++++++++++++++++-
+ 2 files changed, 112 insertions(+), 3 deletions(-)
+
+diff --git a/src/rb4native/host/song_sources.cpp b/src/rb4native/host/song_sources.cpp
+index 484e5b16..3008a03d 100644
+--- a/src/rb4native/host/song_sources.cpp
++++ b/src/rb4native/host/song_sources.cpp
+@@ -511,14 +511,25 @@ u32 NumberOfSourceLocked(const std::string& source) {
+     return number;
+ }
+ 
++// The sources whose songs Harmonix charted.
++constexpr const char* kHarmonix = "Harmonix";
++constexpr std::string_view kHarmonixSources[] = {"rb1",     "rb2",     "rb3",     "rb4",      "rb1_dlc", "rb2_dlc",
++                                                 "rb3_dlc", "rb4_dlc", "lego",    "greenday", "rbvr"};
++std::unordered_map<s32, std::string> g_charters;  // g_mutex
++bool g_charters_known = false;
++
+ // The song list sorts its sources by their numbers: those of every song of the add-ons, read before the game lists
+ // them (each .songdta_ps4's game_origin, 18 bytes at 10), numbered in their names' order. A source found later goes
+ // after them.
++// Who charted each of them too, by the song's number (4 bytes at 4): the add-on's charter.txt, from the launcher.
+ void Prescan(std::vector<std::filesystem::path> addons) {
+     namespace fs = std::filesystem;
+     std::set<std::string> sources;
++    std::unordered_map<s32, std::string> charters;
+     for (const fs::path& addon : addons) {
+         std::error_code ec;
++        std::string charter;
++        if (std::ifstream in(addon / "charter.txt", std::ios::binary); in) std::getline(in, charter);
+         for (fs::directory_iterator song(addon / "songs", ec), end; !ec && song != end; song.increment(ec)) {
+             std::error_code inner;
+             for (fs::directory_iterator file(song->path(), inner), fend; !inner && file != fend; file.increment(inner)) {
+@@ -527,9 +538,18 @@ void Prescan(std::vector<std::filesystem::path> addons) {
+                 std::ifstream in(file->path(), std::ios::binary);
+                 if (!in.read(data, sizeof(data))) continue;
+                 const std::string origin(data + 10, strnlen(data + 10, 18));
+-                if (origin.empty() || KnownNumber(origin.c_str()) >= 0) continue;
++                s32 id = 0;
++                std::memcpy(&id, data + 4, 4);
++                std::string& name = charters[id] = charter;
++                if (origin.empty()) continue;
++                if (KnownNumber(origin.c_str()) >= 0) {
++                    if (name.empty()) name = kHarmonix;
++                    continue;
++                }
+                 const std::u8string folder = song->path().filename().u8string();
+-                sources.insert(SourceOfSong(origin, std::string(folder.begin(), folder.end())));
++                const std::string source = SourceOfSong(origin, std::string(folder.begin(), folder.end()));
++                if (name.empty() && std::ranges::find(kHarmonixSources, source) != std::end(kHarmonixSources)) name = kHarmonix;
++                sources.insert(source);
+             }
+         }
+     }
+@@ -544,12 +564,22 @@ void Prescan(std::vector<std::filesystem::path> addons) {
+     }
+     std::sort(named.begin(), named.end());
+     std::lock_guard lock(g_mutex);
++    g_charters = std::move(charters);
++    g_charters_known = true;
+     for (const auto& [key, source] : named) NumberOfSourceLocked(source);
+     Log("song sources: %zu sources in the add-ons, numbered by their names", named.size());
+ }
+ 
+ }  // namespace
+ 
++// Who charted a song, by its number: none when nobody says. A song of no add-on is the disc's.
++std::string CharterOfSong(s32 id) {
++    std::lock_guard lock(g_mutex);
++    if (!g_charters_known || id == 0) return {};
++    const auto it = g_charters.find(id);
++    return it != g_charters.end() ? it->second : std::string(kHarmonix);
++}
++
+ // The song library's loader: an origin's number (c6fa0a).
+ SYSV u32 SongSourceNumber(const char* origin) {
+     if (!origin || !*origin) return 0;
+diff --git a/src/rb4native/host/visuals.cpp b/src/rb4native/host/visuals.cpp
+index adab91de..8789bbd4 100644
+--- a/src/rb4native/host/visuals.cpp
++++ b/src/rb4native/host/visuals.cpp
+@@ -56,12 +56,14 @@ namespace rb4 {
+ 
+ bool InSong();  // quit_prompt.cpp, these two
+ ImFont* LauncherFont();
++std::string CharterOfSong(s32 id);  // song_sources.cpp
+ 
+ namespace {
+ 
+ constexpr u64 kDrawNodeTable = 0x1937DD0;
+ constexpr u64 kEnter = 0x6C6B50, kPoll = 0x6C7390;
+ constexpr u64 kPollTransform = 0x1B4140;
++constexpr u64 kSetText = 0x66A120;  // the Text component's
+ constexpr u64 kPlayers = 0x1960AA0, kPlayerSize = 0x4D0;
+ constexpr u64 kSoloWords = 0xA69760;
+ constexpr u64 kMakeSymbol = 0x256FD0;
+@@ -86,7 +88,8 @@ enum : u8 {
+     kSoloWidget,  // a player's solo box itself: where its track is, for the full combo marker
+     kPlayScene,   // of a song's screen, the highways' and the HUD's scenes: hidden in Performance Mode
+     kHighScoreStar,
+-    kLastKind = kHighScoreStar,
++    kCharter,  // the text the launcher adds to the song list (its character_mods.cpp, AddCharter)
++    kLastKind = kCharter,
+ };
+ 
+ struct HudObject {
+@@ -148,6 +151,8 @@ u8 KindOf(u8* node) {
+         return Component(object, "RBPlayerData") ? kSoloWidget : kNothing;
+     } else if (path == "ui/results/quickplay_results.scene") {
+         return Text(At<const char*>(object, 0x60)) == "band_high_score_starw" ? kHighScoreStar : kNothing;
++    } else if (path == "ui/songs/library_song_in_focus_large.entity") {
++        return Text(At<const char*>(object, 0x60)) == "rb4pc_charter" ? kCharter : kNothing;
+     } else if (path.starts_with("track/smasher/")) {
+         return Component(object, "PSys") ? kHitEffect : kNothing;
+     }
+@@ -269,6 +274,78 @@ public:
+ };
+ BadgeLayer g_badge_layer;
+ 
++// ---- Who charted a song, on the song list's chosen row ----
++// A text component: +0x238 to +0x24c the corners of what it draws, from its transform's place.
++struct CharterText {
++    u8* text = nullptr;
++    s32 song = 0;
++    std::string shown;
++    int polls = 0;  // since the words changed: the text is measured by the second
++};
++CharterText g_charter;
++
++// An entity's object by its place in it, when it has that name.
++u8* ObjectAt(u8* entity, size_t place, std::string_view name) {
++    u8* layers = entity ? At<u8*>(entity, 0xB0) : nullptr;
++    u8* objects = layers ? At<u8*>(layers, 0x08) : nullptr;
++    u8* object = objects ? At<u8*>(objects, place * 8) : nullptr;
++    return object && (name.empty() || Text(At<const char*>(object, 0x60)) == name) ? object : nullptr;
++}
++
++// Writes it and keeps it in the middle between the artist's end and the percentage's start. False: not to be seen.
++bool PlaceCharter(u8* node) {
++    u8* object = At<u8*>(node, 0x08);
++    u8* row = At<u8*>(object, 0);
++    u8* percent = ObjectAt(row, 0x0E, "percent");
++    u8* shown = ObjectAt(row, 0x18, "song_in_focus_large");  // the song's own entity, shown by this object
++    u8* instance = shown ? Component(shown, "Instance") : nullptr;
++    u8* song = instance ? At<u8*>(instance, 0x50) : nullptr;
++    u8* artist = ObjectAt(song, 0x0D, "text_artist");
++    u8* root = ObjectAt(song, 0, {});
++    u8* item = root ? Component(root, "RBSongListItemCom") : nullptr;
++    u8* text = Component(object, "Text");
++    u8* transform = Component(object, "Transform");
++    if (!percent || !artist || !item || !text || !transform) return false;
++    u8 *percent_text = Component(percent, "Text"), *percent_at = Component(percent, "Transform");
++    u8 *artist_text = Component(artist, "Text"), *artist_at = Component(artist, "Transform");
++    if (!percent_text || !percent_at || !artist_text || !artist_at) return false;
++
++    CharterText& c = g_charter;
++    const auto write = [&](std::string words) {
++        c.shown = std::move(words);
++        c.polls = 0;
++        Game<SYSV void(u8*, const char*)>(kSetText)(text, c.shown.c_str());
++    };
++    if (const s32 id = At<s32>(item, 0x68); c.text != text || c.song != id) {
++        c.text = text;
++        c.song = id;
++        write(CharterOfSong(id));
++    }
++    if (c.shown.empty() || ++c.polls < 3) return false;
++    constexpr float kGap = 24.0f;
++    const float from = At<float>(artist_at, 0x30) + At<float>(artist_text, 0x244) + kGap;
++    const float to = At<float>(percent_at, 0x30) + std::min(At<float>(percent_text, 0x238), 0.0f) - kGap;
++    const float left = At<float>(text, 0x238), right = At<float>(text, 0x244);
++    if (right - left > to - from) {
++        // Too long: fewer letters, until it goes in; under four, none.
++        std::string words = c.shown;
++        if (words.ends_with("...")) words.resize(words.size() - 3);
++        size_t keep = std::min(words.size() - 1, size_t(double(words.size()) * std::max(to - from, 0.0f) / (right - left)));
++        while (keep > 0 && (u8(words[keep]) & 0xC0) == 0x80) --keep;
++        words.resize(keep);
++        while (words.ends_with(' ')) words.pop_back();
++        write(words.size() < 4 ? std::string() : words + "...");
++        return false;
++    }
++    const float x = (from + to) * 0.5f - (left + right) * 0.5f;
++    if (At<float>(transform, 0x30) != x) {
++        At<float>(transform, 0x30) = x;
++        At<u32>(transform, 0x48) |= 1;
++        Game<SYSV void(u8*)>(kPollTransform)(transform);
++    }
++    return true;
++}
++
+ // ---- The draw nodes ----
+ std::atomic<bool> g_found_hud = false;
+ 
+@@ -295,6 +372,8 @@ SYSV void Poll(u8* node) {
+         shown = !PerformanceMode();
+     } else if (kind == kSoloWidget) {
+         if (IsOn(PlayOption::FullComboMarker)) FindBadge(node);
++    } else if (kind == kCharter) {
++        shown = PlaceCharter(node);
+     } else if (kind == kHighScoreStar) {
+         shown = OwnX(node) > kStarAway;
+     } else {
+-- 
+2.43.0
+

@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -67,6 +68,9 @@ private:
         bool confirmed = false; // the setlist
         Loaded loaded = Loaded::NotYet;
         bool difficulty_chosen = false; // the instrument and the difficulty are in the band state
+        std::optional<uint32_t> show_songs; // their game can vote; how long the shows they lead are
+        std::vector<ShowSongs::Known> show_known; // of the songs asked about; empty until answered
+        std::optional<size_t> show_vote;
     };
 
     // Someone who started the song, also after they left.
@@ -93,6 +97,24 @@ private:
         bool complete = false;
         Clock::time_point told_at{}; // the others, who wait for it
     };
+    // Play a Show: one song after another, each voted for in the library.
+    struct Show {
+        enum class Step { None, Asking, Voting, Loading };
+        struct Option {
+            uint32_t song = 0;
+            std::string name;
+        };
+        bool on = false;
+        uint32_t songs = 0;  // in all
+        uint32_t played = 0;
+        uint64_t score = 0;  // of the band, for the songs played
+        size_t venue = 0;    // one for the whole show
+        SongIds past;        // chosen, or offered and not playable: not offered again
+        Step step = Step::None;
+        Clock::time_point until{};
+        SongIds asked;
+        std::vector<Option> options;
+    };
     enum class SongStep { Loading, Playing, Results };
     struct Song {
         uint32_t index = 0; // another one for every start
@@ -100,6 +122,7 @@ private:
         SongStep step = SongStep::Loading;
         Clock::time_point since{}; // of the step
         bool won = false;
+        uint64_t score = 0; // of the band, when won
         bool reminded = false;
         std::vector<Performer> performers;
         Upload upload;
@@ -167,6 +190,17 @@ private:
     void OnInstrument(uint32_t part, MemberEntry& member);
     void OnDifficulty(uint32_t difficulty, MemberEntry& member);
 
+    // Play a Show: show.cpp.
+    bool OnShowMessage(std::string_view name, RakNet::BitStream& data, MemberEntry& member);
+    void SendNumbers(const char* name, const ShowNumbers& numbers);
+    void StartShow();
+    void AskShowSongs();
+    void OfferShowSongs();
+    void SendVote(uint32_t winner);
+    void EndVote();
+    void EndShow();
+    void PollShow();
+
     // The song itself: song_play.cpp.
     bool OnSongMessage(std::string_view name, RakNet::BitStream& data, MemberEntry& member);
     bool OnPerformerMessage(std::string_view name, RakNet::BitStream& data, Performer& performer);
@@ -208,6 +242,9 @@ private:
     std::vector<SetlistSong> setlist;
     uint64_t setlist_number = 0; // another one whenever its songs change
     Song song;
+    Show show;
+    uint32_t show_vote = 0; // the number of the last vote
+    std::mt19937 random{std::random_device{}()};
     std::map<std::pair<uint64_t, std::string_view>, uint64_t> received; // peer, message -> how many
     bool reached = false;
     Clock::time_point agreed_at{};

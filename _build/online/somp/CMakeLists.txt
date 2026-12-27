@@ -32,5 +32,5 @@ target_link_libraries(somp_common PUBLIC raknet)
 target_compile_definitions(somp_common PUBLIC NOMINMAX)
 
 add_executable(somp_server src/server.cpp src/room.cpp src/song_choice.cpp
-               src/song_play.cpp)
+               src/song_play.cpp src/show.cpp)
 target_link_libraries(somp_server PRIVATE somp_common)

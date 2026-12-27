@@ -1,0 +1,67 @@
+From 82c448d071da396fcf86e173881ad145f602b298 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 02:08:00 +0100
+Subject: [PATCH 217/219] rb4native: the main menu's cursor goes around, up
+ from Play Now to Quit Game
+
+---
+ src/rb4native/host/quit_prompt.cpp | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/src/rb4native/host/quit_prompt.cpp b/src/rb4native/host/quit_prompt.cpp
+index 03ccc855..88c40aa4 100644
+--- a/src/rb4native/host/quit_prompt.cpp
++++ b/src/rb4native/host/quit_prompt.cpp
+@@ -3,7 +3,8 @@
+ // "Quit Game" at the bottom of the main menu, which the launcher makes from Get More Songs' section
+ // (character_mods.cpp, AddQuitItem) and gives a configuration of its own:
+ //   b6187a   a section of the main menu being chosen: its opening (b60fa0). Ours closes the game.
+-//   196fd28  a section's _Enter (its vtable's): whether ours is in the menu.
++//   196fd28  a section's _Enter (its vtable's): whether ours is in the menu. The menu's cursor also
++//            goes around from there on: up from the first section is the last one, Quit Game.
+ //
+ // Without it (the launcher could not add it), "Quit the game?" with Circle (B, the red fret) held 3
+ // seconds on the main menu. A short press reaches the game as always; held, it opens the prompt;
+@@ -53,6 +54,12 @@ constexpr u64 kEnterSectionSlot = 0x196FD28, kEnterSection = 0xB608C0;
+ constexpr size_t kConfiguration = 0x58;  // of a section: its name
+ constexpr const char* kQuitConfiguration = "rb4pc_quit_game";  // the same in the launcher
+ 
++// A section's UIInputCom, which moves the cursor, and of that its wrap_navigation ("Should navigation
++// wrap?", off in the main menu) and navigation_direction (0x40, 0x80 up and down; 0x10, 0x20 left and
++// right).
++constexpr size_t kSectionInput = 0x20, kWrapNavigation = 0x170, kNavigationDirection = 0x174;
++constexpr u32 kDirections = 0xF0;
++
+ std::atomic<bool> g_in_menu{false};  // "Quit Game" is
+ std::atomic<bool> g_open{false};
+ std::mutex g_mutex;
+@@ -123,9 +130,25 @@ SYSV u64 OpenSection(u8* section) {
+     return reinterpret_cast<SectionFunction*>(GameImageBase() + kOpenSection)(section);
+ }
+ 
++void WrapNavigation(const u8* section) {
++    u8* input = nullptr;
++    std::memcpy(&input, section + kSectionInput, 8);
++    if (!input) return;
++    u32 directions = 0;
++    std::memcpy(&directions, input + kNavigationDirection, 4);
++    u8& wrap = input[kWrapNavigation];
++    if (wrap != 0 || directions == 0 || (directions & ~kDirections)) return;  // on already, or something else
++    wrap = 1;
++    static bool logged = false;
++    if (!logged) Log("main menu: the cursor goes around (directions %#x)", directions);
++    logged = true;
++}
++
+ SYSV u64 EnterSection(u8* section) {
+     if (IsQuitItem(section) && !g_in_menu.exchange(true)) Log("quit: Quit Game is in the main menu");
+-    return reinterpret_cast<SectionFunction*>(GameImageBase() + kEnterSection)(section);
++    const u64 result = reinterpret_cast<SectionFunction*>(GameImageBase() + kEnterSection)(section);
++    WrapNavigation(section);  // (found by its _Enter)
++    return result;
+ }
+ 
+ }  // namespace
+-- 
+2.43.0
+

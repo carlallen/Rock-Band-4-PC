@@ -66,7 +66,7 @@ Output vshader(Input i)
 #else
 Texture2D gLinearDepthMap : register(t3);
 SamplerState gLinearDepthMapSampler : register(s3);
-Texture2DArray gShadowMap : register(t5);
+#include "ShadowMap.hlsl"
 SamplerState gShadowMapSampler : register(s5);
 #if SOFTEN
 RWTexture2D<float4> gTiledClassificationBuffer : register(u107);
@@ -112,9 +112,10 @@ float4 pshader(Input i) : SV_Target0
    float2 xz = lerp(extents.xy, extents.zw, depth);
    float3 p = mul(gCamToLightXfm, float4(xz.x, gCameraNearFarParams.y * depth, xz.y, 1.0f));
    float2 at = gShadowParams.xy / p.z * p.xy + gShadowParams.zw;
-   float stored = gShadowMap.SampleLevel(gShadowMapSampler, float3(at, trunc(gShadowMapIndex)), 0.0f).x;
+   float3 place = float3(at, trunc(gShadowMapIndex));
+   float stored = gShadowMap.SampleLevel(gShadowMapSampler, place, 0.0f).x;
    float occluder = gShadowOffset + gShadowNearFarParams.z / (gShadowNearFarParams.x + gShadowNearFarParams.w * stored);
-   float lit = -p.z > occluder ? 0.0f : 1.0f;
+   float lit = ShadowMapLit(place, -p.z, gShadowNearFarParams.xzw, gShadowOffset, 0.5f / max(abs(gShadowParams.x), 0.01f));
 #if SOFTEN
    gTiledClassificationBuffer[uint2(gTargetDimensions * uv) / uint(gSoftShadowParams.w)] = 0.333f;
    float width = lerp(gSoftShadowParams.x, gSoftShadowParams.y, saturate(abs(-p.z - occluder) / gSoftShadowParams.z));

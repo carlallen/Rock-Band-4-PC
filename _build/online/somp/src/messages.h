@@ -410,7 +410,31 @@ struct BigEndingReport {
     uint32_t song = 0;
     bool hit = false;
 };
+// Play a Show (show.cpp). How many songs this player's shows have, 0 for none: the leader's counts. A game that never
+// says it cannot vote.
+struct ShowLength {
+    uint32_t songs = 0;
+};
+// What this player's game knows about the songs it was asked about, in their order.
+constexpr uint32_t kMaxShowSongs = 32;
+struct ShowSongs {
+    struct Known {
+        uint32_t parts = 0; // a bit for each part it has notes for (docs/PROTOCOL.md); 0: not known
+        std::string name;  // short name; empty: not known
+    };
+    uint32_t vote = 0; // the number the server gave it
+    std::vector<Known> songs;
+};
+struct ShowVote {
+    uint32_t vote = 0;
+    uint32_t option = 0;
+};
+// To the games, which read them themselves: numbers only, so all of them are plain big-endian ones.
+using ShowNumbers = std::vector<uint32_t>;
 inline constexpr const char* kOwnMessages[] = {
+    "RB4PC_Show",
+    "RB4PC_ShowSongs",
+    "RB4PC_ShowVote",
     "RB4PC_PlayerState",
     "RB4PC_Save",
     "RB4PC_Phrase",

@@ -1,0 +1,94 @@
+From 0751daf70e20e0ef49b1ebd0a5bc7082055bbec0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 01:16:34 +0100
+Subject: [PATCH 215/219] rb4native: a kick whose note was taken by the pedal's
+ bounce just before it is no overhit
+
+---
+ src/rb4native/host/drum_timing.cpp | 40 +++++++++++++++++++++++++++---
+ 1 file changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/src/rb4native/host/drum_timing.cpp b/src/rb4native/host/drum_timing.cpp
+index 91ac1cc9..1ac996f8 100644
+--- a/src/rb4native/host/drum_timing.cpp
++++ b/src/rb4native/host/drum_timing.cpp
+@@ -152,6 +152,22 @@ GemNode* Choose(Watcher* watcher, s32 slot, float ms) {
+     return before ? before : after;
+ }
+ 
++// The last kick that hit a note: a pedal can send a hit of its own shortly before the kick itself
++// (the beater bouncing), which then takes the kick's note.
++struct Taken {
++    Watcher* watcher = nullptr;
++    float note = 0;
++    float ms = 0;
++};
++Taken g_taken;
++
++// Whether a kick at `ms` that no note waits for is the one a note waited for: the kick before it took
++// that note early, and this one is nearer to it. It is one kick to the player.
++bool IsKickOfTaken(const Taken& taken, float ms) {
++    const float early = taken.note - taken.ms;
++    return early > 0 && ms > taken.ms && ms - taken.ms < 100 && std::fabs(ms - taken.note) < early;
++}
++
+ // No other note of this drum near enough for the hit to be for that one.
+ bool Alone(Watcher* watcher, GemNode* node, s32 slot) {
+     for (const u64 step : {0x121A1B0, 0x121A160}) { // the one before, the one after
+@@ -181,7 +197,7 @@ SYSV GemNode* OfGroup(Watcher* watcher, GemNode* first, GemNode* last, s32 slot)
+ 
+ // What happened to the hits, for a player's log.
+ struct Tally {
+-    int hits = 0, missed = 0, again = 0, timed = 0, passed_over = 0, given_up = 0;
++    int hits = 0, missed = 0, again = 0, retaken = 0, timed = 0, passed_over = 0, given_up = 0;
+     float late = 0, late_squares = 0, age = 0, oldest = 0, fastest = 1e9f;
+ } g_tally;
+ int g_logged_misses = 0;
+@@ -199,10 +215,11 @@ void LogTally() {
+     const Tally& t = g_tally;
+     const float n = float(std::max(t.hits, 1)), mean = t.late / n;
+     const u32 soft = Input::MidiDrums::SoftHits();
+-    Log("drums: %d hits, %d notes missed, %d on no note, %d double triggers left out, %d notes passed over; "
++    Log("drums: %d hits, %d notes missed, %d on no note, %d double triggers left out, "
++        "%d kicks after a bounce, %d notes passed over; "
+         "%.0f ms late on average (+-%.0f) after %.0f ms of delay taken off, "
+         "fastest repeat %.0f ms; read %.0f ms after played (at most %.0f); %u too soft",
+-        t.hits, t.given_up, t.missed, t.again, t.passed_over, mean,
++        t.hits, t.given_up, t.missed, t.again, t.retaken, t.passed_over, mean,
+         std::sqrt(std::max(t.late_squares / n - mean * mean, 0.0f)), g_delay,
+         t.fastest > 1e8f ? 0.0f : t.fastest, t.timed ? t.age / float(t.timed) : 0.0f, t.oldest,
+         soft - g_soft);
+@@ -272,6 +289,22 @@ SYSV bool Swing(Watcher* watcher, s32 slot, s32 a, s32 again, s32 flags) {
+         g_judged = {};
+         return false;
+     }
++    if (slot == 0 && !g_judged.mine && g_taken.watcher == watcher && IsKickOfTaken(g_taken, ms)) {
++        ++t.retaken;
++        static int logged = 0;
++        if (++logged <= 500) {
++            Log("drums: kick at %.0f ms is left out: its note at %.0f ms was taken by one %.0f ms before it",
++                ms, g_taken.note, ms - g_taken.ms);
++            if (const std::string kit = Input::MidiDrums::RecentHits(130); !kit.empty()) {
++                Log("drums:   the kit sent %s", kit.c_str());
++            }
++        }
++        g_taken = {}; // once for a note
++        g_last[slot] = ms;
++        watcher->offset = offset;
++        g_judged = {};
++        return false;
++    }
+     g_last[slot] = ms;
+ 
+     const bool result = g_swing(watcher, slot, a, again, flags);
+@@ -280,6 +313,7 @@ SYSV bool Swing(Watcher* watcher, s32 slot, s32 a, s32 again, s32 flags) {
+     const bool hit = gem && g_judged.was_open && (gem->flags & 1);
+     const float late = gem ? ms - gem->ms : 0;
+     const bool passed_over = g_judged.passed_over;
++    if (slot == 0) g_taken = hit ? Taken{watcher, gem->ms, ms} : Taken{};
+     if (hit && !OwnWindow() && Alone(watcher, g_judged.node, slot)) {
+         g_delay = std::clamp(g_delay + std::clamp(late, -40.0f, 40.0f) * 0.04f, -60.0f, 90.0f);
+     }
+-- 
+2.43.0
+

@@ -113,6 +113,7 @@ App::App(Settings settings, uint32_t language)
   Log("mode: %s; modules off: %s", gxnova::ModeName(gxnova::CurrentMode()), ModulesOffText().c_str());
 #ifdef GAME_PS4_TITLE_ID
   MoveOldUserFolder(exe_dir_);  // 0.1.4 to 0.1.8's saves and trophies (%APPDATA%\RB4Recomp) into user\, once
+  GameUserDataFolder(exe_dir_);  // and userdata\ into it, before anything online starts
 #endif
   // Started by RecompLauncher in a folder played standalone before: its data offered first (data_import.h), before the
   // profiles are read (RecompLauncher's store starts empty: a first profile would be asked for over the offer).
@@ -705,6 +706,7 @@ void App::WaitForTasks() {
   module_->WaitForTasks();
   WaitLogged(convert_scan_, "the Convert tab's search");
   WaitLogged(clone_hero_scan_, "the Clone Hero library's reading");
+  expert_plus_charts_.Stop();
   if (clone_hero_conversion_.Get().state == Conversion::State::kRunning) {
     Log("closing: the Clone Hero library's making stopped");
     clone_hero_conversion_.Cancel();

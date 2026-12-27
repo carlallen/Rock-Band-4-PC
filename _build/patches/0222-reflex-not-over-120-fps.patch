@@ -1,0 +1,45 @@
+From 6fa3299ce6d852fd2363ee5cd1b0b3bf0c0a78df Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 10:41:02 -0500
+Subject: [PATCH] rb4: Reflex Automatic: off over 120 fps, where it held a
+ picture up twice a second
+
+---
+ src/rb4/launcher_mode.cpp | 4 +++-
+ src/rb4/launcher_mode.h   | 2 ++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/rb4/launcher_mode.cpp b/src/rb4/launcher_mode.cpp
+index 27a9dff9..398b673e 100644
+--- a/src/rb4/launcher_mode.cpp
++++ b/src/rb4/launcher_mode.cpp
+@@ -358,10 +358,12 @@ void ReadPicture(const std::unordered_map<std::string, std::string>& options) {
+         g.rt_occlusion = !is("rb4_rt_occlusion", "off");
+         g.rt_bounce = !is("rb4_rt_bounce", "off");
+         g.rt_reflections = !is("rb4_rt_reflections", "off");
++        const auto* rate = get("rb4_frame_rate");
++        const bool fast = rate && std::atoi(rate->c_str()) > 120;
+         g.reflex = is("rb4_reflex", "off")     ? 0
+                    : is("rb4_reflex", "on")    ? 1
+                    : is("rb4_reflex", "boost") ? 2
+-                   : g.ray_tracing             ? 2
++                   : g.ray_tracing && !fast    ? 2
+                                                : 0;
+         g.bloom = !is("rb4_bloom", "off");
+         g.depth_of_field = !is("rb4_depth_of_field", "off");
+diff --git a/src/rb4/launcher_mode.h b/src/rb4/launcher_mode.h
+index e738707d..30a01652 100644
+--- a/src/rb4/launcher_mode.h
++++ b/src/rb4/launcher_mode.h
+@@ -95,6 +95,8 @@ struct LauncherGraphics {
+     bool rt_reflections = true;
+     // rb4_reflex: NVIDIA Reflex: 0 off, 1 on, 2 with its boost. By itself ("auto") the last with ray tracing: a card
+     // that rests between pictures lowers its clock, and a picture then took four times as long (2026-12-25, RTX 4070 Ti).
++    // Not over 120 pictures a second, where the card does not rest: at 240 it held a picture up for 14 ms twice a second
++    // (2026-12-27, the same card; none without Reflex, and the delay to the screen was the same).
+     int reflex = 0;
+     bool bloom = true;
+     bool depth_of_field = true;
+-- 
+2.43.0
+

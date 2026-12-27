@@ -160,6 +160,12 @@ void Room::OnOpenLibrary(std::string_view request, MemberEntry& member) {
     Emit("library", session,
          PlayerField(member.peer) + Number("players", Band().size()) +
              Number("shared_songs", shared.size()));
+    if (first) {
+        StartShow();
+    }
+    if (show.on) {
+        AskShowSongs();
+    }
 }
 
 void Room::OnReturnToGreenRoom(MemberEntry& member) {
@@ -172,6 +178,9 @@ void Room::OnReturnToGreenRoom(MemberEntry& member) {
 }
 
 void Room::BackToGreenRoom(const Guid& who, GreenRoomReason reason) {
+    if (show.on) {
+        EndShow();
+    }
     Enter(Stage::GreenRoom);
     SendToBand("ReturnToGreenRoom_Response",
                ReturnToGreenRoomResponse{.user = who, .done = true, .reason = reason});
@@ -208,8 +217,8 @@ void Room::Enter(Stage stage) {
 void Room::Proceed() {
     const auto players = Band();
     if (In(Stage::SongLibrary)) {
-        if (setlist.empty() || !std::all_of(players.begin(), players.end(), [](const auto* p) {
-                return p->confirmed && p->loaded == Loaded::Yes;
+        if (setlist.empty() || !std::all_of(players.begin(), players.end(), [&](const auto* p) {
+                return (p->confirmed || show.on) && p->loaded == Loaded::Yes;
             })) {
             return;
         }
@@ -255,6 +264,10 @@ void Room::PlayerGone(const std::string& account) {
                                                             .removed = removed,
                                                             .by_leaving = removed});
         removed ? NewSetlist() : SendSetlist();
+        if (removed && show.on) {
+            AskShowSongs(); // the one who left led the band: the song was in their name
+            return;
+        }
     } else {
         for (const MemberEntry* member : Band()) {
             SendFreeParts(*member);
@@ -284,15 +297,15 @@ void Room::SendSetlist() {
     const auto players = Band();
     SetlistChanged message{.setlist = setlist_number,
                            .songs = setlist,
-                           .wanted = players.size() * kSongsEach};
+                           .wanted = show.on ? kSongsEach : players.size() * kSongsEach};
     for (const MemberEntry* player : players) {
-        const uint64_t picked = PickedBy(*player);
+        const uint64_t picked = show.on ? setlist.size() : PickedBy(*player);
         message.slots[PlayerOf(*player)->slot] = {
             .loaded = player->loaded,
             .confirmed = player->confirmed,
             .picked = picked,
             .allowed = kSongsEach,
-            .can_pick = !player->confirmed && picked < kSongsEach,
+            .can_pick = !show.on && !player->confirmed && picked < kSongsEach,
         };
     }
     SendToBand("SetlistChanged", message);
@@ -305,6 +318,7 @@ void Room::OnSongSelection(const LibrarySetSongSelection& message, MemberEntry& 
     const auto last = std::find_if(setlist.rbegin(), setlist.rend(), mine);
     const char* refusal =
         !In(Stage::SongLibrary)                      ? "the band is not choosing songs"
+        : show.on                                    ? "the band votes in a show"
         : member.confirmed                           ? "this player has confirmed"
         : removes                                    ? (last == setlist.rend() ? "nothing to remove"
                                                                                : nullptr)
@@ -372,6 +386,11 @@ void Room::OnCannotLoad(uint32_t song, MemberEntry& member) {
     setlist.erase(at);
     SendToBand("UpdateLibrarySongs",
                UpdateLibrarySongs{.common_songs = shared, .failed_to_load = true});
+    if (show.on) {
+        NewSetlist();
+        AskShowSongs();
+        return;
+    }
     LibraryUnreadyNotification unready;
     for (MemberEntry* player : Band()) {
         if (player->confirmed && player->join.account == account) {

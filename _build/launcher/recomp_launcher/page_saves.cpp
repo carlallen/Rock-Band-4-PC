@@ -84,6 +84,9 @@ void App::SavesMessage(std::string text, bool error) {
 }
 
 void App::BackupSavesBeforePlay() {
+#ifdef GAME_PS4_TITLE_ID
+  expert_plus_charts_.Stop();  // the game has the disk to itself; the rest at the launcher's next start
+#endif
   // Under RecompLauncher with the game's file it backs the saves up itself, after each session (gxnova_mode.h).
   if (!settings_.o.save_backups || !ModuleOn(gxnova::Module::kSaveBackups)) return;
   const saves::Location location = SavesLocation();

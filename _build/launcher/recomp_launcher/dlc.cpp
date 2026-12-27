@@ -28,7 +28,9 @@
 #include <sstream>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "achievements.h"
 #include "game.h"
 #include "game_process.h"
 #include "launcher_log.h"
@@ -1201,6 +1203,65 @@ std::vector<uint8_t> PackageTitleThumbnail(const std::filesystem::path& path) {
   return {};
 }
 
+#ifdef GAME_PS4_TITLE_ID
+namespace {
+
+// Moves what is in `from` into `to`, a folder that both have entry by entry. Every rename is kept in `moved`. False when
+// one fails (a file in use) or both have a file of the same name.
+bool MoveInto(const std::filesystem::path& from, const std::filesystem::path& to,
+              std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& moved) {
+  std::error_code ec;
+  std::vector<std::filesystem::path> entries;
+  for (std::filesystem::directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) entries.push_back(it->path());
+  if (ec) return false;
+  for (const std::filesystem::path& entry : entries) {
+    const std::filesystem::path target = to / entry.filename();
+    std::error_code e;
+    if (!std::filesystem::exists(target, e)) {
+      std::filesystem::rename(entry, target, e);
+      if (e) return false;
+      moved.emplace_back(entry, target);
+    } else if (!std::filesystem::is_directory(entry, e) || !std::filesystem::is_directory(target, e) ||
+               !MoveInto(entry, target, moved)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The launcher's own data (characters, online accounts, the saves' backups) was in userdata\ up to 1.2.6: it is in user\
+// with the game's now. Moved once, all of it or nothing: with a file in use it stays where it is until the next start.
+std::filesystem::path OneUserFolder(const std::filesystem::path& exe_dir) {
+  const std::filesystem::path user = exe_dir / L"user", old = exe_dir / L"userdata";
+  MoveOldUserFolder(exe_dir);
+  // The saves are still in %APPDATA%\RB4Recomp: a user\ here would hide them from the game.
+  if (PortUserFolder(exe_dir) != user) return old;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(old, ec)) return user;
+  std::filesystem::create_directories(user, ec);
+  std::vector<std::pair<std::filesystem::path, std::filesystem::path>> moved;
+  if (!MoveInto(old, user, moved)) {
+    bool back = true;
+    for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+      std::error_code e;
+      std::filesystem::rename(it->second, it->first, e);
+      back = back && !e;
+    }
+    Log("userdata\\ could not be moved into user\\ (a file in use, or in both); %s", back ? "left as it was" : "PART OF IT IS IN user\\");
+    return old;
+  }
+  // Only folders without a file are left, if any.
+  for (std::filesystem::recursive_directory_iterator it(old, ec), end; !ec && it != end; it.increment(ec)) {
+    if (!it->is_directory()) return user;
+  }
+  std::filesystem::remove_all(old, ec);
+  Log("userdata\\ moved into user\\ (%zu entries)", moved.size());
+  return user;
+}
+
+}  // namespace
+#endif
+
 // Decided once per folder, under a lock, with a test file of the launcher's own (launcher 3.21.3). Each call used to
 // write and delete userdata\.write_test: two threads at once (the DLC page's listing and its folder scan, after the
 // extracted copies were deleted and when the launcher opens) now and then found it being deleted by the other, took
@@ -1222,7 +1283,11 @@ std::filesystem::path GameUserDataFolder(const std::filesystem::path& exe_dir) {
     decided.emplace(exe_dir, data);
     return data;
   }
+#ifdef GAME_PS4_TITLE_ID
+  std::filesystem::path portable = OneUserFolder(exe_dir);
+#else
   std::filesystem::path portable = exe_dir / L"userdata";
+#endif
   std::error_code ec;
   std::filesystem::create_directories(portable, ec);
   wchar_t name[64];

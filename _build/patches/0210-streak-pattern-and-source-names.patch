@@ -1,0 +1,94 @@
+From c8945bf0da4801bf7f2866a61801f95cd2931347 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 20:23:41 -0500
+Subject: [PATCH] Streak Pattern off takes the track pattern too, and a source
+ named by its code gets its own name
+
+---
+ src/rb4/renderer/gpu.cpp            | 19 +++++++++++++------
+ src/rb4native/host/song_sources.cpp |  4 +++-
+ 2 files changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/src/rb4/renderer/gpu.cpp b/src/rb4/renderer/gpu.cpp
+index 49295716..fb3e9442 100644
+--- a/src/rb4/renderer/gpu.cpp
++++ b/src/rb4/renderer/gpu.cpp
+@@ -1882,8 +1882,9 @@ const float* ConstantsData(const vk::DescriptorBufferInfo& constants) {
+ 
+ // The player's highway, for one draw of the track skins' material (track_skin_swap.sgraph, its registers): its fake
+ // reflection (t3) gone, or a picture in place of the skin's (t7) and of the effects over it (t6), which the
+-// material takes as three masks, each in a color of its own and moving. Its "Streak" is the blue pattern of the
+-// highest multiplier.
++// material takes as three masks, each in a color of its own and moving. Its "Streak" makes the swirls of its pattern
++// (t8) bright blue at the highest multiplier. They are there darker without it too, so the pattern goes as well, but for
++// Overdrive, which is drawn on it.
+ class Highway {
+ public:
+     explicit Highway(const Program* pixel) {
+@@ -1898,7 +1899,8 @@ public:
+             CreateImage({.name = "black", .format = vk::Format::eR8G8B8A8Unorm, .opaque = true}, {});
+         auto& stage = g_stages[kPixel];
+         m_changed = true;
+-        m_textures = {stage.textures[kReflection], stage.textures[kEffects], stage.textures[kSkin]};
++        m_textures = {stage.textures[kReflection], stage.textures[kEffects], stage.textures[kSkin],
++                      stage.textures[kPattern]};
+         m_constants = stage.constants[kMaterial];
+         if (GetLook().flat_track) {
+             stage.textures[kReflection] = {.image = black};
+@@ -1920,7 +1922,11 @@ public:
+             std::memcpy(static_cast<u8*>(copy.data) + index * 16, value.data(), count * 4);
+         };
+         if (GetLook().no_streak) {
+-            set(22, {}, 1);
++            constexpr size_t kOverdrive = 18, kStreak = 22;
++            set(kStreak, {}, 1);
++            if (from[kOverdrive * 4] <= 0.0f) {
++                stage.textures[kPattern] = {.image = black};
++            }
+         }
+         stage.constants[kMaterial] = {copy.buffer, copy.offset, m_constants.range};
+         if (!picture) {
+@@ -1942,6 +1948,7 @@ public:
+             stage.textures[kReflection] = std::move(m_textures[0]);
+             stage.textures[kEffects] = std::move(m_textures[1]);
+             stage.textures[kSkin] = std::move(m_textures[2]);
++            stage.textures[kPattern] = std::move(m_textures[3]);
+             stage.constants[kMaterial] = m_constants;
+         }
+     }
+@@ -1949,7 +1956,7 @@ public:
+     Highway& operator=(const Highway&) = delete;
+ 
+ private:
+-    static constexpr u32 kReflection = 3, kEffects = 6, kSkin = 7, kMaterial = 8;
++    static constexpr u32 kReflection = 3, kEffects = 6, kSkin = 7, kPattern = 8, kMaterial = 8;
+ 
+     static ImageRef PictureImage(const std::shared_ptr<const Bitmap>& picture) {
+         static std::shared_ptr<const Bitmap> made;
+@@ -1962,7 +1969,7 @@ private:
+     }
+ 
+     bool m_changed = false;
+-    std::array<Resource, 3> m_textures;
++    std::array<Resource, 4> m_textures;
+     vk::DescriptorBufferInfo m_constants;
+ };
+ 
+diff --git a/src/rb4native/host/song_sources.cpp b/src/rb4native/host/song_sources.cpp
+index 3008a03d..2717e484 100644
+--- a/src/rb4native/host/song_sources.cpp
++++ b/src/rb4native/host/song_sources.cpp
+@@ -304,7 +304,9 @@ void LoadNames() {
+         if (equals == std::string::npos) continue;
+         const std::string code = Trim(line.substr(0, equals));
+         const std::string name = Trim(line.substr(equals + 1));
+-        if (!code.empty() && !name.empty()) g_names[code] = name;
++        // Only its code as a name ("bh2 = BH2", kept from before that source had one): the source's own.
++        const bool only_code = PortedSources().contains(code) && LettersOf(name) == LettersOf(code);
++        if (!code.empty() && !name.empty() && !only_code) g_names[code] = name;
+     }
+     if (!g_names.empty()) Log("song sources: %zu names from rb4_sources.txt", g_names.size());
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,805 @@
+From fc2996ff18769d2a7215175d44994023999f9047 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 11:01:15 -0500
+Subject: [PATCH] rb4 renderer: ray traced shadows smooth over the frames, no
+ blocks; Reflex holds up no picture
+
+---
+ src/rb4/renderer/gpu.cpp                      |  14 +-
+ src/rb4/renderer/raytrace.cpp                 |  81 ++++--
+ src/rb4/renderer/raytrace.h                   |   2 +-
+ src/video_core/host_shaders/CMakeLists.txt    |   2 +
+ src/video_core/host_shaders/rb4_rt_lamps.comp |  79 ++++++
+ src/video_core/host_shaders/rb4_rt_light.comp |  16 +-
+ .../host_shaders/rb4_rt_resolve.comp          | 250 ++++++++++++++----
+ .../host_shaders/rb4_rt_smooth.comp           |  82 ++++++
+ .../renderer_vulkan/vk_swapchain.cpp          |  12 +-
+ 9 files changed, 454 insertions(+), 84 deletions(-)
+ create mode 100644 src/video_core/host_shaders/rb4_rt_lamps.comp
+ create mode 100644 src/video_core/host_shaders/rb4_rt_smooth.comp
+
+diff --git a/src/rb4/renderer/gpu.cpp b/src/rb4/renderer/gpu.cpp
+index 02210ced..3d047632 100644
+--- a/src/rb4/renderer/gpu.cpp
++++ b/src/rb4/renderer/gpu.cpp
+@@ -1734,13 +1734,20 @@ void DrawPicture(const ImageRef& from, const ImageRef& to, u32 filter, s32 mip,
+     commands.dispatch((to->desc.width + 7) / 8, (to->desc.height + 7) / 8, 1);
+ }
+ 
++namespace {
++vk::ImageView AllLayers(Image& image, bool written) {
++    const u32 layers = image.desc.layers;
++    return image.View(layers > 1 ? vk::ImageViewType::e2DArray : vk::ImageViewType::e2D,
++                      vk::ImageAspectFlagBits::eColor, written, 0, layers, 1);
++}
++} // namespace
+ vk::ImageView WriteView(const ImageRef& image) {
+     Require(*image, Use::Storage);
+-    return image->View(vk::ImageViewType::e2D, vk::ImageAspectFlagBits::eColor, true, 0, 1, 1);
++    return AllLayers(*image, true);
+ }
+ vk::ImageView ReadView(const ImageRef& image) {
+     Require(*image, Use::Sampled);
+-    return image->View(vk::ImageViewType::e2D, vk::ImageAspectFlagBits::eColor, false, 0, 1, 1);
++    return AllLayers(*image, false);
+ }
+ 
+ namespace {
+@@ -1753,6 +1760,7 @@ void SetRays(StageIndex stage) {
+     textures[60].image = now ? g_traced.rays : nullptr;
+     textures[61].image = now ? g_traced.bounce : nullptr;
+     textures[62].image = now ? g_traced.reflection : nullptr;
++    textures[63].image = now ? g_traced.seen : nullptr;
+ }
+ } // namespace
+ 
+@@ -2169,7 +2177,7 @@ void DrawMesh(const Draw& draw) {
+ namespace {
+ 
+ // Ray traced lighting: the rays the lit programs read, sent before the deferred lights' program
+-// (tiledlightsapplication.hlsl) runs, with what it is about to read. Theirs are textures 60 to 62
++// (tiledlightsapplication.hlsl) runs, with what it is about to read. Theirs are textures 60 to 63
+ // (include/RayTraced.hlsl), the forward lit materials' (skin, hair) too.
+ constexpr u64 kLightsProgram = 0x4b5d4f31, kCullProgram = 0x313b608e;
+ u32 g_num_lights[2]; // those that add: point, spot
+diff --git a/src/rb4/renderer/raytrace.cpp b/src/rb4/renderer/raytrace.cpp
+index 7f8cf468..94eaa5cd 100644
+--- a/src/rb4/renderer/raytrace.cpp
++++ b/src/rb4/renderer/raytrace.cpp
+@@ -13,10 +13,12 @@
+ #include "common/logging/log.h"
+ #include "rb4/launcher_mode.h"
+ #include "rb4/renderer/raytrace.h"
++#include "video_core/host_shaders/rb4_rt_lamps_comp.h"
+ #include "video_core/host_shaders/rb4_rt_learn_comp.h"
+ #include "video_core/host_shaders/rb4_rt_light_comp.h"
+ #include "video_core/host_shaders/rb4_rt_resolve_comp.h"
+ #include "video_core/host_shaders/rb4_rt_skin_comp.h"
++#include "video_core/host_shaders/rb4_rt_smooth_comp.h"
+ 
+ namespace Rb4::Renderer::Rt {
+ 
+@@ -304,6 +306,10 @@ struct LightPush {
+ struct ResolvePush {
+     std::array<float, 12> old; // the last view and projection's rows x, y and w
+     float old_far;
++    u32 num_points, num_spots;
++};
++struct LampsPush {
++    u32 num_points, num_spots;
+ };
+ 
+ using T = vk::DescriptorType;
+@@ -344,14 +350,19 @@ const std::vector<T> kLightTypes{kScene,   kImage,   kImage,   kImage,   kImage,
+                                  kImage,   kStorage, kStorage, kStorage, kStorage, kStorage,
+                                  kStorage, kUniform, kUniform, kWritten, kWritten, kWritten};
+ const std::vector<T> kLearnTypes{kScene, kImage, kImage, kImage, kImage, kStorage, kStorage, kUniform};
+-const std::vector<T> kResolveTypes{kImage, kImage, kImage,   kImage,  kImage,
+-                                   kImage, kUniform, kWritten, kWritten};
++const std::vector<T> kResolveTypes{kImage,   kImage,   kImage,   kImage,   kImage,
++                                   kImage,   kImage,   kUniform, kUniform, kStorage,
++                                   kStorage, kStorage, kWritten, kWritten, kWritten};
++const std::vector<T> kLampsTypes{kStorage, kStorage, kUniform, kStorage};
++const std::vector<T> kSmoothTypes{kImage, kImage, kImage, kUniform, kWritten, kWritten};
+ 
+ struct Programs {
+     Program skin = MakeProgram(RB4_RT_SKIN_COMP, {}, sizeof(SkinPush));
+     Program light = MakeProgram(RB4_RT_LIGHT_COMP, kLightTypes, sizeof(LightPush));
+     Program learn = MakeProgram(RB4_RT_LEARN_COMP, kLearnTypes, sizeof(u32));
+     Program resolve = MakeProgram(RB4_RT_RESOLVE_COMP, kResolveTypes, sizeof(ResolvePush));
++    Program lamps = MakeProgram(RB4_RT_LAMPS_COMP, kLampsTypes, sizeof(LampsPush));
++    Program smooth = MakeProgram(RB4_RT_SMOOTH_COMP, kSmoothTypes, sizeof(s32));
+ };
+ const Programs& ThePrograms() {
+     static const Programs programs;
+@@ -622,16 +633,25 @@ void Place(const float* camera, std::vector<Build>& builds) {
+ 
+ // The images the rays are written to, and the last frame's.
+ struct Pictures {
+-    Gpu::ImageRef rays[2], bounce[2], reflection[2], new_bounce, new_reflection;
++    Gpu::ImageRef rays[2], bounce[2], reflection[2], seen[2];
++    Gpu::ImageRef new_bounce, new_reflection, smooth_bounce, smooth_reflection; // of one frame
+     u32 now = 0;
+     float old_far = 0.0f; // 0: no last frame
+     std::array<float, 12> old{};
+     u32 frame = 0;
+ } g_pictures;
+ 
+-Gpu::ImageRef NewPicture(const char* name, vk::Format format, u32 width, u32 height) {
+-    return Gpu::CreateImage(
+-        {.name = name, .format = format, .width = width, .height = height, .writable = true}, {});
++// How much of each light is seen, four lights a layer, and one more for the frames that are in it.
++constexpr u32 kSeenLayers = 17;
++
++Gpu::ImageRef NewPicture(const char* name, vk::Format format, u32 width, u32 height, u32 layers = 1) {
++    return Gpu::CreateImage({.name = name,
++                             .format = format,
++                             .width = width,
++                             .height = height,
++                             .layers = layers,
++                             .writable = true},
++                            {});
+ }
+ 
+ } // namespace
+@@ -760,14 +780,18 @@ Traced Trace(vk::CommandBuffer commands, const TraceInputs& in) {
+             pictures.rays[i] = NewPicture("Rays", F::eR32G32B32A32Uint, width, height);
+             pictures.bounce[i] = NewPicture("Ray Bounce", F::eR16G16B16A16Sfloat, width, height);
+             pictures.reflection[i] = NewPicture("Ray Reflection", F::eR16G16B16A16Sfloat, width, height);
++            pictures.seen[i] = NewPicture("Ray Lights", F::eR8G8B8A8Unorm, width, height, kSeenLayers);
+         }
+         pictures.new_bounce = NewPicture("New Ray Bounce", F::eR16G16B16A16Sfloat, width, height);
+         pictures.new_reflection = NewPicture("New Ray Reflection", F::eR16G16B16A16Sfloat, width, height);
++        pictures.smooth_bounce = NewPicture("Smooth Ray Bounce", F::eR16G16B16A16Sfloat, width, height);
++        pictures.smooth_reflection = NewPicture("Smooth Ray Reflection", F::eR16G16B16A16Sfloat, width, height);
+         pictures.old_far = 0.0f;
+     }
+     const u32 now = pictures.now ^= 1, old = now ^ 1;
+     ++pictures.frame;
+-    const Traced result{pictures.rays[now], pictures.bounce[now], pictures.reflection[now]};
++    // (The light from around is smoothed twice, and is where the rays wrote it again then.)
++    const Traced result{pictures.rays[now], pictures.new_bounce, pictures.new_reflection, pictures.seen[now]};
+     const auto write = [](const Gpu::ImageRef& image) { return Bound{Gpu::WriteView(image), true}; };
+     const auto read = [](const Gpu::ImageRef& image) { return Bound{Gpu::ReadView(image)}; };
+     std::vector<Bound> outputs{write(result.rays), write(pictures.new_bounce), write(pictures.new_reflection)};
+@@ -799,15 +823,38 @@ Traced Trace(vk::CommandBuffer commands, const TraceInputs& in) {
+     Run(commands, programs.light, kLightTypes, top->handle, bound, push, (width + 7) / 8, (height + 7) / 8);
+ 
+     // With the frames before.
+-    ResolvePush resolve{.old = pictures.old, .old_far = pictures.old_far};
+-    const Bound new_bounce = read(pictures.new_bounce), new_reflection = read(pictures.new_reflection);
+-    const Bound rays = read(result.rays), old_rays = read(pictures.rays[old]);
+-    const Bound old_bounce = read(pictures.bounce[old]), old_reflection = read(pictures.reflection[old]);
+-    const Bound to_bounce = write(result.bounce), to_reflection = write(result.reflection);
+-    Run(commands, programs.resolve, kResolveTypes, {},
+-        {rays, old_rays, new_bounce, new_reflection, old_bounce, old_reflection, in.camera, to_bounce,
+-         to_reflection},
+-        resolve, (width + 7) / 8, (height + 7) / 8);
++    static Gpu::BufferRef lamps;
++    if (!lamps) {
++        lamps = Gpu::CreateMemory(Gpu::BufferUse::Storage, 64 * (16 + 16 + 4 + 16 + 16) + 16);
++    }
++    const vk::DescriptorBufferInfo lamps_info{.buffer = Gpu::HandleOf(lamps), .range = vk::WholeSize};
++    const u32 num_points = std::min(in.num_points, 20u), num_spots = std::min(in.num_spots, 44u);
++    Barrier(commands, Stage2::eComputeShader, Access2::eShaderRead, Stage2::eComputeShader,
++            Access2::eShaderRead | Access2::eShaderWrite);
++    Run(commands, programs.lamps, kLampsTypes, {}, {in.points, in.spots, in.camera, lamps_info},
++        LampsPush{num_points, num_spots}, 1, 1);
++    Barrier(commands, Stage2::eComputeShader, Access2::eShaderWrite, Stage2::eComputeShader,
++            Access2::eShaderRead);
++    {
++        const Bound rays = read(result.rays), old_rays = read(pictures.rays[old]);
++        const Bound bounce = read(pictures.new_bounce), reflection = read(pictures.new_reflection);
++        const Bound old_bounce = read(pictures.bounce[old]), old_reflection = read(pictures.reflection[old]);
++        const Bound old_seen = read(pictures.seen[old]);
++        Run(commands, programs.resolve, kResolveTypes, {},
++            {rays, old_rays, bounce, reflection, old_bounce, old_reflection, old_seen, in.camera, in.lights,
++             in.light_ids, in.ranges, lamps_info, write(pictures.bounce[now]), write(pictures.reflection[now]),
++             write(pictures.seen[now])},
++            ResolvePush{pictures.old, pictures.old_far, num_points, num_spots}, (width + 7) / 8, (height + 7) / 8);
++    }
++    const auto smooth = [&](const Gpu::ImageRef& bounce, const Gpu::ImageRef& reflection, const Gpu::ImageRef& to,
++                            const Gpu::ImageRef& to_reflection, s32 step) {
++        const Bound rays = read(result.rays), from = read(bounce), from_reflection = read(reflection);
++        Run(commands, programs.smooth, kSmoothTypes, {},
++            {rays, from, from_reflection, in.camera, write(to), write(to_reflection)}, step, (width + 7) / 8,
++            (height + 7) / 8);
++    };
++    smooth(pictures.bounce[now], pictures.reflection[now], pictures.smooth_bounce, pictures.smooth_reflection, 1);
++    smooth(pictures.smooth_bounce, pictures.smooth_reflection, result.bounce, result.reflection, 3);
+     Gpu::Mark(Gpu::Moment::RaysDone);
+     times.tracing = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - began).count();
+     pictures.old_far = in.camera_data[1];
+@@ -828,7 +875,7 @@ Traced Trace(vk::CommandBuffer commands, const TraceInputs& in) {
+ #ifdef RB4_RENDERER_TEST
+ Traced LastTraced() {
+     const u32 now = g_pictures.now;
+-    return {g_pictures.rays[now], g_pictures.bounce[now], g_pictures.reflection[now]};
++    return {g_pictures.rays[now], g_pictures.new_bounce, g_pictures.new_reflection, g_pictures.seen[now]};
+ }
+ size_t NumPlaced() {
+     return g_placed.size();
+diff --git a/src/rb4/renderer/raytrace.h b/src/rb4/renderer/raytrace.h
+index 408c59e8..2f90bf04 100644
+--- a/src/rb4/renderer/raytrace.h
++++ b/src/rb4/renderer/raytrace.h
+@@ -45,7 +45,7 @@ struct TraceInputs {
+ };
+ // What the lit programs read (include/RayTraced.hlsl).
+ struct Traced {
+-    Gpu::ImageRef rays, bounce, reflection;
++    Gpu::ImageRef rays, bounce, reflection, seen;
+ };
+ // Builds the scene and sends the rays. Nothing without a scene.
+ Traced Trace(vk::CommandBuffer commands, const TraceInputs& inputs);
+diff --git a/src/video_core/host_shaders/CMakeLists.txt b/src/video_core/host_shaders/CMakeLists.txt
+index c7e3b0c5..57b2bbe9 100644
+--- a/src/video_core/host_shaders/CMakeLists.txt
++++ b/src/video_core/host_shaders/CMakeLists.txt
+@@ -42,10 +42,12 @@ add_host_shader(fs_tri.vert fs_tri_vert)
+ add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
+ add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
+ add_host_shader(post_process.frag post_process_frag)
++add_host_shader(rb4_rt_lamps.comp rb4_rt_lamps_comp)
+ add_host_shader(rb4_rt_learn.comp rb4_rt_learn_comp)
+ add_host_shader(rb4_rt_light.comp rb4_rt_light_comp)
+ add_host_shader(rb4_rt_resolve.comp rb4_rt_resolve_comp)
+ add_host_shader(rb4_rt_skin.comp rb4_rt_skin_comp)
++add_host_shader(rb4_rt_smooth.comp rb4_rt_smooth_comp)
+ add_host_shader(rb4_stage.comp rb4_stage_comp)
+ 
+ list(REMOVE_DUPLICATES SHADER_FILES)
+diff --git a/src/video_core/host_shaders/rb4_rt_lamps.comp b/src/video_core/host_shaders/rb4_rt_lamps.comp
+new file mode 100644
+index 00000000..0a524e68
+--- /dev/null
++++ b/src/video_core/host_shaders/rb4_rt_lamps.comp
+@@ -0,0 +1,79 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Which of the last frame's lights each of this frame's is: the engine numbers those that it finds in the view anew each
++// frame, and rb4_rt_resolve.comp goes on with a light's shadows by its number. And how much their light is another.
++#version 460
++
++layout(local_size_x = 64) in;
++
++layout(binding = 0, std430) readonly buffer Points { uint points[]; };
++layout(binding = 1, std430) readonly buffer Spots { uint spots[]; };
++layout(binding = 2, std140) uniform Camera {
++    vec4 near_far;
++    vec4 misc;
++    vec4 extents[4];
++    vec4 view_projection[4];
++    vec4 to_world[3];
++};
++// 20 point lights, then 44 spot lights, as rb4_rt_light.comp's bits.
++layout(binding = 3, std430) buffer Lamps {
++    vec4 before[64]; // where they were, and w: 1 for a light
++    vec4 now[64];
++    uint was[64];    // its number then, 64 for none
++    vec4 power_before[64];
++    vec4 power[64];  // their colors
++    float changed;   // 0 to 1: how much of the light is not what it was
++};
++layout(push_constant) uniform Push {
++    uint num_points, num_spots;
++};
++
++const uint kPointWords = 52, kSpotWords = 88;
++
++shared vec2 change[64]; // how much of it is another, of how much
++
++void main() {
++    const uint i = gl_LocalInvocationIndex;
++    before[i] = now[i];
++    power_before[i] = power[i];
++    memoryBarrierBuffer();
++    barrier();
++    const bool spot = i >= 20;
++    const uint id = spot ? i - 20 : i;
++    vec4 at = vec4(0.0), color = vec4(0.0);
++    uint found = 64;
++    if (id < (spot ? num_spots : num_points)) {
++        const uint first = id * (spot ? kSpotWords : kPointWords), words = first + (spot ? 8 : 12);
++        const vec4 p = vec4(uintBitsToFloat(spot ? uvec3(spots[words], spots[words + 1], spots[words + 2])
++                                                 : uvec3(points[words], points[words + 1], points[words + 2])),
++                            1.0);
++        color.rgb = uintBitsToFloat(spot ? uvec3(spots[first], spots[first + 1], spots[first + 2])
++                                         : uvec3(points[first], points[first + 1], points[first + 2]));
++        at = vec4(dot(to_world[0], p), dot(to_world[1], p), dot(to_world[2], p), 1.0);
++        // The nearest; of several in one place the one with its own number.
++        float nearest = 0.3;
++        for (uint k = spot ? 20 : 0; k < (spot ? 64 : 20); ++k) {
++            const float apart = distance(before[k].xyz, at.xyz) + (k == i ? 0.0 : 0.001);
++            if (before[k].w != 0.0 && apart < nearest) {
++                nearest = apart;
++                found = k;
++            }
++        }
++    }
++    now[i] = at;
++    power[i] = color;
++    was[i] = found;
++    // (One that left the view is no change: nothing here is lit by it.)
++    const vec3 old = found < 64 ? power_before[found].rgb : color.rgb;
++    change[i] = vec2(dot(abs(color.rgb - old), vec3(1.0)), dot(max(color.rgb, old), vec3(1.0)));
++    memoryBarrierShared();
++    barrier();
++    if (i == 0) {
++        vec2 sum = vec2(0.0);
++        for (uint k = 0; k < 64; ++k) {
++            sum += change[k];
++        }
++        changed = sum.y > 0.0 ? sum.x / sum.y : 0.0;
++    }
++}
+diff --git a/src/video_core/host_shaders/rb4_rt_light.comp b/src/video_core/host_shaders/rb4_rt_light.comp
+index e3ab3f93..031bc51d 100644
+--- a/src/video_core/host_shaders/rb4_rt_light.comp
++++ b/src/video_core/host_shaders/rb4_rt_light.comp
+@@ -3,8 +3,8 @@
+ 
+ // Rays for the engine's lights (rb4/renderer/raytrace.cpp), one pixel in four: which lights of its tile's list it
+ // sees, how open the space around it is, the light that comes off what is around, and what it reflects.
+-// include/RayTraced.hlsl reads 4x4 of them together, so each of 16 neighbours looks at its own point of a light's
+-// bulb, and its own directions; rb4_rt_resolve.comp gathers the last two over the frames.
++// Each of 4x4 neighbours looks at its own point of a light's bulb, and its own directions, and at another in the next
++// frame: rb4_rt_resolve.comp gathers them, over the frames too.
+ #version 460
+ #extension GL_EXT_ray_query : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -61,7 +61,7 @@ layout(binding = 14, std140) uniform Lights {
+     vec4 tile_counts;
+ };
+ // xy: a bit for each light; z: the normal, the depth slice, whether the open space was not looked at (bit 20), and
+-// the openness; w: the depth, 0 for none.
++// the openness, and between them the smoothness in 3 bits; w: the depth, 0 for none.
+ layout(binding = 15, rgba32ui) uniform writeonly uimage2D result;
+ layout(binding = 16, rgba16f) uniform writeonly image2D bounce;     // the light from around
+ layout(binding = 17, rgba16f) uniform writeonly image2D reflection; // w: 0 where the ray met nothing
+@@ -301,6 +301,9 @@ void main() {
+     const uint x = q.x & 3, y = q.y & 3;
+     const uint turn = ((x ^ y) & 1) << 3 | (y & 1) << 2 | ((x ^ y) >> 1 & 1) << 1 | (y >> 1 & 1);
+ 
++    const uint disc = (turn + frame * 7) & 15; // each in 16 frames
++    const float disc_turn = float(frame / 16 % 64) * 2.39996323;
++
+     const uint slice = min(kSlices - 1, uint(float(kSlices) *
+                                              clamp((view.y - near_far.x) / near_far.w, 0.0, 1.0)));
+     const uvec2 tile = p / 32;
+@@ -354,7 +357,7 @@ void main() {
+         }
+         vec3 a, b;
+         Axes(normalize(light - from), a, b);
+-        const vec2 on_bulb = Disc(turn, float(id)) * bulb;
++        const vec2 on_bulb = Disc(disc, float(id) + disc_turn) * bulb;
+         const vec3 to = light + a * on_bulb.x + b * on_bulb.y - from;
+         const float far = length(to);
+         const float until = Until(far, bulb, !spot ? 0.0 : SpotStart(id * kSpotWords, from, far));
+@@ -372,7 +375,7 @@ void main() {
+         if (!far && reach <= 0.0) {
+             continue;
+         }
+-        vec2 d = Disc(turn, float(k) * 1.2);
++        vec2 d = Disc(disc, float(k) * 1.2 + disc_turn);
+         if (far) {
+             const vec2 r = Spread(turn, 0);
+             d = sqrt(r.x) * vec2(cos(2.0 * kPi * r.y), sin(2.0 * kPi * r.y));
+@@ -422,6 +425,7 @@ void main() {
+ 
+     const uint packed_normal = packUnorm4x8(vec4(xz * 0.5 + 0.5, 0.0, clamp(open, 0.0, 1.0)));
+     imageStore(result, ivec2(q),
+-               uvec4(seen, packed_normal | slice << 16 | uint(g.w * 2.0 - 1.0 >= 0.0) << 19 | uint(reach <= 0.0) << 20,
++               uvec4(seen, packed_normal | slice << 16 | uint(g.w * 2.0 - 1.0 >= 0.0) << 19 | uint(reach <= 0.0) << 20 |
++                         uint(clamp(g.z, 0.0, 1.0) * 7.0 + 0.5) << 21,
+                      floatBitsToUint(depth)));
+ }
+diff --git a/src/video_core/host_shaders/rb4_rt_resolve.comp b/src/video_core/host_shaders/rb4_rt_resolve.comp
+index 2714a076..c2d7467d 100644
+--- a/src/video_core/host_shaders/rb4_rt_resolve.comp
++++ b/src/video_core/host_shaders/rb4_rt_resolve.comp
+@@ -1,8 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2026 RB4Recomp contributors
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+-// The bounced light and the reflections of this frame's rays (rb4_rt_light.comp) with those of the frames before,
+-// where the same place was on the screen.
++// What this frame's rays found (rb4_rt_light.comp) with those of the frames before, where the same place was on the
++// screen: how much of each light a place sees, how open it is, the light from around and the reflections.
+ #version 460
+ #extension GL_EXT_samplerless_texture_functions : require
+ 
+@@ -12,47 +12,61 @@ layout(binding = 0) uniform utexture2D rays; // rb4_rt_light.comp's result
+ layout(binding = 1) uniform utexture2D old_rays;
+ layout(binding = 2) uniform texture2D bounce;
+ layout(binding = 3) uniform texture2D reflection;
+-layout(binding = 4) uniform texture2D old_bounce; // w: the frames in it
++layout(binding = 4) uniform texture2D old_bounce; // w: the openness
+ layout(binding = 5) uniform texture2D old_reflection;
+-layout(binding = 6, std140) uniform Camera {
++// Four lights a layer, by their numbers: how much of each is seen. The last layer's x: the frames in it.
++layout(binding = 6) uniform texture2DArray old_seen;
++layout(binding = 7, std140) uniform Camera {
+     vec4 near_far;
+     vec4 misc;
+     vec4 extents[4];
+     vec4 view_projection[4];
+     vec4 to_world[3];
+ };
+-layout(binding = 7, rgba16f) uniform writeonly image2D new_bounce;
+-layout(binding = 8, rgba16f) uniform writeonly image2D new_reflection;
++layout(binding = 8, std140) uniform Lights {
++    vec4 dimensions;
++    vec4 tile_counts;
++};
++layout(binding = 9, std430) readonly buffer LightIds { uint light_ids[]; };
++struct Range {
++    uint num_lights[4];
++    uint num_probes;
++    uint start;
++    vec2 unused;
++};
++layout(binding = 10, std430) readonly buffer Ranges { Range ranges[]; };
++layout(binding = 11, std430) readonly buffer Lamps { // rb4_rt_lamps.comp's
++    vec4 before[64];
++    vec4 now[64];
++    uint was[64];
++    vec4 power_before[64];
++    vec4 power[64];
++    float changed;
++};
++layout(binding = 12, rgba16f) uniform writeonly image2D new_bounce;
++layout(binding = 13, rgba16f) uniform writeonly image2D new_reflection;
++layout(binding = 14, rgba8) uniform writeonly image2DArray new_seen;
+ layout(push_constant) uniform Push {
+     vec4 old_x, old_y, old_w; // the last frame's view and projection, its rows x, y and w
+     float old_far;            // 0: no last frame
++    uint num_points, num_spots;
+ };
+ 
+-// The light from around, of the 5x5 rays there whose surface is as far; the ones turned otherwise count for less. A
+-// lone ray that met the bright spot by a lamp would be a speck on what moves, which has few frames before it.
+-vec3 Around(ivec2 q, ivec2 size, uvec4 ray, float depth) {
+-    const vec2 normal = unpackUnorm4x8(ray.z).xy;
+-    vec3 sum = vec3(0.0);
+-    float weights = 0.0;
+-    for (int y = -2; y <= 2; ++y) {
+-        for (int x = -2; x <= 2; ++x) {
+-            const ivec2 at = q + ivec2(x, y);
+-            if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size))) {
+-                continue;
+-            }
+-            const uvec4 other = texelFetch(rays, at, 0);
+-            if (other.w == 0 || abs(uintBitsToFloat(other.w) - depth) > 0.03 * depth) {
+-                continue;
+-            }
+-            const vec3 light = texelFetch(bounce, at, 0).rgb;
+-            const vec2 turned = abs(unpackUnorm4x8(other.z).xy - normal);
+-            const float weight = max(0.05, 1.0 - 5.0 * max(turned.x, turned.y)) /
+-                                 (1.0 + 0.5 * max(light.r, max(light.g, light.b)));
+-            sum += weight * light;
+-            weights += weight;
+-        }
+-    }
+-    return sum / weights; // its own ray is one of them
++const int kFrames = 16; // the last layer
++const float kMostFrames = 24.0;
++
++vec3 NormalOf(uint z) {
++    const vec2 xz = unpackUnorm4x8(z).xy * 2.0 - 1.0;
++    return vec3(xz.x, sqrt(max(0.0, 1.0 - dot(xz, xz))) * ((z >> 19 & 1) != 0 ? 1.0 : -1.0), xz.y);
++}
++// Of the pixel 2q + 1, in the camera's space.
++vec3 PlaceOf(ivec2 q, vec2 size, float depth) {
++    const vec2 uv = (vec2(q) + 0.75) / size;
++    const vec4 e = mix(mix(extents[0], extents[1], uv.x), mix(extents[2], extents[3], uv.x), uv.y);
++    return vec3(mix(e.xy, e.zw, depth), near_far.y * depth).xzy;
++}
++float Brightness(vec3 c) {
++    return max(c.r, max(c.g, c.b));
+ }
+ 
+ void main() {
+@@ -62,34 +76,158 @@ void main() {
+     }
+     const uvec4 ray = texelFetch(rays, q, 0);
+     const float depth = uintBitsToFloat(ray.w);
+-    vec3 light = texelFetch(bounce, q, 0).rgb;
+-    vec4 mirrored = texelFetch(reflection, q, 0);
++    vec4 seen[17];
++    for (int i = 0; i < 17; ++i) {
++        seen[i] = vec4(1.0);
++    }
++    vec4 light = vec4(0.0, 0.0, 0.0, 1.0), mirrored = vec4(0.0);
+     float frames = 1.0;
+-    vec3 kept_light = vec3(0.0);
+-    if (depth > 0.0 && old_far > 0.0) {
+-        const vec2 uv = (vec2(q) + 0.75) / vec2(size); // of the pixel 2q + 1
+-        const vec4 e = mix(mix(extents[0], extents[1], uv.x), mix(extents[2], extents[3], uv.x), uv.y);
+-        const vec4 view = vec4(vec3(mix(e.xy, e.zw, depth), near_far.y * depth).xzy, 1.0);
+-        const vec4 p = vec4(dot(to_world[0], view), dot(to_world[1], view), dot(to_world[2], view), 1.0);
+-        const float w = dot(old_w, p);
+-        const vec2 at = (vec2(dot(old_x, p), -dot(old_y, p)) / w * 0.5 + 0.5) * vec2(size) - 0.25;
+-        const ivec2 old = ivec2(floor(at));
+-        if (w > 0.0 && all(greaterThanEqual(old, ivec2(0))) && all(lessThan(old, size))) {
+-            const uvec4 before = texelFetch(old_rays, old, 0);
+-            const vec2 turned = abs(unpackUnorm4x8(before.z).xy - unpackUnorm4x8(ray.z).xy);
+-            if (before.w != 0 && abs(uintBitsToFloat(before.w) * old_far - w) < 0.03 * w + 0.01 &&
+-                max(turned.x, turned.y) < 0.12) {
+-                const vec4 kept = texelFetch(old_bounce, old, 0);
+-                frames = min(kept.w + 1.0, 24.0);
+-                kept_light = kept.rgb;
+-                mirrored = mix(texelFetch(old_reflection, old, 0), mirrored, 1.0 / min(frames, 16.0));
++    if (depth > 0.0) {
++        const vec3 normal = NormalOf(ray.z), place = PlaceOf(q, vec2(size), depth);
++
++        // The 5x5 rays around it on its surface. The outer ones count half: the pattern of 4x4 (rb4_rt_light.comp) then
++        // counts each of its 16 points alike.
++        uvec2 bits[25];
++        float weights[25];
++        float sum = 0.0, near_sum = 0.0;
++        vec3 mean = vec3(0.0);
++        vec3 calm = vec3(0.0); // with less of the brightest
++        float mean2 = 0.0, open = 0.0, calm_sum = 0.0;
++        const float thick = 0.006 + 0.004 * place.y;
++        for (int i = 0; i < 25; ++i) {
++            const ivec2 off = ivec2(i % 5, i / 5) - 2, at = q + off;
++            weights[i] = 0.0;
++            bits[i] = uvec2(0);
++            if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size))) {
++                continue;
+             }
++            const uvec4 other = texelFetch(rays, at, 0);
++            if (other.w == 0) {
++                continue;
++            }
++            const float turned = dot(NormalOf(other.z), normal);
++            const float away = abs(dot(PlaceOf(at, vec2(size), uintBitsToFloat(other.w)) - place, normal));
++            if (off != ivec2(0) && (turned < 0.8 || away > thick)) {
++                continue;
++            }
++            const float weight = (abs(off.x) == 2 ? 0.5 : 1.0) * (abs(off.y) == 2 ? 0.5 : 1.0);
++            bits[i] = other.xy;
++            weights[i] = weight;
++            sum += weight;
++            open += weight * unpackUnorm4x8(other.z).w;
++            const vec3 from = texelFetch(bounce, at, 0).rgb;
++            const float dim = weight / (1.0 + 0.5 * Brightness(from));
++            mean += weight * from;
++            calm += dim * from;
++            calm_sum += dim;
++            mean2 += weight * Brightness(from) * Brightness(from);
++            near_sum += all(lessThanEqual(abs(off), ivec2(1))) ? 1.0 / float(1 << (abs(off.x) + abs(off.y))) : 0.0;
++        }
++        mean /= sum;
++        open /= sum;
++        const float spread = sqrt(max(0.0, mean2 / sum - Brightness(mean) * Brightness(mean)));
++
++        // Where it was in the last frame: the four around there that were of this surface.
++        ivec2 old[4];
++        float shares[4] = float[4](0.0, 0.0, 0.0, 0.0);
++        float share = 0.0;
++        if (old_far > 0.0) {
++            const vec4 view = vec4(place, 1.0);
++            const vec4 p = vec4(dot(to_world[0], view), dot(to_world[1], view), dot(to_world[2], view), 1.0);
++            const float w = dot(old_w, p);
++            const vec2 at = (vec2(dot(old_x, p), -dot(old_y, p)) / w * 0.5 + 0.5) * vec2(size) - 0.75;
++            const vec2 part = fract(at + 0.002); // (exactly there when the camera stands)
++            for (int i = 0; i < 4 && w > 0.0; ++i) {
++                old[i] = ivec2(floor(at + 0.002)) + ivec2(i & 1, i >> 1);
++                const float here = ((i & 1) != 0 ? part.x : 1.0 - part.x) * ((i >> 1) != 0 ? part.y : 1.0 - part.y);
++                if (here < 0.01 || any(lessThan(old[i], ivec2(0))) || any(greaterThanEqual(old[i], size))) {
++                    continue;
++                }
++                const uvec4 was_there = texelFetch(old_rays, old[i], 0);
++                const vec2 turned = abs(unpackUnorm4x8(was_there.z).xy - unpackUnorm4x8(ray.z).xy);
++                if (was_there.w != 0 && abs(uintBitsToFloat(was_there.w) * old_far - w) < 0.02 * w + 0.01 &&
++                    max(turned.x, turned.y) < 0.12) {
++                    shares[i] = here;
++                    share += here;
++                }
++            }
++        }
++        const bool known = share > 0.1;
++        vec4 kept_light = vec4(0.0), kept_mirrored = vec4(0.0);
++        if (known) {
++            float kept_frames = 0.0;
++            for (int i = 0; i < 4; ++i) {
++                shares[i] /= share;
++                if (shares[i] > 0.0) {
++                    kept_light += shares[i] * texelFetch(old_bounce, old[i], 0);
++                    kept_mirrored += shares[i] * texelFetch(old_reflection, old[i], 0);
++                    kept_frames += shares[i] * texelFetch(old_seen, ivec3(old[i], kFrames), 0).x * 255.0;
++                }
++            }
++            frames = min(floor(kept_frames + 0.5) + 1.0, kMostFrames);
++        }
++
++        // The light from around. A lone ray that met the bright spot by a lamp would be a speck; and what was lit before
++        // goes out with the lights.
++        const float most = Brightness(mean) + 4.0 * spread;
++        light = vec4(texelFetch(bounce, q, 0).rgb, unpackUnorm4x8(ray.z).w);
++        light.rgb *= min(1.0, most / max(Brightness(light.rgb), 1e-4));
++        const float few = clamp((8.0 - frames) / 7.0, 0.0, 1.0); // so few frames need the neighbours'
++        light = mix(light, vec4(calm / calm_sum, open), few);
++        mirrored = texelFetch(reflection, q, 0);
++        if (known) {
++            const float lasting = mix(kMostFrames, 4.0, clamp(4.0 * changed, 0.0, 1.0));
++            light.rgb = mix(kept_light.rgb, light.rgb, 1.0 / min(frames, lasting));
++            light.w = mix(kept_light.w, light.w, 1.0 / frames);
++            mirrored = mix(kept_mirrored, mirrored, 1.0 / min(frames, min(lasting, 16.0)));
++        }
++
++        // Each light of its tile.
++        const uint slice = ray.z >> 16 & 7;
++        const uvec2 tile = (uvec2(q) * 2 + 1) / 32;
++        const Range range = ranges[tile.x + uint(tile_counts.x) * (tile.y + uint(tile_counts.y) * slice)];
++        const uint first = range.start + range.num_probes, tile_points = range.num_lights[0];
++        const uint count = tile_points + range.num_lights[2];
++        for (uint i = 0; i < count; ++i) {
++            const uint id = light_ids[(first + i) >> 1] >> (((first + i) & 1) * 16) & 0xFFFF;
++            const bool spot = i >= tile_points;
++            if (id >= (spot ? 44 : 20)) {
++                continue;
++            }
++            const uint number = spot ? 20 + id : id, word = number >> 5, bit = number & 31;
++            float around = 0.0, near = 0.0;
++            for (int k = 0; k < 25; ++k) {
++                if (weights[k] > 0.0 && (bits[k][word] >> bit & 1) != 0) {
++                    around += weights[k];
++                    const ivec2 off = abs(ivec2(k % 5, k / 5) - 2);
++                    near += off.x < 2 && off.y < 2 ? 1.0 / float(1 << (off.x + off.y)) : 0.0;
++                }
++            }
++            around /= sum;
++            near /= near_sum;
++            float value = around;
++            const uint before_number = was[number];
++            if (known && before_number < 64) {
++                float kept = 0.0;
++                for (int k = 0; k < 4; ++k) {
++                    if (shares[k] > 0.0) {
++                        kept += shares[k] * texelFetch(old_seen, ivec3(old[k], before_number >> 2), 0)[before_number & 3];
++                    }
++                }
++                // What moved has another shadow now: no further from what is around than its few rays can tell.
++                const float sure = 2.5 * sqrt(around * (1.0 - around) / clamp(sum, 1.0, 16.0)) + 0.04;
++                kept = clamp(kept, around - sure, around + sure);
++                value = mix(kept, mix(near, around, few), 1.0 / frames);
++            }
++            seen[number >> 2][number & 3] = clamp(value, 0.0, 1.0);
+         }
+     }
+-    if (depth > 0.0 && frames < 8.0) {
+-        light = Around(q, size, ray, depth);
+-    }
+-    light = mix(kept_light, light, 1.0 / frames);
+-    imageStore(new_bounce, q, vec4(light, frames));
++    imageStore(new_bounce, q, light);
+     imageStore(new_reflection, q, mirrored);
++    for (uint i = 0; i < 16; ++i) {
++        if (i < 5 ? i * 4 < num_points : (i - 5) * 4 < num_spots) {
++            imageStore(new_seen, ivec3(q, i), seen[i]);
++        }
++    }
++    imageStore(new_seen, ivec3(q, kFrames), vec4(depth > 0.0 ? frames / 255.0 : 0.0));
+ }
+diff --git a/src/video_core/host_shaders/rb4_rt_smooth.comp b/src/video_core/host_shaders/rb4_rt_smooth.comp
+new file mode 100644
+index 00000000..14e4c3fe
+--- /dev/null
++++ b/src/video_core/host_shaders/rb4_rt_smooth.comp
+@@ -0,0 +1,82 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The light from around and the reflections, of a pixel's surface around it: 5x5 of them, `step_size` apart. What rays
++// are left to tell apart after rb4_rt_resolve.comp is noise.
++#version 460
++#extension GL_EXT_samplerless_texture_functions : require
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(binding = 0) uniform utexture2D rays;
++layout(binding = 1) uniform texture2D light;      // w: the openness
++layout(binding = 2) uniform texture2D reflection;
++layout(binding = 3, std140) uniform Camera {
++    vec4 near_far;
++    vec4 misc;
++    vec4 extents[4];
++};
++layout(binding = 4, rgba16f) uniform writeonly image2D new_light;
++layout(binding = 5, rgba16f) uniform writeonly image2D new_reflection;
++layout(push_constant) uniform Push {
++    int step_size;
++};
++
++vec3 NormalOf(uint z) {
++    const vec2 xz = unpackUnorm4x8(z).xy * 2.0 - 1.0;
++    return vec3(xz.x, sqrt(max(0.0, 1.0 - dot(xz, xz))) * ((z >> 19 & 1) != 0 ? 1.0 : -1.0), xz.y);
++}
++vec3 PlaceOf(ivec2 q, vec2 size, float depth) {
++    const vec2 uv = (vec2(q) + 0.75) / size;
++    const vec4 e = mix(mix(extents[0], extents[1], uv.x), mix(extents[2], extents[3], uv.x), uv.y);
++    return vec3(mix(e.xy, e.zw, depth), near_far.y * depth).xzy;
++}
++
++void main() {
++    const ivec2 q = ivec2(gl_GlobalInvocationID.xy), size = textureSize(rays, 0);
++    if (any(greaterThanEqual(q, size))) {
++        return;
++    }
++    const uvec4 ray = texelFetch(rays, q, 0);
++    const vec4 own = texelFetch(light, q, 0), own_reflection = texelFetch(reflection, q, 0);
++    if (ray.w == 0) {
++        imageStore(new_light, q, own);
++        imageStore(new_reflection, q, own_reflection);
++        return;
++    }
++    const vec3 normal = NormalOf(ray.z), place = PlaceOf(q, vec2(size), uintBitsToFloat(ray.w));
++    const float thick = 0.02 + 0.004 * place.y;
++    // A mirror's picture stays sharp.
++    const float sharp = mix(0.1, 3.0, float(ray.z >> 21 & 7) / 7.0);
++    vec3 sum = vec3(0.0);
++    vec4 mirrored = vec4(0.0);
++    float weights = 0.0, open = 0.0, open_weights = 0.0, mirror_weights = 0.0;
++    for (int i = 0; i < 25; ++i) {
++        const ivec2 off = ivec2(i % 5, i / 5) - 2, at = q + off * step_size;
++        if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size))) {
++            continue;
++        }
++        const uvec4 other = texelFetch(rays, at, 0);
++        if (other.w == 0) {
++            continue;
++        }
++        const float away = abs(dot(PlaceOf(at, vec2(size), uintBitsToFloat(other.w)) - place, normal));
++        const float turned = max(0.0, dot(NormalOf(other.z), normal));
++        const float near = exp(-0.35 * float(off.x * off.x + off.y * off.y)) * max(0.0, 1.0 - away / thick);
++        const float same = pow(turned, 16.0);
++        const vec4 there = texelFetch(light, at, 0);
++        const float weight = i == 12 ? 1.0 : near * same;
++        sum += weight * there.rgb;
++        weights += weight;
++        const float open_weight = weight * exp(-12.0 * abs(there.w - own.w)) / float(step_size);
++        open += open_weight * there.w;
++        open_weights += open_weight;
++        if (step_size == 1) {
++            const float mirror_weight = weight * same * same * exp(-sharp * float(off.x * off.x + off.y * off.y));
++            mirrored += mirror_weight * texelFetch(reflection, at, 0);
++            mirror_weights += mirror_weight;
++        }
++    }
++    imageStore(new_light, q, vec4(sum / weights, open / open_weights));
++    imageStore(new_reflection, q, step_size == 1 ? mirrored / mirror_weights : own_reflection);
++}
+diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+index e45ba2ec..1aa51c29 100644
+--- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
++++ b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+@@ -223,11 +223,21 @@ void Swapchain::SleepForLatency() {
+         }
+         latency_semaphore = made.value;
+     }
++    // The driver now and then has it wait 10 ms and more (twice a second at 240 Hz): never longer than a picture, and
++    // not again until that is over.
++    const auto reached = device.getSemaphoreCounterValue(latency_semaphore);
++    static int skipped = 0; // (a swapchain replaced meanwhile may never end it)
++    if (reached.result == vk::Result::eSuccess && reached.value < latency_value && ++skipped < 60) {
++        MarkLatency(vk::LatencyMarkerNV::eSimulationStart, present_id + 1);
++        return;
++    }
++    skipped = 0;
++    const u64 longest = 1'000'000'000 / std::clamp<u64>(EmulatorSettings.GetVblankFrequency(), 60, 240);
+     ++latency_value;
+     if (device.latencySleepNV(swapchain, {.signalSemaphore = latency_semaphore, .value = latency_value}) ==
+         vk::Result::eSuccess) {
+         (void)device.waitSemaphores(
+-            {.semaphoreCount = 1, .pSemaphores = &latency_semaphore, .pValues = &latency_value}, 100'000'000);
++            {.semaphoreCount = 1, .pSemaphores = &latency_semaphore, .pValues = &latency_value}, longest);
+     }
+     MarkLatency(vk::LatencyMarkerNV::eSimulationStart, present_id + 1);
+ }
+-- 
+2.43.0
+

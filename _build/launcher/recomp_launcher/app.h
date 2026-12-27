@@ -32,6 +32,7 @@
 #include "convert.h"
 #include "control_rows.h"
 #include "dlc.h"
+#include "expert_plus_charts.h"
 #include "install.h"
 #include "mod_packs.h"
 #include "module.h"
@@ -373,7 +374,8 @@ class App {
   int controls_hints_ = 0;
   ImGuiID editing_at_start_ = 0;  // ui::EditingRowId() as the frame began (B ends a row's change)
   // A controller's control, or a control of the song, waiting for a button: from now, for kListenTimeout.
-  void StartPadListen(SDL_JoystickID id, int control);
+  // `song`: for its layout in a song (Rock Band 4's controllers playing guitar), apart from the menus'.
+  void StartPadListen(SDL_JoystickID id, int control, bool song = false);
   // `set`: Guitar Hero III's layout's buttons (0), strummed as a guitar (1), a drum kit's (2).
   void StartSongListen(SDL_JoystickID id, int action, int slot, int set = 0);
   int song_listen_set_ = 0;
@@ -546,6 +548,7 @@ class App {
   bool keyboard_selected_ = false;      // the keyboard was picked instead
   SDL_GamepadType pad_type_ = SDL_GAMEPAD_TYPE_UNKNOWN;  // the chosen controller's type
   int pad_listen_ = -1;  // the control waiting for a button, or -1
+  bool pad_listen_song_ = false;  // that control in a song
   SDL_JoystickID pad_listen_id_ = 0;  // the controller it waits on
   // Each trigger (left, right) was released when the wait began: only then can it be the button pressed.
   std::array<bool, 2> pad_trigger_free_{};
@@ -753,12 +756,14 @@ class App {
   // "Change Song Sources": the add-ons (installed, and of the player's own folder) with a box each; the source typed
   // is written into the songs of those ticked (SetAddOnOrigin; an installed one moves into the source's folder).
   void DlcSourcesDialog();
+  void OpenDlcSourcesDialog();
   struct SongChoice {
     std::string name;            // "Title - Artist", UTF-8
     std::filesystem::path data;  // its .songdta_ps4
     bool ticked = false;
   };
   struct SourceChoice {
+    std::string folder;          // the source's folder it is listed in, UTF-8; empty: in the list itself
     std::string name;            // as the list shows it, UTF-8
     std::filesystem::path path;  // the add-on's folder
     std::string installed;       // an installed add-on's folder name (ChangeSongOrigin); empty: the player's folder's
@@ -769,7 +774,9 @@ class App {
   };
   bool dlc_sources_dialog_ = false;  // shown
   bool dlc_sources_opened_ = false;
-  std::vector<SourceChoice> source_choices_;
+  std::vector<SourceChoice> source_choices_;  // by folder
+  std::future<std::vector<SourceChoice>> source_choices_reading_;
+  std::set<std::string> source_folders_open_;
   std::string source_choice_text_;
   std::future<std::string> source_applying_;  // what it did, for the notice
   std::string source_applied_note_;
@@ -861,6 +868,7 @@ class App {
   Conversion::State convert_state_seen_ = Conversion::State::kIdle;
   Conversion clone_hero_conversion_;
   std::future<CloneHeroScan> clone_hero_scan_;
+  ExpertPlusCharts expert_plus_charts_;
   std::shared_ptr<DialogResult> clone_hero_dialog_ = std::make_shared<DialogResult>();
   std::filesystem::path clone_hero_folder_;
   std::string clone_hero_note_;  // what the library's last reading or making did

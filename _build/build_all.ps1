@@ -168,6 +168,9 @@ Say 'Updating the submodules...'
 if ((Run $BuildLog 'git' @('submodule', 'update', '--init', '--recursive', '--depth', '1')) -ne 0) { Finish 25 'the submodules could not be updated (see build.log)' }
 # Put back any file missing from the submodules (a copy of this folder can leave some out).
 if ((Run $BuildLog 'git' @('submodule', 'foreach', '--quiet', '--recursive', 'git checkout -q -- .')) -ne 0) { Finish 27 'the submodules could not be restored (see build.log)' }
+# SDL's scan for DirectInput controllers on a thread of its own, as the launcher's copy of SDL has it: a device that does
+# not answer froze the game for 10 seconds when a controller came or went. (The submodules are as downloaded here.)
+if ((Run $BuildLog 'git' @('-C', (Join-Path $Src 'externals\sdl3'), 'apply', '--ignore-whitespace', (Join-Path $Root 'sdl3-directinput-scan.patch'))) -ne 0) { Finish 28 'the SDL change did not apply (see build.log)' }
 # OpenAL Soft takes the address of std::unique_ptr::operator*, which Visual Studio 18's library no longer allows:
 # the same with a lambda (done once; nothing else of the submodule is changed).
 $alc = Join-Path $Src 'externals\openal-soft\alc\alc.cpp'

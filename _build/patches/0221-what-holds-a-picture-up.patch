@@ -1,0 +1,50 @@
+From 5b992816ffa4d95aeed5292335b09002a8967543 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 10:29:59 -0500
+Subject: [PATCH] rb4: the log says what held a picture up: the driver, Reflex,
+ or the screen
+
+---
+ src/core/libraries/videoout/driver.cpp | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
+index 59458e5f..a3da2c04 100644
+--- a/src/core/libraries/videoout/driver.cpp
++++ b/src/core/libraries/videoout/driver.cpp
+@@ -241,8 +241,12 @@ void VideoOutDriver::Flip(const Request& req) {
+ 
+     // Present the frame.
+     const auto begun = req.frame->begun; // (another picture may take the frame once it is presented)
++    using Clock = std::chrono::steady_clock;
++    const auto taken = Clock::now();
+     presenter->Present(req.frame);
++    const auto presented = Clock::now();
+     presenter->SleepForLatency();
++    const auto slept = Clock::now();
+ 
+     // rb4: the game begins its next picture when it is told of this flip: on the PS4, once the
+     // picture is on the screen.
+@@ -257,6 +261,19 @@ void VideoOutDriver::Flip(const Request& req) {
+             skip = was_shown ? 0 : 60;
+         }
+     }
++    // rb4: which of them held a picture up, the first 300.
++    static float usual = 17.0f; // follows the middle one
++    if (static int told = 0; told < 300) {
++        const auto ms = [](Clock::duration time) { return std::chrono::duration<float, std::milli>(time).count(); };
++        const auto shown = Clock::now();
++        const float all = ms(shown - taken);
++        if (all > usual * 1.8f && all > usual + 5.0f && all < 1000.0f) {
++            ++told;
++            LOG_INFO(Lib_VideoOut, "rb4: a picture took {:.1f} ms to show: given to the driver {:.1f}, Reflex {:.1f}, until on the screen {:.1f}",
++                     all, ms(presented - taken), ms(slept - presented), ms(shown - slept));
++        }
++        usual += all > usual ? 0.05f : -0.05f;
++    }
+     NoteDelay();
+ 
+     // Update flip status.
+-- 
+2.43.0
+

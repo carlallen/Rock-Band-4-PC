@@ -17,6 +17,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <SDL3/SDL_dialog.h>
@@ -585,22 +586,7 @@ void App::DlcFolderPage(const ImRect& rect) {
       const float bw = ButtonWidth(spec, t_.dlc_change_sources);
       const bool can = !groups.empty() && !source_applying_.valid();
       if (Button("##dlc_change_sources", ImVec2(right - bw, y - Px(2.0f)), spec, t_.dlc_change_sources, can)) {
-        source_choices_.clear();
-        source_choice_text_.clear();
-        if (dlc_installed_) {
-          for (const InstalledDlc& d : *dlc_installed_) {
-            const std::filesystem::path relative(std::u8string(d.folder.begin(), d.folder.end()));
-            source_choices_.push_back({d.display_name,
-                                       (d.on ? DlcFolder(exe_dir_) : DisabledDlcFolder(exe_dir_)) / relative,
-                                       Utf8(relative.filename().wstring())});
-          }
-        }
-        if (dlc_library_) {
-          for (const LibraryDlc& d : dlc_library_->packages) source_choices_.push_back({d.display_name, d.path, {}});
-        }
-        std::sort(source_choices_.begin(), source_choices_.end(),
-                  [](const SourceChoice& a, const SourceChoice& b) { return a.name < b.name; });
-        dlc_sources_dialog_ = true;
+        OpenDlcSourcesDialog();
       }
       count_right = right - bw - Px(16.0f);
     }
@@ -858,7 +844,55 @@ void App::DlcFolderPage(const ImRect& rect) {
 }
 
 #ifdef GAME_PS4_TITLE_ID
+// What the dialog lists, each in its source's folder: the folder it is in (addcont\\CUSA02084\\<source>, or one of the
+// player's own), and for an add-on of one song that is in none, its song's source.
+void App::OpenDlcSourcesDialog() {
+  source_choices_.clear();
+  source_choice_text_.clear();
+  source_folders_open_.clear();
+  std::vector<SourceChoice> choices;
+  const auto add = [&](std::string name, const std::filesystem::path& path, const std::filesystem::path& relative,
+                       std::string installed) {
+    std::string folder = Utf8(relative.parent_path().filename().wstring());
+    const std::string prefix = folder + " \xC2\xB7 ";
+    if (!folder.empty() && name.rfind(prefix, 0) == 0) name.erase(0, prefix.size());
+    if (folder == "CUSA02084") folder.clear();  // a copy of the game's own add-ons folder
+    std::string code, known;
+    if (KnownSource(folder, &code, &known)) folder = known;
+    choices.push_back({std::move(folder), std::move(name), path, std::move(installed)});
+  };
+  if (dlc_installed_) {
+    for (const InstalledDlc& d : *dlc_installed_) {
+      const std::filesystem::path relative(std::u8string(d.folder.begin(), d.folder.end()));
+      add(d.display_name, (d.on ? DlcFolder(exe_dir_) : DisabledDlcFolder(exe_dir_)) / relative, relative,
+          Utf8(relative.filename().wstring()));
+    }
+  }
+  if (dlc_library_) {
+    for (const LibraryDlc& d : dlc_library_->packages) {
+      add(d.display_name, d.path, std::filesystem::path(std::u8string(d.relative.begin(), d.relative.end())), {});
+    }
+  }
+  // A file each to read: not on this thread, a slow disk has thousands.
+  source_choices_reading_ = std::async(std::launch::async, [exe_dir = exe_dir_, choices = std::move(choices)]() mutable {
+    for (SourceChoice& choice : choices) {
+      if (choice.folder.empty()) choice.folder = SourceOfAddOn(exe_dir, choice.path);
+    }
+    // The folders first, then what is in none.
+    std::sort(choices.begin(), choices.end(), [](const SourceChoice& a, const SourceChoice& b) {
+      return std::make_tuple(a.folder.empty(), std::cref(a.folder), std::cref(a.name)) <
+             std::make_tuple(b.folder.empty(), std::cref(b.folder), std::cref(b.name));
+    });
+    return std::move(choices);
+  });
+  dlc_sources_dialog_ = true;
+}
+
 void App::DlcSourcesDialog() {
+  if (source_choices_reading_.valid() &&
+      source_choices_reading_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    source_choices_ = source_choices_reading_.get();
+  }
   constexpr const char* kPopup = "##dlc_sources";
   if (!dlc_sources_opened_) {
     ImGui::OpenPopup(kPopup);
@@ -931,10 +965,44 @@ void App::DlcSourcesDialog() {
     const float songs_width = ButtonWidth(songs_spec, t_.dlc_change_sources_songs);
     for (size_t i = 0; i < source_choices_.size(); ++i) {
       SourceChoice& choice = source_choices_[i];
+      const float indent = choice.folder.empty() ? 0.0f : Px(32.0f);
+      if (!choice.folder.empty()) {
+        // A source's folder, before the first in it: its box (all in it), and Songs at its right (what is in it).
+        if (i == 0 || source_choices_[i - 1].folder != choice.folder) {
+          size_t end = i;
+          bool all = true;
+          for (; end < source_choices_.size() && source_choices_[end].folder == choice.folder; ++end) {
+            all = all && source_choices_[end].ticked;
+          }
+          ImGui::PushID(choice.folder.c_str());
+          const ImRect head(ImVec2(list.x, row_y),
+                            ImVec2(list.x + inner_width - songs_width - Px(8.0f), row_y + Px(40.0f)));
+          if (box_row("##folder", head, 0.0f, all, kName, choice.folder + " (" + std::to_string(end - i) + ")")) {
+            for (size_t k = i; k < end; ++k) {
+              source_choices_[k].ticked = !all;
+              for (SongChoice& song : source_choices_[k].songs) song.ticked = !all;
+            }
+          }
+          if (Button("##open", ImVec2(head.Max.x + Px(8.0f), head.GetCenter().y - Px(14.0f)), songs_spec,
+                     t_.dlc_change_sources_songs) &&
+              source_folders_open_.erase(choice.folder) == 0) {
+            source_folders_open_.insert(choice.folder);
+          }
+          ImGui::PopID();
+          row_y = head.Max.y;
+        }
+        if (!source_folders_open_.count(choice.folder)) {
+          // Not shown, ticked all the same.
+          ticked += choice.ticked ? 1
+                                  : size_t(std::count_if(choice.songs.begin(), choice.songs.end(),
+                                                         [](const SongChoice& s) { return s.ticked; }));
+          continue;
+        }
+      }
       ImGui::PushID(int(i));
-      // The folder: its box (all of its songs), and Songs at its right (its songs, a box each).
+      // The add-on: its box (all of its songs), and Songs at its right (its songs, a box each).
       const ImRect row(ImVec2(list.x, row_y), ImVec2(list.x + inner_width - songs_width - Px(8.0f), row_y + Px(40.0f)));
-      if (box_row("##choice", row, 0.0f, choice.ticked, kName, choice.name)) {
+      if (box_row("##choice", row, indent, choice.ticked, kName, choice.name)) {
         choice.ticked = !choice.ticked;
         for (SongChoice& song : choice.songs) song.ticked = choice.ticked;
       }
@@ -970,7 +1038,7 @@ void App::DlcSourcesDialog() {
           SongChoice& song = choice.songs[k];
           ImGui::PushID(int(k));
           const ImRect song_row(ImVec2(list.x, row_y), ImVec2(list.x + inner_width, row_y + Px(34.0f)));
-          if (box_row("##song", song_row, Px(32.0f), song.ticked, kSong, song.name)) {
+          if (box_row("##song", song_row, indent + Px(32.0f), song.ticked, kSong, song.name)) {
             song.ticked = !song.ticked;
             choice.ticked = std::all_of(choice.songs.begin(), choice.songs.end(),
                                         [](const SongChoice& s) { return s.ticked; });

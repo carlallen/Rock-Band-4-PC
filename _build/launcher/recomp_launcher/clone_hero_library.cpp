@@ -199,6 +199,21 @@ CloneHeroScan ScanCloneHero(const fs::path& exe_dir) {
   Index index = LoadIndex(exe_dir);
   const std::map<std::string, std::string> sources = CloneHeroSources(exe_dir);
   std::set<std::string> seen;
+  // Where each add-on made is, for the names of the charters: songs made before had none.
+  std::map<std::string, fs::path> made;
+  for (const fs::path& top : {DlcFolder(exe_dir), DisabledDlcFolder(exe_dir)}) {
+    for (fs::directory_iterator group(top, ec), end; !ec && group != end; group.increment(ec)) {
+      std::error_code inner;
+      if (fs::exists(group->path() / "sce_sys" / "param.sfo", inner)) {
+        made.emplace(Utf8(group->path().filename()), group->path());
+        continue;
+      }
+      for (fs::directory_iterator song(group->path(), inner), last; !inner && song != last; song.increment(inner)) {
+        made.emplace(Utf8(song->path().filename()), song->path());
+      }
+    }
+    ec.clear();
+  }
   for (ConvertSource& source : FindConvertSources(folder)) {
     if (source.con) continue;  // Rock Band 3 packages: the Convert column's
     const std::string key = Utf8(source.path);
@@ -210,6 +225,7 @@ CloneHeroScan ScanCloneHero(const fs::path& exe_dir) {
     source.origin = CloneHeroSourceOf(top == sources.end() ? std::string() : top->second).first;
     const auto it = index.find(key);
     if (it != index.end() && it->second.stamp == Stamp(source)) {
+      if (const auto addon = made.find(it->second.folder); addon != made.end()) WriteCharter(addon->second, source.charter);
       // Only its source changed: the made add-on takes it (nothing made again); a song that failed keeps failing.
       if (it->second.origin != source.origin &&
           (it->second.folder.empty() || ChangeSongOrigin(exe_dir, it->second.folder, source.origin))) {
@@ -235,6 +251,14 @@ CloneHeroScan ScanCloneHero(const fs::path& exe_dir) {
   Log("clone hero: %s: %d to make, %d made before, %d removed", Utf8(folder).c_str(), int(scan.to_make.size()),
       scan.known, scan.removed);
   return scan;
+}
+
+std::vector<std::pair<std::string, std::string>> CloneHeroMadeSongs(const fs::path& exe_dir) {
+  std::vector<std::pair<std::string, std::string>> made;
+  for (const auto& [song, entry] : LoadIndex(exe_dir)) {
+    if (!entry.folder.empty()) made.emplace_back(entry.folder, song);
+  }
+  return made;
 }
 
 void SaveCloneHeroIndex(const fs::path& exe_dir, const Conversion::Progress& made) {

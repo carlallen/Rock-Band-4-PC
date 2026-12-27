@@ -1,0 +1,524 @@
+diff --git a/_build/launcher/recomp_launcher/app.h b/_build/launcher/recomp_launcher/app.h
+old mode 100644
+new mode 100755
+index 0dbfbda..780c58d
+--- a/_build/launcher/recomp_launcher/app.h
++++ b/_build/launcher/recomp_launcher/app.h
+@@ -124,7 +124,15 @@ class App {
+   // Play while songs are converted, installed or scanned: refused, a dialog saying which. True when refused.
+   bool RefusePlayWhileSongs();
+   // The user folder Play starts the game with when it goes online (RB4_USER_DIR); empty: the normal one.
+-  std::filesystem::path OnlineUserFolder() { return play_offline_ ? std::filesystem::path() : online_.Ready(); }
++  std::filesystem::path OnlineUserFolder() {
++    return play_offline_ || BandRole() == std::wstring(L"host") ? std::filesystem::path() : online_.Ready();
++  }
++  // Local Band (the Online tab): "host", whose game is the normal one with local players, or "guest", who plays in the
++  // host's (RB4_LOCAL_BAND, the game's local_band.cpp); null without it.
++  const wchar_t* BandRole() {
++    if (play_offline_ || !settings_.o.online_play || !settings_.o.local_band || online_.Ready().empty()) return nullptr;
++    return online_.Host() ? L"host" : L"guest";
++  }
+   // Play started the game (main.cpp): until its window shows, the launcher draws "Starting the game…" over its
+   // page and takes no input.
+   void GameStarted();
+diff --git a/_build/launcher/recomp_launcher/board_shell.cpp b/_build/launcher/recomp_launcher/board_shell.cpp
+index 13a5e38..fddeb81 100644
+--- a/_build/launcher/recomp_launcher/board_shell.cpp
++++ b/_build/launcher/recomp_launcher/board_shell.cpp
+@@ -106,8 +106,11 @@ void App::OnlineBoard(const ImRect& window) {
+   const ImVec2 toggle(card.Max.x - Px(24.0f + 52.0f), cy - Px(15.0f));
+   DrawToggle(toggle, o.online_play, enabled, false, state.hovered);
+   const bool ready = !online_.Ready().empty();
++  const bool band = o.local_band;
+   const char* status = !there          ? "The online folder is missing next to the launcher. Unzip the whole release again."
+                        : online_.Stopping() ? "Turning off..."
++                       : ready && band ? (online_.Host() ? "On. You are the host: friends join your game as local players. Press Play on Home."
++                                                         : "On. Press Play on Home: you play in your friend's game.")
+                        : ready         ? "On. Press Play on Home, then open the online menu in the game."
+                        : running       ? "Connecting..."
+                        : o.online_play      ? "It stopped: see below. Turn it off and on to try again."
+@@ -126,6 +129,25 @@ void App::OnlineBoard(const ImRect& window) {
+     }
+     Changed();
+   }
++  // Local Band: the host's own local game, with the friends as its players 2 to 4.
++  const ImRect band_card(ImVec2(left, y), ImVec2(right, y + Px(90.0f)));
++  const float band_y = band_card.GetCenter().y;
++  const ItemState band_state = Item("##local_band_switch", band_card, !game_running_);
++  const ImGuiID band_id = ImGui::GetItemID();
++  FillRect(band_card, Hex(0xFFFFFF, band_state.hovered ? 14 : 9), 18.0f);
++  StrokeRect(band_card, band_state.focused ? col::kAccent : Hex(0xFFFFFF, 22), 18.0f, band_state.focused ? 2.0f : 1.0f);
++  const ImVec2 band_toggle(band_card.Max.x - Px(24.0f + 52.0f), band_y - Px(15.0f));
++  DrawToggle(band_toggle, band, !game_running_, false, band_state.hovered);
++  LabelMid(kName, tx, band_y - Px(14.0f), col::kText, "Local Band (test)");
++  LabelMid(kText, tx, band_y + Px(16.0f), ink::kWarmQuiet,
++           Ellipsize(kText, "Rockudrama, Play a Show and Tour together. Everyone turns this on. The first one online is the host.",
++                     band_toggle.x - Px(24.0f) - tx));
++  y = band_card.Max.y + Px(16.0f);
++  if (band_state.pressed) {
++    o.local_band = !o.local_band;
++    Log("local band: %s", o.local_band ? "on" : "off");
++    Changed();
++  }
+   // What it says, the newest lines that fit.
+   const std::vector<std::string>& lines = online_.Lines();
+   if (o.online_play && !lines.empty()) {
+@@ -142,9 +164,12 @@ void App::OnlineBoard(const ImRect& window) {
+     }
+     y = box.Max.y + Px(8.0f);
+   }
+-  const std::array<ImGuiID, 2> nav[] = {{id, id}};
++  const std::array<ImGuiID, 2> nav[] = {{id, id}, {band_id, band_id}};
+   ColumnNav(nav);
+   DrawParagraph(kText, ImVec2(left, y + Px(8.0f)), right - left, 1.4f, ink::kWarmQuiet,
++                band ? "One player on each PC. Only the host's save moves forward. Friends see the host's screen, and their "
++                       "controllers play in the host's game. Only your Steam friends can reach this PC, and only while this is on."
++                     :
+                 "One player on each PC: player 1. Online play uses your normal save. Only your Steam friends can reach this PC, and only while this is on. "
+                 "Closing the launcher turns it off until you open it again.");
+ }
+diff --git a/_build/launcher/recomp_launcher/main.cpp b/_build/launcher/recomp_launcher/main.cpp
+old mode 100644
+new mode 100755
+index af20825..f02d3e1
+--- a/_build/launcher/recomp_launcher/main.cpp
++++ b/_build/launcher/recomp_launcher/main.cpp
+@@ -587,10 +587,14 @@ extern "C" __declspec(dllexport) int __cdecl GXNovaRun(const GXNovaStart* start)
+                     launcher::LogText(game_arguments).c_str());
+       // Online (the Online tab's switch): for the game only, taken back once it is started.
+       const std::filesystem::path online = app.OnlineUserFolder();
++      const wchar_t* band = app.BandRole();
+       if (!online.empty()) launcher::Log("Play: online");
++      if (band) launcher::Log("Play: Local Band, %s", launcher::LogText(band).c_str());
+       SetEnvironmentVariableW(L"RB4_USER_DIR", online.empty() ? nullptr : online.c_str());
++      SetEnvironmentVariableW(L"RB4_LOCAL_BAND", band);
+       const bool started = found && game.Start(exe, launcher::GameCommandLine(exe) + game_arguments);
+       SetEnvironmentVariableW(L"RB4_USER_DIR", nullptr);
++      SetEnvironmentVariableW(L"RB4_LOCAL_BAND", nullptr);
+       if (started) {
+         launcher::Log("the game runs (process %u)", game.id());
+         game_started_at = SDL_GetTicks();
+diff --git a/_build/launcher/recomp_launcher/online_run.cpp b/_build/launcher/recomp_launcher/online_run.cpp
+index 95aef81..2edf092 100644
+--- a/_build/launcher/recomp_launcher/online_run.cpp
++++ b/_build/launcher/recomp_launcher/online_run.cpp
+@@ -99,7 +99,10 @@ bool OnlineRun::Running() {
+ std::filesystem::path OnlineRun::Ready() {
+   if (!Running()) return {};
+   std::ifstream file(ready_file_, std::ios::binary);
+-  const std::string path((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++  std::string path, role;
++  std::getline(file, path);
++  std::getline(file, role);
++  host_ = role == "host";
+   return std::filesystem::path(std::u8string(path.begin(), path.end()));
+ }
+ 
+diff --git a/_build/launcher/recomp_launcher/online_run.h b/_build/launcher/recomp_launcher/online_run.h
+index 0598b9f..a164f7b 100644
+--- a/_build/launcher/recomp_launcher/online_run.h
++++ b/_build/launcher/recomp_launcher/online_run.h
+@@ -22,10 +22,13 @@ class OnlineRun {
+   const std::vector<std::string>& Lines();
+   // The user folder the game goes online with (RB4_USER_DIR), once this PC is online; else empty.
+   std::filesystem::path Ready();
++  // Then: this PC has the server, and a friend's PC has it when false (Local Band's host and guests).
++  bool Host() const { return host_; }
+ 
+  private:
+   void* process_ = nullptr;  // a HANDLE; kept until it has ended
+   bool stopping_ = false;
++  bool host_ = false;
+   std::filesystem::path log_, stop_file_, ready_file_;
+   std::vector<std::string> lines_;
+   std::chrono::steady_clock::time_point read_at_{};
+diff --git a/_build/launcher/recomp_launcher/page_controls.cpp b/_build/launcher/recomp_launcher/page_controls.cpp
+old mode 100644
+new mode 100755
+index 34dad12..d5bf952
+--- a/_build/launcher/recomp_launcher/page_controls.cpp
++++ b/_build/launcher/recomp_launcher/page_controls.cpp
+@@ -1990,7 +1990,7 @@ void App::PlayerRows(int player, std::vector<ControlRow>& rows) {
+     row.id = "instrument";
+     row.label = t_.controls_col_instrument;
+     row.desc = Format(t_.controls_instrument_desc, std::to_string(player));
+-    if (player > 1 && o.online_play) {
++    if (player > 1 && o.online_play && !o.local_band) {
+       row.affects = "Online is on: only player 1 plays on this PC. Make this one player 1, or turn Online off.";
+     }
+     for (size_t j = 0; j < choice.values.size(); ++j) {
+@@ -2073,7 +2073,7 @@ std::vector<ControlDevice> App::ControlDevices() {
+           d.status += std::string(" \xC2\xB7 ") +
+                       (value < labels.size() && labels[value] ? labels[value] : choice.values[value]);
+         }
+-        if (player > 1 && settings_.o.online_play) d.status += " \xC2\xB7 off online";
++        if (player > 1 && settings_.o.online_play && !settings_.o.local_band) d.status += " \xC2\xB7 off online";
+       }
+     }
+     if (false)
+diff --git a/_build/launcher/recomp_launcher/settings.cpp b/_build/launcher/recomp_launcher/settings.cpp
+old mode 100644
+new mode 100755
+index e761f22..27cc1bd
+--- a/_build/launcher/recomp_launcher/settings.cpp
++++ b/_build/launcher/recomp_launcher/settings.cpp
+@@ -1016,6 +1016,7 @@ Options OptionsFromConfig(const Config& c, unsigned primary_dpi) {
+   if (TextsLanguage(o.launcher_language) != o.launcher_language) o.launcher_language = 0;
+   o.check_updates = GetBool(c, "launcher_check_updates", true);
+   o.online_play = GetBool(c, "launcher_online", false);
++  o.local_band = GetBool(c, "launcher_local_band", false);
+   o.beta_updates = GetBool(c, "launcher_beta_updates", false);
+   o.save_backups = GetBool(c, "launcher_save_backups", true);
+   o.save_backups_kept = std::clamp(int(GetInt(c, "launcher_save_backups_kept", 10)), 1, 50);
+@@ -2034,6 +2035,7 @@ bool SaveOptions(const Settings& s) {
+   f << "launcher_language = " << o.launcher_language << "\n";
+   f << "launcher_check_updates = " << boolean(o.check_updates) << "\n";
+   f << "launcher_online = " << boolean(o.online_play) << "\n";
++  f << "launcher_local_band = " << boolean(o.local_band) << "\n";
+   f << "launcher_beta_updates = " << boolean(o.beta_updates) << "\n";
+   f << "launcher_save_backups = " << boolean(o.save_backups) << "\n";
+   f << "launcher_save_backups_kept = " << o.save_backups_kept << "\n";
+diff --git a/_build/launcher/recomp_launcher/settings.h b/_build/launcher/recomp_launcher/settings.h
+old mode 100644
+new mode 100755
+index 79cea62..c97e904
+--- a/_build/launcher/recomp_launcher/settings.h
++++ b/_build/launcher/recomp_launcher/settings.h
+@@ -324,6 +324,7 @@ struct Options {
+   uint32_t launcher_language = 0;
+   bool check_updates = true;    // launcher_check_updates
+   bool online_play = false;     // launcher_online: the Online tab's switch (online_run.h)
++  bool local_band = false;      // launcher_local_band: online friends are local players of the host's game (Local Band)
+   bool beta_updates = false;    // launcher_beta_updates: pre-releases offered too (the Updates page, launcher 3.22)
+   bool save_backups = true;     // launcher_save_backups: the saves backed up at Play when they changed (Settings > Saves)
+   int save_backups_kept = 10;   // launcher_save_backups_kept: the automatic backups kept (1-50)
+diff --git a/_build/online/client/online.mjs b/_build/online/client/online.mjs
+index 4a5c680..4d35fb7 100644
+--- a/_build/online/client/online.mjs
++++ b/_build/online/client/online.mjs
+@@ -1,6 +1,7 @@
+ // The launcher's Online switch: while it is on, this PC is online with its Steam friends. A friend who is online already
+ // has the server: this PC joins them. With nobody, this PC has the server, and friends who go online later join it.
+-// The launcher starts the game itself (Play), with the folder that userdata\online\ready names, while that is there.
++// The launcher starts the game itself (Play), with the folder that user\online\ready names, while that is there. Its
++// second line says whose server it is, for Local Band: host (this PC's) or guest (a friend's).
+ import { spawn } from 'node:child_process';
+ import { rmSync, writeFileSync } from 'node:fs';
+ import { join } from 'node:path';
+@@ -91,11 +92,11 @@ function notReady() {
+   ++turn;
+   rmSync(READY, { force: true });
+ }
+-async function ready(folder, name, message) {
++async function ready(folder, role, name, message) {
+   const mine = turn;
+   await prepare(folder, await name());
+   if (mine === turn) {
+-    writeFileSync(READY, join(folder, 'user'));
++    writeFileSync(READY, `${join(folder, 'user')}\n${role}`);
+     say(message);
+   }
+ }
+@@ -115,7 +116,7 @@ async function host(player, folder, mayJoin) {
+     if (line.includes('Hosting through Steam')) {
+       end.then(() => child.stdin.end());
+       // Not at once: a friend who went online at the same moment may have the server instead.
+-      ready(folder, () => wait(3000).then(() => player.online_id), 'You are online. Friends who turn on online join you. Press Play on Home.');
++      ready(folder, 'host', () => wait(3000).then(() => player.online_id), 'You are online. Friends who turn on online join you. Press Play on Home.');
+     }
+   });
+   notReady();
+@@ -151,7 +152,7 @@ for (;;) {
+     const friend = /Connected to (.*) through Steam/.exec(line)?.[1];
+     if (friend) {
+       connected = true;
+-      ready(folder, () => register(player), `You are online with ${friend}. Press Play on Home.`);
++      ready(folder, 'guest', () => register(player), `You are online with ${friend}. Press Play on Home.`);
+     }
+   });
+   notReady();
+diff --git a/_build/online/docs/DESIGN.md b/_build/online/docs/DESIGN.md
+old mode 100644
+new mode 100755
+index 11d3592..7fa0653
+--- a/_build/online/docs/DESIGN.md
++++ b/_build/online/docs/DESIGN.md
+@@ -184,6 +184,33 @@ invitations live in memory, and end with the server.
+ - **Loss and delay**: heartbeats both ways, `DisconnectWarning`, `ForceDisconnect`, and the
+   `LateDropIn*` messages for joining during a song.
+ 
++### Local Band (`server/band.mjs`, the game's `local_band.cpp`)
++
++Votes, tour choices and Rockudrama have no messages in the green room. For them the host plays the normal local game, and
++friends are its local players 2 to 4.
++
++- One TCP connection a game, on the API's port (`GET /rb4pc/band`, upgraded), so the tunnel and the firewall rule stay
++  as they are. The host's is taken from this PC only. A guest signs in with their account.
++- Guests send their controller's state at each change. The host sends its picture as JPEG, 540 lines, at most 30 a
++  second (shared by the guests), and no more than three that a guest has not shown yet, so a slow connection gets fewer.
++  The Steam tunnel may send 2 MB a second: Steam's own limit of 256 KB left 4 to 10 pictures. A guest gets their seat
++  when their controller first comes, so that the game knows a drum kit or guitar from the start.
++- **Step 1, built 2026-12-26:** joining, the controllers and the picture. The connection was tested with this server and
++  the game's own code outside the game; not yet in two real games.
++- **Step 2, built 2026-12-26:** songs run on each PC (`local_band_song.cpp`). The host's game says which song it loads
++  and each guest's part. A guest's game loads it too, without its own score or failing, and both hold until all are
++  ready. The guest's song then starts ahead of the host's, by the connection's delay and 120 ms. Each change of the
++  controller goes with the song's time it was made at, and the host's game gets it when its own song is there. So the
++  host's game judges it as if it had been played beside it, and score, Overdrive, failing and saving are its own.
++  A singer's microphone goes the same way. After a pause both hold and start together again. A guest without the song
++  watches the picture. With the game's code outside the game, over a line of 40 ms (8 more or less) each way, 51 hits
++  came within 5 ms of their time. Not yet in two real games.
++- First test in two real games, 2026-12-26: joining and the picture work. The picture was slow, and a guest who came
++  late was there twice, as a controller and as a drum kit; both changed since, not tested again yet.
++  The picture also stayed during songs: the host took the song from the chart file it opened, and those of the disc and
++  the patched ones are in the archives. It asks the session now (`0x966F00`).
++- Step 3: leaving during a song, results, and what two real games show.
++
+ ## 7. Missing or unavailable
+ 
+ - The game server's logic. Only the client's half is in the files we have, so the server's
+diff --git a/_build/online/server/api.mjs b/_build/online/server/api.mjs
+old mode 100644
+new mode 100755
+index 20e84fb..2971c8d
+--- a/_build/online/server/api.mjs
++++ b/_build/online/server/api.mjs
+@@ -8,6 +8,7 @@
+ // invented success, and its parameter names are logged: that is how the next ones get traced.
+ import { randomUUID } from 'node:crypto';
+ import { existsSync, readFileSync } from 'node:fs';
++import { LocalBand } from './band.mjs';
+ import { HOST } from './config.mjs';
+ import { serveHttp } from './http.mjs';
+ 
+@@ -150,6 +151,10 @@ export class Api {
+       area: 'api', log, host: config.bind, port: config.apiPort, maxBody: 4 * 1024 * 1024,
+       handle: (request) => this.#handle(request),
+     });
++    this.band = new LocalBand({ db, log });
++    this.http.server.on('upgrade', (request, socket, head) => {
++      this.band.upgrade(request, socket, head).catch(() => socket.destroy());
++    });
+   }
+ 
+   async listen() {
+@@ -157,6 +162,7 @@ export class Api {
+   }
+ 
+   close() {
++    this.band.close();
+     return this.http.close();
+   }
+ 
+diff --git a/_build/online/server/band.mjs b/_build/online/server/band.mjs
+new file mode 100644
+index 0000000..87ad4c4
+--- /dev/null
++++ b/_build/online/server/band.mjs
+@@ -0,0 +1,163 @@
++// Local Band: friends play as local players 2 to 4 of the host's own game. Their games send their controllers here, the
++// host's game sends its picture and what song it plays, and this passes them on without looking into them (the game's
++// side: local_band.cpp).
++//
++//     GET /rb4pc/band   Upgrade: rb4pc-band   X-Role: host | guest   Authorization: Basic (a guest's account)
++//
++// Then messages both ways: length (4 bytes, of what follows), kind (1), seat (1), what is carried.
++import { isThisPc } from './network.mjs';
++
++const Kind = { Here: 2, Gone: 3, Host: 4 }; // this server's own. The others go from game to game
++const isOwn = (kind) => kind >= Kind.Here && kind <= Kind.Host;
++const SEATS = [1, 2, 3];
++const MAX_FROM_HOST = 1024 * 1024;
++const MAX_FROM_GUEST = 8192;
++const MAX_WAITING = 4 * 1024 * 1024; // for a guest whose connection does not keep up
++
++function pack(kind, seat, data = Buffer.alloc(0)) {
++  const head = Buffer.alloc(6);
++  head.writeUInt32LE(data.length + 2, 0);
++  head[4] = kind;
++  head[5] = seat;
++  return Buffer.concat([head, data]);
++}
++
++// Calls `take(kind, seat, data)` for each message. A connection that says something impossible ends.
++function read(socket, first, limit, take) {
++  let rest = first;
++  const work = () => {
++    while (rest.length >= 4) {
++      const length = rest.readUInt32LE(0);
++      if (length < 2 || length > limit) {
++        socket.destroy();
++        return;
++      }
++      if (rest.length < 4 + length) {
++        return;
++      }
++      take(rest[4], rest[5], rest.subarray(6, 4 + length));
++      rest = rest.subarray(4 + length);
++    }
++  };
++  socket.on('data', (data) => {
++    rest = rest.length ? Buffer.concat([rest, data]) : data;
++    work();
++  });
++  work();
++}
++
++export class LocalBand {
++  constructor({ db, log }) {
++    Object.assign(this, { db, log });
++    this.sockets = new Set();
++    this.host = null;
++    this.guests = new Map(); // seat -> { name, socket }
++  }
++
++  async upgrade(request, socket, head) {
++    this.sockets.add(socket);
++    socket.on('error', () => {});
++    socket.once('end', () => socket.destroy()); // Node's HTTP server leaves its own half open
++    socket.once('close', () => this.sockets.delete(socket));
++    const refuse = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
++    if (request.url !== '/rb4pc/band' || request.headers.upgrade !== 'rb4pc-band') {
++      refuse('404 Not Found');
++      return;
++    }
++    const isHost = request.headers['x-role'] === 'host';
++    let name = null;
++    if (isHost) {
++      if (!isThisPc(socket)) {
++        refuse('403 Forbidden');
++        return;
++      }
++    } else {
++      const [, basic] = /^Basic (.+)$/.exec(request.headers.authorization ?? '') ?? [];
++      const [id, ...password] = Buffer.from(basic ?? '', 'base64').toString('utf8').split(':');
++      const account = id && await this.db.checkPassword(id, password.join(':'));
++      if (!account) {
++        refuse('401 Unauthorized');
++        return;
++      }
++      name = account.online_id;
++      if (socket.destroyed) {
++        return;
++      }
++    }
++    socket.setNoDelay(true);
++    if (isHost) {
++      this.#host(socket, head);
++      return;
++    }
++    // Their game started again before the old connection was known to be over.
++    [...this.guests.values()].find((guest) => guest.name === name)?.leave();
++    const seat = SEATS.find((s) => !this.guests.has(s));
++    if (!seat) {
++      refuse('503 Service Unavailable');
++      return;
++    }
++    this.#guest(socket, head, seat, name);
++  }
++
++  #accept(socket) {
++    socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: rb4pc-band\r\n\r\n');
++  }
++
++  #host(socket, head) {
++    this.host?.destroy();
++    this.host = socket;
++    this.#accept(socket);
++    this.log('band', 'host_here');
++    for (const [seat, guest] of this.guests) {
++      socket.write(pack(Kind.Here, seat, Buffer.from(guest.name)));
++      guest.socket.write(pack(Kind.Host, seat, Buffer.from([1])));
++    }
++    socket.once('close', () => {
++      if (this.host !== socket) {
++        return;
++      }
++      this.host = null;
++      this.log('band', 'host_gone');
++      for (const [seat, guest] of this.guests) {
++        guest.socket.write(pack(Kind.Host, seat, Buffer.from([0])));
++      }
++    });
++    read(socket, head, MAX_FROM_HOST, (kind, seat, data) => {
++      const to = this.guests.get(seat)?.socket;
++      if (!isOwn(kind) && to && to.writableLength < MAX_WAITING) {
++        to.write(pack(kind, seat, data));
++      }
++    });
++  }
++
++  #guest(socket, head, seat, name) {
++    const guest = {
++      name,
++      socket,
++      leave: () => {
++        if (this.guests.get(seat) !== guest) {
++          return;
++        }
++        this.guests.delete(seat);
++        socket.destroy();
++        this.host?.write(pack(Kind.Gone, seat));
++        this.log('band', 'guest_gone', { online_id: name, seat });
++      },
++    };
++    this.guests.set(seat, guest);
++    this.#accept(socket);
++    this.log('band', 'guest_here', { online_id: name, seat });
++    this.host?.write(pack(Kind.Here, seat, Buffer.from(name)));
++    socket.write(pack(Kind.Host, seat, Buffer.from([this.host ? 1 : 0])));
++    socket.once('close', guest.leave);
++    read(socket, head, MAX_FROM_GUEST, (kind, _, data) => {
++      if (!isOwn(kind)) {
++        this.host?.write(pack(kind, seat, data));
++      }
++    });
++  }
++
++  close() {
++    this.sockets.forEach((socket) => socket.destroy());
++  }
++}
+diff --git a/_build/online/steam/src/steam.cpp b/_build/online/steam/src/steam.cpp
+old mode 100644
+new mode 100755
+index 7667828..fb9eb78
+--- a/_build/online/steam/src/steam.cpp
++++ b/_build/online/steam/src/steam.cpp
+@@ -8,6 +8,9 @@ namespace {
+ constexpr const char* kAppId = "480";
+ constexpr uint32_t kAppIdNumber = 480;
+ constexpr int kVirtualPort = 4; // any number, the same on both sides
++// Steam sends 256 KB a second at most unless told otherwise: too little for Local Band's pictures.
++constexpr int kConfigSendRateMin = 10, kConfigSendRateMax = 11; // k_ESteamNetworkingConfig_...
++constexpr int kBytesPerSecond = 2 * 1024 * 1024;
+ 
+ } // namespace
+ 
+@@ -35,6 +38,7 @@ struct Steam::Functions {
+     const char* (*FriendPresence)(void*, uint64_t, const char*);
+     void (*RequestPresence)(void*, uint64_t);
+     void (*InitRelay)(void*);
++    bool (*SetConfig)(void*, int, int) = nullptr;
+     uint32_t (*ListenP2P)(void*, int, int, const void*);
+     uint32_t (*ConnectP2P)(void*, const SteamIdentity&, int, int, const void*);
+     int (*Accept)(void*, uint32_t);
+@@ -99,6 +103,7 @@ std::unique_ptr<Steam> Steam::Start(std::string& why) {
+     api.Find(api.FriendPresence, "SteamAPI_ISteamFriends_GetFriendRichPresence");
+     api.Find(api.RequestPresence, "SteamAPI_ISteamFriends_RequestFriendRichPresence");
+     api.Find(api.InitRelay, "SteamAPI_ISteamNetworkingUtils_InitRelayNetworkAccess");
++    api.Find(api.SetConfig, "SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueInt32", false);
+     api.Find(api.ListenP2P, "SteamAPI_ISteamNetworkingSockets_CreateListenSocketP2P");
+     api.Find(api.ConnectP2P, "SteamAPI_ISteamNetworkingSockets_ConnectP2P");
+     api.Find(api.Accept, "SteamAPI_ISteamNetworkingSockets_AcceptConnection");
+@@ -134,6 +139,10 @@ std::unique_ptr<Steam> Steam::Start(std::string& why) {
+         why = "Steam is offline. Sign in to it and try again.";
+         return nullptr;
+     }
++    if (api.SetConfig) { // both the same, as Valve's header asks
++        api.SetConfig(utils, kConfigSendRateMax, kBytesPerSecond);
++        api.SetConfig(utils, kConfigSendRateMin, kBytesPerSecond);
++    }
+     api.InitRelay(utils);
+     return steam;
+ }

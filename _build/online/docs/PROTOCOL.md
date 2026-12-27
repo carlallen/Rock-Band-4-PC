@@ -94,10 +94,28 @@ Settings and their values, from the game's own name tables:
 | `objective`, `song_picks` | Numbers, not traced. The menu has a row for every setting here, also the first of `gameplay_mods`, and shows it without a text if `get_settings_info` does not name it |
 | `min_skill`, `min_shared_dlc` | A `value` from `get_settings_info`. When the player picks a listed session, the game looks both up there (40d734b0, 40d323b0) and **does nothing, silently, if one is missing**. Then it compares the value's `threshold` with the player's skill and `current_shared_dlc` (40d3cf80), and joins the PSN session (`POST /v1/sessions/<id>/members?index=`), then `join_by_session`. From the list, unlike quick join, it first checks that the player is online and has PS Plus (40370e30, 40375870): two `sceNpPollAsync` lines in the emulator's log mean that the join began |
 
+### XP and levels
+
+The game shows a player's XP and level and counts neither: they come from two answers. (How much a song gives and what a
+level takes are this server's own: api.mjs.)
+
+- `wars/player/profile/mine` (after the sign-in; `instrument`): `{profile: {xp, player_level (or level),
+  player_level_min, player_level_max, max_level, clan_id?, invites_received, has_unseen_invites}}` (40b246c0,
+  40b25fa0). `xp` is all of it; `player_level_min` and `_max` are the totals at which the level begins and ends.
+- `leaderboards/scores/submit` (after a song): `scores` is a list of `{platform_uid, instrument, song_id,
+  score_no_cheat, score, wars_score, stars, difficulty, percentage, checksum, scoretype_checksum,
+  leaderboard_version, most_recent_cl, game_mode, actual_game_mode, full_combo, cheated, cheat_reason, stats}`
+  (names only; the types were not looked at). The answer (40cba829): `{score_results: [...]}`, of which the game takes the
+  entry with its player's `platform_uid`, a `clan` that is an object, `success` true, and an `instrument` other than 6:
+  `player_level`, `player_level_min`, `player_level_max`, `max_level`, `earned_xp` (added to the XP it has), `base_xp`,
+  `fc_bonus_xp`, `first_time_play_bonus_xp`, `clan_event_xp`, `num_clan_event_song_plays`, `missions_completed` (a number
+  or a list of texts), `multipliers` (`{type, multiplier}`), `xp_breakdown` (`{text, value, popup_text}`, all
+  three texts or the line is left out), `xp_total` (`{text, value}`), `skill`, and the leaderboards, which can be left out.
+
 ### Endpoints seen, replies not traced
 
 - `somp/`: check_name_for_profanity, player_kicked, session_ended
-- `leaderboards/`: scores/submit, scores/campaign/submit, player/update, player/update_songs,
+- `leaderboards/`: scores/campaign/submit, player/update, player/update_songs,
   song/player, song/friends, rb4/player, rb4/friends, player, friends, rb4/campaign,
   rb4/campaign/friends, player/featured_icon/get, player/featured_icon/set
 - `wars/`: clan management and leaderboards, invites, requests, tags, player profiles and badges
@@ -292,6 +310,35 @@ What our server decides, where the game leaves it open:
 - When fewer than two ready players are left, the band goes back to the green room. Anyone who comes while the
   band chooses waits there.
 - After the last difficulty, the song loads.
+
+### Play a Show
+
+The game knows shows only without a session. This one is ours (`somp/src/show.cpp` and the game's
+`rb4native/host/online_show.cpp`), made of what the game does in a session. The leader chooses its length in the
+Start menu (More Options, Online Show) and goes on from the green room as always.
+
+1. The band goes to the library. The server asks each game about 24 songs that all have and the show has not had.
+2. It offers four of those that have notes for everybody's instrument. Each game shows them over the library. A player
+   votes with a color and can change it. The vote lasts 20 seconds, or until 1.2 seconds after the last one has voted.
+3. The song with the most votes, or one of those, is a setlist of one. Nobody has to confirm it. When every game has
+   loaded it, the band picks instruments and difficulties and plays.
+4. After it the leader's "next" leads to the next vote, and after the last song to the green room.
+
+Every member of the band has to have a game that says `RB4PC_Show`. Without that the band picks songs as usual.
+
+| Client to server | Fields |
+|---|---|
+| `RB4PC_Show` | c32 songs, 0 for no show. Every 5 seconds and on a change; the leader's counts |
+| `RB4PC_ShowSongs` | c32 vote, c32 how many, for each song asked about: c32 a bit for each part (numbered as above), c32 length of its short name, its characters as c32 |
+| `RB4PC_ShowVote` | c32 vote, c32 option |
+
+| Server to client, numbers of 32 bits only | |
+|---|---|
+| `RB4PC_ShowAsk` | Vote, how many, the songs' IDs |
+| `RB4PC_ShowVoting` | Vote, which song of the show, of how many, milliseconds left, the option that won (-1: none yet), how many options, for each its ID and votes |
+| `RB4PC_ShowOver` | Songs played, of how many, the band's score |
+
+Tested with this server and simulated players, 2026-12-27. Not yet in two real games.
 
 ### Playing a song
 

@@ -406,22 +406,7 @@ void App::OfficialDlcBoard(const ImRect& window) {
                                          t_.dlc_change_sources, can);
       if (can) nav.push_back({ImGui::GetItemID(), ImGui::GetItemID()});
       if (state.pressed) {
-        source_choices_.clear();
-        source_choice_text_.clear();
-        if (dlc_installed_) {
-          for (const InstalledDlc& d : *dlc_installed_) {
-            const std::filesystem::path relative(std::u8string(d.folder.begin(), d.folder.end()));
-            source_choices_.push_back({d.display_name,
-                                       (d.on ? DlcFolder(exe_dir_) : DisabledDlcFolder(exe_dir_)) / relative,
-                                       Utf8Path(relative.filename())});
-          }
-        }
-        if (dlc_library_) {
-          for (const LibraryDlc& d : dlc_library_->packages) source_choices_.push_back({d.display_name, d.path, {}});
-        }
-        std::sort(source_choices_.begin(), source_choices_.end(),
-                  [](const SourceChoice& a, const SourceChoice& b) { return a.name < b.name; });
-        dlc_sources_dialog_ = true;
+        OpenDlcSourcesDialog();
       }
       char count[64];
       std::snprintf(count, sizeof(count), total == 1 ? t_.dlc_count_one : t_.dlc_count, int(total));

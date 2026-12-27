@@ -163,7 +163,7 @@ try {
   process.exit(1); // it said why
 }
 if (!await until(SIGN_IN_SECONDS, signedIn)) {
-  fail(`${onlineId} did not sign in. The game's log is in ${join(folder, 'logs')}.`);
+  fail(`${onlineId} did not sign in. The game's log is in ${join(root, '..', 'logs')}.`);
 }
 if (!await until(GAME_SIGN_IN_SECONDS, gameSignedIn)) {
   fail(`${onlineId} reached the server, but the game could not sign in to it. The reason is in ${config.log}.`);

@@ -1,0 +1,197 @@
+From 9fec08bae6320b4082f5c42dcdf35311fa9afc35 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 11:40:08 -0500
+Subject: [PATCH] rb4: even pictures with V-Sync off, in borderless and with
+ the driver's limit below the frame rate (Xyberlix, #30)
+
+---
+ src/core/libraries/videoout/driver.cpp        | 39 ++++++++++++++-----
+ src/core/libraries/videoout/driver.h          |  2 +
+ .../renderer_vulkan/vk_swapchain.cpp          |  8 ++--
+ src/video_core/renderer_vulkan/vk_swapchain.h |  6 +++
+ 4 files changed, 43 insertions(+), 12 deletions(-)
+
+diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
+index a3da2c04..a9661bc7 100644
+--- a/src/core/libraries/videoout/driver.cpp
++++ b/src/core/libraries/videoout/driver.cpp
+@@ -256,9 +256,12 @@ void VideoOutDriver::Flip(const Request& req) {
+         // A window that is not shown may never show it: told at once then, for a while.
+         static int skip = 0;
+         was_shown = false;
++        static int missed = 0; // in a row
+         if (waits_shown != 0 && --skip <= 0) {
+             was_shown = swapchain.WaitShown(picture + 1 - waits_shown, 100'000'000);
+-            skip = was_shown ? 0 : 60;
++            missed = was_shown ? 0 : missed + 1;
++            // (Without V-Sync, a driver that does not tell is not asked for long.)
++            skip = was_shown ? 0 : missed < 4 || swapchain.HasVSync() ? 60 : 3600;
+         }
+     }
+     // rb4: which of them held a picture up, the first 300.
+@@ -319,6 +322,16 @@ void VideoOutDriver::DrawBlankFrame() {
+     presenter->Present(empty_frame);
+ }
+ 
++// rb4: whether the last picture is shown again for what we draw over it (the lyrics, the messages), which every
++// new picture has too: only where the game has not had one for a while (a loading screen). One that is just
++// not ready yet is waited for. Shown again at once, the last one took the next one's turn: with V-Sync off and
++// the driver's frame rate limit below the game's, that did not end once it began, and every second or third
++// picture was a new one.
++bool VideoOutDriver::MustRepeat(std::chrono::nanoseconds period) const {
++    const auto a_while = std::max<std::chrono::nanoseconds>(std::chrono::milliseconds{34}, period * 2);
++    return std::chrono::steady_clock::now() - last_picture >= a_while && ImGui::Core::MustKeepDrawing();
++}
++
+ void VideoOutDriver::DrawLastFrame() {
+     const auto frame = presenter->PrepareLastFrame();
+     if (frame != nullptr) {
+@@ -414,7 +427,8 @@ void VideoOutDriver::SignalVblank() {
+ // rb4: PresentThread with V-Sync, where the driver tells when a picture is on the screen
+ // (rb4/frame_pacing.h): a picture is taken as soon as the game has it, and the next one, with the
+ // vertical blank the game sees, comes when this one is on the screen. And the uncapped frame rate, with
+-// V-Sync or without: the next one comes at once then.
++// V-Sync or without: the next one comes at once then. And a chosen one without V-Sync: the next one comes
++// when it is due, or at once where the driver's own limit is lower.
+ void VideoOutDriver::PresentThreadLowLatency(std::stop_token token,
+                                              std::chrono::nanoseconds vblank_period) {
+     using Clock = Rb4::FramePacing::Clock;
+@@ -440,7 +454,9 @@ void VideoOutDriver::PresentThreadLowLatency(std::stop_token token,
+     u32 pictures = 0, late = 0;
+     float longest = 0.0f;
+     LOG_INFO(Lib_VideoOut, "rb4: {}: screen {:.2f} Hz, game {:.2f}{}",
+-             follows_screen ? "V-Sync without a line of pictures" : "pictures as they come",
++             !follows_screen                       ? "pictures as they come"
++             : presenter->GetSwapchain().HasVSync() ? "V-Sync without a line of pictures"
++                                                    : "no V-Sync, each picture once the last is shown",
+              screen_period.count() ? 1e9 / screen_period.count() : 0.0, 1e9 / least.count(),
+              uncapped ? " (uncapped)" : "");
+ 
+@@ -466,6 +482,7 @@ void VideoOutDriver::PresentThreadLowLatency(std::stop_token token,
+         if (request) {
+             waits_shown = follows_screen ? pacing.Depth() : 0;
+             Flip(request);
++            last_picture = std::chrono::steady_clock::now();
+             FRAME_END;
+             if (was_shown) {
+                 const auto now = Clock::now();
+@@ -489,13 +506,15 @@ void VideoOutDriver::PresentThreadLowLatency(std::stop_token token,
+             }
+             // (The screen shows them slower than this already, unless the game's rate is lower.)
+             const auto next = told + (was_shown ? shortest : least);
+-            if (Clock::now() < next) {
++            const bool early = Clock::now() < next;
++            if (early) {
+                 Common::AccurateSleep(next - Clock::now(), nullptr, false);
+             }
+-            told = Clock::now();
++            // (What a sleep takes too long does not add up.)
++            told = early && !was_shown ? next : Clock::now();
+         } else if (!main_port.is_open) {
+             DrawBlankFrame();
+-        } else if (ImGui::Core::MustKeepDrawing()) {
++        } else if (MustRepeat(vblank_period)) {
+             DrawLastFrame();
+         }
+         start = Clock::now();
+@@ -535,9 +554,10 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+     Common::SetCurrentThreadName("shadPS4:PresentThread");
+     Common::SetCurrentThreadRealtime(vblank_period);
+ 
+-    // rb4: V-Sync without a line of pictures, where the driver can tell what is on the screen.
++    // rb4: V-Sync without a line of pictures, where the driver can tell what is on the screen; and V-Sync off.
+     if (presenter && (EmulatorSettings.GetVblankFrequency() >= Rb4::kUncappedFrameRate ||
+-                      (Rb4::LauncherPicture().low_latency && presenter->GetSwapchain().CanWaitShown()))) {
++                      (Rb4::LauncherPicture().low_latency && (presenter->GetSwapchain().CanWaitShown() ||
++                                                              !presenter->GetSwapchain().HasVSync())))) {
+         PresentThreadLowLatency(token, vblank_period);
+         return;
+     }
+@@ -571,12 +591,13 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
+                     if (!main_port.is_open) {
+                         DrawBlankFrame();
+-                    } else if (ImGui::Core::MustKeepDrawing()) {
++                    } else if (MustRepeat(vblank_period)) {
+                         DrawLastFrame();
+                     }
+                 }
+             } else {
+                 Flip(request);
++                last_picture = std::chrono::steady_clock::now();
+                 FRAME_END;
+             }
+         }
+diff --git a/src/core/libraries/videoout/driver.h b/src/core/libraries/videoout/driver.h
+index b14fb297..8fdc1940 100644
+--- a/src/core/libraries/videoout/driver.h
++++ b/src/core/libraries/videoout/driver.h
+@@ -110,6 +110,7 @@ private:
+     void Flip(const Request& req);
+     void DrawBlankFrame(); // Video port out not open
+     void DrawLastFrame();  // Used when there is no flip request
++    bool MustRepeat(std::chrono::nanoseconds period) const; // rb4: whether it is, for our own layers
+     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
+     void FlipThread(std::stop_token token);
+     void PresentThread(std::stop_token token);
+@@ -138,6 +139,7 @@ private:
+     // rb4: how many pictures may be on their way to the screen when the game is told that one is
+     // flipped (rb4/frame_pacing.h); 0: not known, told when it is handed to the driver.
+     int waits_shown = 0;
++    std::chrono::steady_clock::time_point last_picture{}; // the game's last one: the present thread's
+     bool was_shown = false; // the last flip's wait saw its picture on the screen
+     struct Sent {
+         u64 picture;
+diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+index 1aa51c29..6fdbbe76 100644
+--- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
++++ b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+@@ -65,8 +65,8 @@ void Swapchain::Create(u32 width_, u32 height_) {
+     // exclusive full screen by itself, and the screen goes black each time it is left. Only with the
+     // launcher's exclusive full screen the driver does as it likes.
+     const FullScreenExclusiveInfo no_exclusive{.next = next};
+-    const bool borderless = instance.IsFullScreenExclusiveSupported() &&
+-                            EmulatorSettings.GetFullScreenMode() != "Fullscreen";
++    borderless = instance.IsFullScreenExclusiveSupported() &&
++                 EmulatorSettings.GetFullScreenMode() != "Fullscreen";
+     if (borderless) {
+         next = &no_exclusive;
+     }
+@@ -243,7 +243,9 @@ void Swapchain::SleepForLatency() {
+ }
+ 
+ bool Swapchain::CanWaitShown() const {
+-    return instance.IsPresentWaitSupported() && present_mode == vk::PresentModeKHR::eFifo;
++    // Without V-Sync too, where the driver is kept from exclusive full screen: it takes the pictures at once then,
++    // whatever its frame rate limit, and holds up the graphics card's work later: a few quick ones, then a gap.
++    return instance.IsPresentWaitSupported() && (HasVSync() || borderless);
+ }
+ 
+ bool Swapchain::WaitShown(u64 picture, u64 timeout_ns) const {
+diff --git a/src/video_core/renderer_vulkan/vk_swapchain.h b/src/video_core/renderer_vulkan/vk_swapchain.h
+index 63bc4d26..078c49fe 100644
+--- a/src/video_core/renderer_vulkan/vk_swapchain.h
++++ b/src/video_core/renderer_vulkan/vk_swapchain.h
+@@ -38,6 +38,11 @@ public:
+     /// knows.
+     bool CanWaitShown() const;
+ 
++    /// rb4: whether pictures wait for the screen's refresh.
++    bool HasVSync() const {
++        return present_mode == vk::PresentModeKHR::eFifo;
++    }
++
+     /// rb4: the last picture presented; each has the number after the one before it.
+     u64 LastPicture() const {
+         return present_id;
+@@ -139,6 +144,7 @@ private:
+     vk::SurfaceFormatKHR surface_format;
+     vk::Format view_format;
+     vk::PresentModeKHR present_mode;
++    bool borderless = false; // rb4: the driver is kept from exclusive full screen
+     vk::Extent2D extent;
+     vk::SurfaceTransformFlagBitsKHR transform;
+     vk::CompositeAlphaFlagBitsKHR composite_alpha;
+-- 
+2.43.0
+

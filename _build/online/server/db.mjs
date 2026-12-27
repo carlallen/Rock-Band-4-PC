@@ -48,6 +48,17 @@ CREATE TABLE IF NOT EXISTS somp_session (
   created_at INTEGER NOT NULL,
   closed_at INTEGER
 );
+-- A player's XP, and the songs that gave some: the first time on an instrument gives more.
+CREATE TABLE IF NOT EXISTS xp (
+  account_id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+  total INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS played (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  song_id INTEGER NOT NULL,
+  instrument INTEGER NOT NULL,
+  PRIMARY KEY (account_id, song_id, instrument)
+);
 `;
 
 const hash = (token) => createHash('sha256').update(token).digest();
@@ -165,6 +176,22 @@ export class Database {
       sent: sent.filter((r) => !ids.has(r.id)),
       received: received.filter((r) => !ids.has(r.id)),
     };
+  }
+
+  // XP
+
+  xp(id) {
+    return this.#sql('SELECT total FROM xp WHERE account_id = ?').get(id)?.total ?? 0;
+  }
+
+  addXp(id, amount) {
+    this.#sql('INSERT INTO xp VALUES (?, ?) ON CONFLICT (account_id) DO UPDATE SET total = total + excluded.total').run(id, amount);
+    return this.xp(id);
+  }
+
+  // Whether it is the first time.
+  play(id, songId, instrument) {
+    return this.#sql('INSERT OR IGNORE INTO played VALUES (?, ?, ?)').run(id, songId, instrument).changes === 1;
   }
 
   // Tokens

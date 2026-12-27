@@ -1,0 +1,130 @@
+From 085aea92a11b483171acc32d81cc6c79f8bc855d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 22:57:12 +0100
+Subject: [PATCH 214/219] rb4native: Expert+ from the original chart a
+ converted song has with it, so copied songs and those of the Convert tab have
+ it too
+
+---
+ src/rb4native/host/expert_plus.cpp | 67 +++++++++++++++++++++---------
+ src/rb4native/host/expert_plus.h   |  5 ++-
+ 2 files changed, 51 insertions(+), 21 deletions(-)
+
+diff --git a/src/rb4native/host/expert_plus.cpp b/src/rb4native/host/expert_plus.cpp
+index 90a379a6..fb04a3d5 100644
+--- a/src/rb4native/host/expert_plus.cpp
++++ b/src/rb4native/host/expert_plus.cpp
+@@ -471,6 +471,7 @@ struct Made {
+     std::vector<u8> chart; // empty: no Expert+
+ };
+ std::map<std::string, Made> g_songs; // by short name
++std::map<std::string, fs::path> g_charts; // the converted charts found, by short name
+ 
+ void ReadIndex() {
+     std::error_code ec;
+@@ -508,39 +509,67 @@ const Converted* Find(const std::string& song) {
+     return like == 1 ? only : nullptr;
+ }
+ 
+-// The converted chart: in the add-ons folder or a folder of it, one for each source.
+-fs::path ChartOf(const std::string& song, const std::string& folder) {
+-    const fs::path inside = fs::path(folder) / "songs" / song / (song + ".rbmid_ps4");
+-    std::error_code ec;
+-    if (fs::is_regular_file(g_addons / inside, ec)) return g_addons / inside;
+-    for (fs::directory_iterator it(g_addons, ec), end; !ec && it != end; it.increment(ec)) {
+-        std::error_code inner;
+-        if (fs::is_regular_file(it->path() / inside, inner)) return it->path() / inside;
++// The converted chart: in the add-ons folder or a folder of it, one for each source. Its add-on's name
++// begins as the short name does (o120612344_... is in O120612344WE6032), so no list of them is needed.
++fs::path ChartOf(const std::string& song) {
++    const size_t line = song.find('_');
++    if (line == std::string::npos || line < 2 || song[0] != 'o' || !std::isdigit(static_cast<unsigned char>(song[1]))) {
++        return {};
++    }
++    std::error_code found;
++    if (const auto it = g_charts.find(song); it != g_charts.end() && fs::is_regular_file(it->second, found)) {
++        return it->second;
++    }
++    std::string id = song.substr(0, line);
++    for (char& c : id) c = char(std::toupper(static_cast<unsigned char>(c)));
++    const fs::path inside = fs::path("songs") / song / (song + ".rbmid_ps4");
++    const auto look = [&](const fs::path& top, std::vector<fs::path>* others) -> fs::path {
++        std::error_code ec;
++        for (fs::directory_iterator it(top, ec), end; !ec && it != end; it.increment(ec)) {
++            std::error_code inner;
++            if (Utf8(it->path().filename()).starts_with(id)) {
++                if (fs::is_regular_file(it->path() / inside, inner)) return it->path() / inside;
++            } else if (others && it->is_directory(inner)) {
++                others->push_back(it->path());
++            }
++        }
++        return {};
++    };
++    std::vector<fs::path> sources;
++    if (const fs::path chart = look(g_addons, &sources); !chart.empty()) return g_charts[song] = chart;
++    for (const fs::path& source : sources) {
++        if (const fs::path chart = look(source, nullptr); !chart.empty()) return g_charts[song] = chart;
+     }
+     return {};
+ }
+ 
+ const Made& Make(const std::string& song, const fs::path& given) {
+     static const Made none;
+-    ReadIndex();
+-    const Converted* converted = Find(song);
+-    if (!converted) return none;
+-    const fs::path chart = given.empty() ? ChartOf(song, converted->folder) : given;
++    const fs::path chart = given.empty() ? ChartOf(song) : given;
+     std::error_code ec;
+     const auto time = chart.empty() ? fs::file_time_type{} : fs::last_write_time(chart, ec);
+     if (chart.empty() || ec) return none;
+     if (const auto it = g_songs.find(song); it != g_songs.end() && it->second.of == time) return it->second;
+     Made made{time, {}};
+     try {
+-        const std::string& source = converted->source;
++        // The original chart: the one the launcher keeps in the add-on (<add-on>/songs/<song>/<chart>), else
++        // the Clone Hero song itself, where the launcher's index has it.
++        std::vector<fs::path> originals{chart.parent_path().parent_path().parent_path() / "clone_hero"};
++        ReadIndex();
++        if (const Converted* converted = Find(song)) {
++            originals.emplace_back(std::u8string(converted->source.begin(), converted->source.end()));
++        }
+         const auto rbmid = ReadWhole(chart);
+-        for (const auto& notes : ReadDrumCharts(fs::path(std::u8string(source.begin(), source.end())))) {
+-            size_t added = 0;
+-            if (auto with = AddSecondKicks(rbmid, notes, added)) {
+-                Log("expert+: %s has %zu second kicks", song.c_str(), added);
+-                made.chart = std::move(*with);
+-                break;
++        for (const fs::path& original : originals) {
++            for (const auto& notes : ReadDrumCharts(original)) {
++                size_t added = 0;
++                if (auto with = AddSecondKicks(rbmid, notes, added)) {
++                    Log("expert+: %s has %zu second kicks", song.c_str(), added);
++                    made.chart = std::move(*with);
++                    break;
++                }
+             }
++            if (!made.chart.empty()) break;
+         }
+     } catch (const std::exception& e) {
+         Log("expert+: %s: %s", song.c_str(), e.what());
+diff --git a/src/rb4native/host/expert_plus.h b/src/rb4native/host/expert_plus.h
+index 1fa9bcc2..b7d70c3d 100644
+--- a/src/rb4native/host/expert_plus.h
++++ b/src/rb4native/host/expert_plus.h
+@@ -31,8 +31,9 @@ std::vector<std::vector<DrumNote>> ReadDrumCharts(const std::filesystem::path& s
+ std::optional<std::vector<u8>> AddSecondKicks(const std::vector<u8>& rbmid,
+                                               const std::vector<DrumNote>& notes, size_t& added);
+ 
+-/// Where the launcher keeps what it converted (clone_hero\index.txt) and the add-ons
+-/// (addcont\CUSA02084), and a folder for the charts made here.
++/// The add-ons (addcont\CUSA02084), where a converted song has its original chart with it
++/// (<add-on>\clone_hero), the launcher's list of what it converted (clone_hero\index.txt) for songs
++/// without it, and a folder for the charts made here.
+ void SetExpertPlusFolders(const std::filesystem::path& index, const std::filesystem::path& addons,
+                           const std::filesystem::path& made);
+ 
+-- 
+2.43.0
+

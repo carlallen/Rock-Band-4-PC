@@ -24,7 +24,7 @@ The tests and research tools that the documents name are in the author's own pac
 
 The launcher's Online switch runs `online.cmd` without a window (`RB4_ONLINE_HIDDEN=1`) until it is turned off or the launcher closes: what it
 says is on the tab and in `logs\online.log`. Play then starts the game online. The others are for a VPN, or for hosting and joining by hand:
-double-clicked, each has its own window (turn the switch off first). Accounts, players' folders and `server.log` are in `userdata\online\`.
+double-clicked, each has its own window (turn the switch off first). Accounts, players' folders and `server.log` are in `user\online\`.
 Online play uses the normal game's save and trophies (`user\home\`), its settings a copy made the first time. An online
 save from before 1.0.1 stays in the player's folder, unused. Two games on one PC (`play-online.cmd`) share the save too.
 

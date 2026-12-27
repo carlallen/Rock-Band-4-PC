@@ -108,6 +108,7 @@ void Room::Poll() {
     }
     current = nullptr;
     PollSong();
+    PollShow();
     ReportConnecting();
 }
 
@@ -402,7 +403,8 @@ bool Room::OnMemberMessage(std::string_view name, RakNet::BitStream& data, Membe
         Emit("emote", session, PlayerField(peer_guid) + Number("emote", message.emote));
         return true;
     }
-    return OnSongChoiceMessage(name, data, member) || OnSongMessage(name, data, member);
+    return OnShowMessage(name, data, member) || OnSongChoiceMessage(name, data, member) ||
+           OnSongMessage(name, data, member);
 }
 
 void Room::OnReadyUp(const ReadyUp& request, MemberEntry& member) {
