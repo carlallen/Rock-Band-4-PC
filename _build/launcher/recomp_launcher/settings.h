@@ -210,6 +210,9 @@ struct Options {
   // channels (audio_channels: kAudioAuto, kAudioStereo, kAudioMono), the volume (audio_volume, 0-200; the SDK's 117,
   // 0-100 before it) and the silence while the window is in the background (audio_mute_unfocused).
   std::string audio_device;
+  // Settings > Stage Kit (Rock Band 4; stage_kit.h), each as typed, "" the default: who gets the Stage Kit's
+  // commands (rb4_stage_kit_address), and the WLED device, its LEDs and colours (rb4_wled_*).
+  std::string stage_kit_address, wled_address, wled_leds, wled_colors;
   int audio_channels = 0;
   int audio_volume = 100;
   bool audio_mute_unfocused = false;
@@ -378,6 +381,7 @@ void ResetModsTools(Options& o);
 void ResetControlsGlyphs(Options& o);  // launcher next: Controls > Glyphs
 void ResetAudio(Options& o);
 void ResetOnline(Options& o);
+void ResetStageKit(Options& o);
 void ResetKeyboard(Options& o);
 // Which of cymbal_keys the keyboard page shows, as binds_instrument.
 int CymbalKeysOf(const Options& o);

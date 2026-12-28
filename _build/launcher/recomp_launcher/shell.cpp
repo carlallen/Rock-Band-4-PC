@@ -76,6 +76,7 @@ Page App::TabOf(Page page) {
     case Page::kAudio:
     case Page::kGame:
     case Page::kOnline:
+    case Page::kStageKit:
     case Page::kUpdates:
     case Page::kSaves:
       return Page::kDisplay;
@@ -237,6 +238,8 @@ Page App::BackPage() const {
       return Page::kProfile;
     case Page::kProfileEdit:
       return edit_back_;
+    case Page::kStageKit:
+      return wled_lights_open_ ? Page::kStageKit : Page::kPlay;  // Navigate closes it
     case Page::kDlcImportGame:
       return Page::kDlcImport;
     case Page::kDlcCustomCharacters:
@@ -599,9 +602,13 @@ std::vector<App::Hint> App::PageHints() const {
     case Page::kAudio:
     case Page::kGame:
     case Page::kOnline:
+    case Page::kStageKit:
       // GXNova's Settings: up and down, left and right change, X resets the row, B back to Home.
       // A row's value being changed (A started it): left and right, A or B to end.
       if (AnyRowEditing()) return {{HintKey::kArrows, t_.hint_change}, {HintKey::kA, t_.hint_done}};
+      if (page_ == Page::kStageKit && wled_lights_open_) {
+        return {{HintKey::kUpDown, t_.hint_navigate}, {HintKey::kA, t_.hint_choose}, {HintKey::kB, t_.cancel}};
+      }
       return {{HintKey::kUpDown, t_.hint_navigate}, {HintKey::kA, t_.hint_edit}, {HintKey::kX, t_.hint_reset},
               {HintKey::kB, t_.hint_back}};
     case Page::kUpdates:

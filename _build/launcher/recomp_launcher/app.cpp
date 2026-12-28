@@ -703,7 +703,7 @@ const char* PageName(Page page) {
       "Controls",
       "Settings: Display",
       "Settings: Graphics", "Settings: Effects", "Settings: Audio", "Settings: Game", "Settings: Online",
-      "Settings: Updates", "Settings: Saves",
+      "Settings: Stage Kit", "Settings: Updates", "Settings: Saves",
       "Profiles",       "Profile",       "Profile: a game",   "Profile: edit",
       "DLC: Import",    "DLC: a game",   "DLC: Custom",   "DLC: Custom characters", "DLC: Custom songs",
       "Convert",        "Controls: Glyphs", "Mods: Characters", "Online"};
@@ -759,6 +759,7 @@ void App::Navigate(Page page, bool focus) {
   }
   StopListening();
   SetRowEditing(0);
+  wled_lights_open_ = false;
   // Settings > Saves: the profile's backups read again each time it opens (another profile may be current).
   if (page == Page::kSaves && page_ != page) backups_loaded_ = false;
   page_ = page;
@@ -1059,6 +1060,7 @@ void App::FrameContents(ImVec2 size) {
     case Page::kAudio:
     case Page::kGame:
     case Page::kOnline:
+    case Page::kStageKit:
     case Page::kUpdates:
     case Page::kSaves:
       BoardPage(size);
@@ -1133,7 +1135,7 @@ void App::FrameContents(ImVec2 size) {
       // PLAY is the page's default button: Enter plays while no control shows the focus (ImGui would not activate
       // it then).
       result_ = Result::kPlay;
-    } else if (board && page_ != Page::kProfileEdit && !g.NavCursorVisible &&
+    } else if (board && page_ != Page::kProfileEdit && !wled_lights_open_ && !g.NavCursorVisible &&
                (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))) {
       // As Play on Home: the page's first control, while none shows the focus.
       ImGui::ActivateItemByID(last_page_focus_);
@@ -1146,6 +1148,8 @@ void App::FrameContents(ImVec2 size) {
         // From a page's list back to its first column (the Settings tab's categories).
         RequestFocus(back_focus_);
         ImGui::SetNavCursorVisible(true);
+      } else if (wled_lights_open_ && wled_typing_) {
+        // Escape leaves the field; what is typed in the others stays.
       } else if (page_ == Page::kPlay) {
         AskQuit();  // launcher 3.22: asked first
       } else {

@@ -150,6 +150,8 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
 - **Charter:** the chosen song shows who charted it, between the artist and your score.
 - **Song search:** start typing in the song list and the search opens. Backspace deletes, and Enter finishes. Keys that
   play as a controller (Controls > Keyboard) only type once it is open.
+- **Stage Kit** (Settings → Stage Kit): lights in your room follow the song, as a Rock Band Stage Kit does: a WLED device, or
+  a program that takes its commands from the network, such as [StageKitPied](https://github.com/Blasteroids/StageKitPied).
 - **Lyrics on screen** (Settings → General): karaoke while you play, for songs with vocals.
 - **Song title stays on screen** (Settings → General): the title and artist, for the whole song.
 - **Custom characters:** add Guitar Hero World Tour: Definitive Edition character mods on the **Mods** tab, about ten at
