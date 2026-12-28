@@ -1,0 +1,246 @@
+From 295666224eb364fc9b21c3a65525eb7725cd288e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:57:19 -0500
+Subject: [PATCH] rb4: the graphics settings that need no restart are in the
+ Start menu too, while a song is played (PR 34, Xyberlix)
+
+---
+ src/rb4native/host/settings_page.cpp | 77 +++++++++++++++++++++++++++-
+ src/rb4native/host/settings_page.h   | 12 +++++
+ src/rb4native/host/start_menu.cpp    | 68 ++++++++++++++++++++++++
+ 3 files changed, 156 insertions(+), 1 deletion(-)
+
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index d77b092e..63c36822 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -17,10 +17,13 @@
+ //   19780d8           its _Poll: the cursor begins on the first row that is not a header.
+ //   bc4c9a            whether a page has the menu's stage behind it (META_BACKGROUND_LAYOUTS): ours do too.
+ //
++// The rows of "Graphics" that need no restart are in the Start menu too, while a song is played (PauseRows).
++//
+ // None of the game's own settings are touched: its checkboxes and sliders that write into its save are not on the
+ // pages. Ours are kept in rb4_options.toml, as the launcher's, which reads them from it when the game ends.
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdio>
+ #include <cstring>
+ #include <functional>
+@@ -308,7 +311,10 @@ void Set(const Row& row, size_t value) {
+     if (value == Chosen(row)) return;
+     if (!SetOption(row.key, row.values[value].stored)) Log("settings: rb4_options.toml could not be written");
+     Log("settings: %s: %s", row.label, row.values[value].shown);
+-    if (Categories()[g_category].changed) Categories()[g_category].changed();
++    for (const Category& category : Categories()) {
++        const Row* const rows = category.rows.data();
++        if (&row >= rows && &row < rows + category.rows.size() && category.changed) category.changed();
++    }
+ }
+ 
+ // `around`: from the last value to the first.
+@@ -515,12 +521,81 @@ SYSV void Poll(void* input) {
+     if (const s64 next = NextRow(at, 1); next >= 0) Focus(next);
+ }
+ 
++// ---- The Start menu's pages of them ----
++
++struct PauseRow {
++    const char* key;
++    const char* label;  // shorter: its rows have less room
++};
++const std::vector<PauseRow> kPauseRows[] = {
++    {{"rb4_brightness", "Brightness"},
++     {"rb4_sharpening", "Sharpening"},
++     {"rb4_fsr", "FSR 1 Upscaling"},
++     {"rb4_fsr3", "FSR 3.1"},
++     {"rb4_reflex", "Reflex"}},
++    {{"rb4_quality_level", "Detail Level"},
++     {"rb4_volumetric_fog", "Volumetric Fog"},
++     {"rb4_bloom", "Bloom"},
++     {"rb4_depth_of_field", "Depth of Field"},
++     {"rb4_texture_sharpness", "Textures"},
++     {"rb4_texture_filtering", "Filtering"}},
++    {{"rb4_rt_shadows", "RT Shadows"},
++     {"rb4_rt_occlusion", "RT Ambient Occlusion"},
++     {"rb4_rt_bounce", "RT Global Illumination"},
++     {"rb4_rt_reflections", "RT Reflections"}},
++};
++constexpr u32 kRayRows = 2;
++
++struct PauseChoice {
++    const Row* row;
++    const char* label;
++};
++
++// A page's rows, the same until the game ends. Those that would do nothing before a restart are not among them.
++const std::vector<PauseChoice>& PausePage(u32 page) {
++    static const auto pages = [] {
++        std::array<std::vector<PauseChoice>, std::size(kPauseRows)> all;
++        for (u32 i = 0; i < all.size(); ++i) {
++            if (i == kRayRows && !kRays()) continue;
++            for (const PauseRow& wanted : kPauseRows[i]) {
++                for (const Row& row : Categories()[0].rows) {
++                    if (!row.restart && std::strcmp(row.key, wanted.key) == 0) all[i].push_back({&row, wanted.label});
++                }
++            }
++        }
++        return all;
++    }();
++    return pages[std::min<size_t>(page, pages.size() - 1)];
++}
++
+ SYSV bool HasStage(s32 layout) {
+     return Ours(layout) || Game<SYSV bool(s32)>(kHasStage)(layout);
+ }
+ 
+ } // namespace
+ 
++size_t PauseRows(u32 page) {
++    return PausePage(page).size();
++}
++
++std::string PauseRowWords(u32 page, size_t at, bool changing) {
++    const auto& rows = PausePage(page);
++    if (at >= rows.size()) return "";
++    const Row& row = *rows[at].row;
++    const std::string words = std::string(rows[at].label) + ": " + row.values[Chosen(row)].shown;
++    return changing ? "< " + words + " >" : words;
++}
++
++bool PauseRowHasChoices(u32 page, size_t at) {
++    const auto& rows = PausePage(page);
++    return at < rows.size() && rows[at].row->kind != Row::Toggle && Enabled(*rows[at].row);
++}
++
++void ChangePauseRow(u32 page, size_t at, int step) {
++    const auto& rows = PausePage(page);
++    if (at < rows.size()) Change(*rows[at].row, step, rows[at].row->kind != Row::Slider);
++}
++
+ bool InSettingsMenus() {
+     const s32 layout = Layout();
+     return layout == kMainMenu || Ours(layout);
+diff --git a/src/rb4native/host/settings_page.h b/src/rb4native/host/settings_page.h
+index 5f296665..ddca883b 100644
+--- a/src/rb4native/host/settings_page.h
++++ b/src/rb4native/host/settings_page.h
+@@ -5,9 +5,21 @@
+ 
+ #pragma once
+ 
++#include <string>
++
++#include "common/types.h"
++
+ namespace rb4 {
+ 
+ bool InSettingsMenus();  // the main menu or one of our pages is on the screen
+ void PatchSettingsPage();
+ 
++// The Start menu's pages of "Graphics" (start_menu.cpp): 0 the picture, 1 its quality, 2 the ray tracing, which has no
++// rows when it is off. Only what is changed without a restart, at once and in rb4_options.toml.
++constexpr u32 kPausePages = 3;
++size_t PauseRows(u32 page);
++std::string PauseRowWords(u32 page, size_t row, bool changing = false);
++bool PauseRowHasChoices(u32 page, size_t row);  // more than on and off
++void ChangePauseRow(u32 page, size_t row, int step);
++
+ } // namespace rb4
+diff --git a/src/rb4native/host/start_menu.cpp b/src/rb4native/host/start_menu.cpp
+index 91006d73..fbd5e22c 100644
+--- a/src/rb4native/host/start_menu.cpp
++++ b/src/rb4native/host/start_menu.cpp
+@@ -26,6 +26,7 @@
+ #include "rb4native/host/online_show.h"
+ #include "rb4native/host/play_options.h"
+ #include "rb4native/host/redirect.h"
++#include "rb4native/host/settings_page.h"
+ #include "rb4native/host/stage.h"
+ #include "rb4native/host/sysv.h"
+ #include "rb4native/host/visuals.h"
+@@ -413,6 +414,68 @@ SYSV Node* StageMove(Node* result, Array* command) {
+     return result;
+ }
+ 
++// ---- The Graphics pages ----
++// The main menu's settings that need no restart (settings_page.h), page 0 to 2. {rb4pc_graphics_has 0 4}: whether that
++// page has a row 4. {rb4pc_graphics 0 4}: its words. {rb4pc_graphics_new}, {rb4pc_graphics_open words list 0} and
++// {rb4pc_graphics_move 1 list}: as the stage's above, but one that is only on or off is changed as it is chosen.
++constexpr s32 kGraphicsState = 98;  // the first page's
++u32 g_graphics_page = 0;
++size_t g_graphics_row = 0;
++bool g_new_graphics = true;
++
++s32 Number(Array* command, s32 at) {
++    return command->size > at && command->nodes[at].type == kInt ? command->nodes[at].integer : 0;
++}
++
++// All of them: one can change what another says.
++void ShowGraphics(Array* command, bool changing) {
++    for (size_t row = 0; row < PauseRows(g_graphics_page); ++row) {
++        SetRow(command, row, Words(PauseRowWords(g_graphics_page, row, changing && row == g_graphics_row).c_str()));
++    }
++}
++
++SYSV Node* GraphicsNew(Node* result, Array*) {
++    *result = {.integer = std::exchange(g_new_graphics, true), .type = kInt};
++    return result;
++}
++
++SYSV Node* GraphicsHas(Node* result, Array* command) {
++    *result = {.integer = size_t(Number(command, 2)) < PauseRows(u32(Number(command, 1))), .type = kInt};
++    return result;
++}
++
++SYSV Node* Graphics(Node* result, Array* command) {
++    *result = Words(PauseRowWords(u32(Number(command, 1)), size_t(Number(command, 2))).c_str());
++    return result;
++}
++
++SYSV Node* GraphicsOpen(Node* result, Array* command) {
++    const std::string words = RowWords(command);
++    *result = {.integer = 0, .type = kInt};
++    g_graphics_page = u32(std::clamp(Number(command, 3), 0, s32(kPausePages) - 1));
++    for (size_t row = 0; row < PauseRows(g_graphics_page); ++row) {
++        if (words != PauseRowWords(g_graphics_page, row)) continue;
++        g_graphics_row = row;
++        result->integer = PauseRowHasChoices(g_graphics_page, row);
++        if (!result->integer) ChangePauseRow(g_graphics_page, row, 1);
++        ShowGraphics(command, result->integer != 0);
++        break;
++    }
++    return result;
++}
++
++SYSV Node* GraphicsMove(Node* result, Array* command) {
++    const s32 step = Number(command, 1);
++    if (step == 0) {
++        g_new_graphics = false;
++    } else {
++        ChangePauseRow(g_graphics_page, g_graphics_row, step);
++    }
++    ShowGraphics(command, step != 0);
++    *result = {.integer = kGraphicsState + s32(g_graphics_page), .type = kInt};
++    return result;
++}
++
+ // {rb4pc_performance}: Performance Mode, as its row's words. {rb4pc_performance 1 list 4}: the other way first, and the
+ // list's row 4 says so. On, the game plays for everyone; off, for whom it did before.
+ SYSV Node* Performance(Node* result, Array* command) {
+@@ -452,6 +515,11 @@ SYSV void RegisterFunctions(const char* name, void* function) {
+     reg(MakeSymbol("rb4pc_lyrics_color"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&LyricsColor)));
+     reg(MakeSymbol("rb4pc_online_show"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&OnlineShow)));
+     reg(MakeSymbol("rb4pc_performance"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&Performance)));
++    reg(MakeSymbol("rb4pc_graphics"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&Graphics)));
++    reg(MakeSymbol("rb4pc_graphics_new"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&GraphicsNew)));
++    reg(MakeSymbol("rb4pc_graphics_has"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&GraphicsHas)));
++    reg(MakeSymbol("rb4pc_graphics_open"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&GraphicsOpen)));
++    reg(MakeSymbol("rb4pc_graphics_move"), reinterpret_cast<void*>(static_cast<ScriptFunction*>(&GraphicsMove)));
+ }
+ 
+ SYSV u64 AddRows(void* list) {
+-- 
+2.43.0
+

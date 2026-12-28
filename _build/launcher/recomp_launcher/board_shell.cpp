@@ -408,7 +408,8 @@ void App::ConfirmWindow(ImVec2 size) {
     constexpr Type kTitle{Font::kTitle, 36, -0.02f};
     constexpr Type kText{Font::kUiRegular, 20};
     const float padding = Px(53.0f);
-    const float inner = Px(800.0f) - padding * 2.0f;
+    const float card_width = Px(confirm_.other.empty() ? 800.0f : 1000.0f);
+    const float inner = card_width - padding * 2.0f;
     const float title_height = DrawParagraph(kTitle, ImVec2(0, 0), inner, 1.2f, 0, confirm_.title, false);
     const float text_height =
         confirm_.text.empty() ? 0.0f : DrawParagraph(kText, ImVec2(0, 0), inner, 1.5f, 0, confirm_.text, false);
@@ -416,8 +417,8 @@ void App::ConfirmWindow(ImVec2 size) {
     const float height = Px(49.0f + 72.0f + 26.0f) + title_height + (text_height > 0.0f ? Px(14.0f) + text_height : 0.0f) +
                          buttons_height;
     const ImVec2 middle = window.GetCenter();
-    ImRect card(Snap(ImVec2(middle.x - Px(400.0f), middle.y - height * 0.5f)),
-                Snap(ImVec2(middle.x + Px(400.0f), middle.y + height * 0.5f)));
+    ImRect card(Snap(ImVec2(middle.x - card_width * 0.5f, middle.y - height * 0.5f)),
+                Snap(ImVec2(middle.x + card_width * 0.5f, middle.y + height * 0.5f)));
     DrawShadow(card, 28.0f, 40.0f, 120.0f, Hex(0x000000, 179));
     // Not the design's #0B0B0C: over the picture that gives #0D0B0C, which something outside the launcher turns black on
     // some PCs (palette.h, kGhostFill).
@@ -464,12 +465,17 @@ void App::ConfirmWindow(ImVec2 size) {
     const std::string cancel_label = confirm_.cancel_label.empty() ? std::string(t_.cancel) : confirm_.cancel_label;
     const float cancel_width = with_cancel ? PillWidth(cancel_spec, cancel_label) + Px(18.0f) : 0.0f;
     const float accept_width = PillWidth(accept_spec, confirm_.action);
-    const float x = middle.x - (cancel_width + accept_width) * 0.5f;
+    PillSpec other_spec = cancel_spec;
+    other_spec.has_key = false;
+    const float other_width = confirm_.other.empty() ? 0.0f : PillWidth(other_spec, confirm_.other) + Px(18.0f);
+    const float x = middle.x - (cancel_width + other_width + accept_width) * 0.5f;
     bool cancel = with_cancel && PillButton("##confirm_cancel", ImVec2(x, y), cancel_spec, cancel_label).pressed;
+    bool other = other_width > 0.0f &&
+                 PillButton("##confirm_other", ImVec2(x + cancel_width, y), other_spec, confirm_.other).pressed;
     if (first && with_cancel) {
       ImGui::SetKeyboardFocusHere();
     }
-    bool accept = PillButton("##confirm_action", ImVec2(x + cancel_width, y), accept_spec, confirm_.action).pressed;
+    bool accept = PillButton("##confirm_action", ImVec2(x + cancel_width + other_width, y), accept_spec, confirm_.action).pressed;
     if (first && !with_cancel) {
       ImGui::SetItemDefaultFocus();
     }
@@ -485,10 +491,10 @@ void App::ConfirmWindow(ImVec2 size) {
           ImGui::GetIO().MousePos.y < window.Max.y - Px(80.0f)))) {
       cancel = true;
     }
-    if (first) accept = cancel = false;
+    if (first) accept = cancel = other = false;
     confirm_.opened = true;
-    if (accept || cancel) {
-      std::function<void()> action = accept ? std::move(confirm_.accept) : std::move(confirm_.decline);
+    if (accept || cancel || other) {
+      std::function<void()> action = std::move(accept ? confirm_.accept : other ? confirm_.other_accept : confirm_.decline);
       confirm_ = ConfirmDialog{};
       ImGui::CloseCurrentPopup();
       if (action) action();

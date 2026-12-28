@@ -22,6 +22,9 @@ constexpr auto kAnswerTime = seconds{5};
 constexpr auto kVoteTime = seconds{20};
 constexpr auto kLastLook = milliseconds{1200}; // at the votes, once all are there
 constexpr auto kLoadTime = seconds{60};
+// The games' own vote screen shows which song won before the next one starts: longer when it runs through several.
+constexpr auto kReveal = milliseconds{3500};
+constexpr auto kRevealOfSeveral = seconds{8};
 static_assert(kAskFor <= kMaxShowSongs);
 
 // Whether a song with these parts has one for the player of every slot.
@@ -185,6 +188,16 @@ void Room::SendVote(uint32_t winner) {
         message.push_back(static_cast<uint32_t>(votes));
     }
     SendNumbers("RB4PC_ShowVoting", message);
+    // Whose votes they are, for the games' own vote screen: the player's place in the band and the option. A message of
+    // its own: a game that does not know it passes over it.
+    ShowNumbers voters{show_vote};
+    for (const MemberEntry* member : Band()) {
+        if (member->show_vote) {
+            voters.push_back(PlayerOf(*member)->slot);
+            voters.push_back(static_cast<uint32_t>(*member->show_vote));
+        }
+    }
+    SendNumbers("RB4PC_ShowVoters", voters);
 }
 
 // The one with the most votes, or one of those; without a vote, any.
@@ -205,12 +218,21 @@ void Room::EndVote() {
     const size_t winner = first[random() % first.size()];
     const Show::Option& option = show.options[winner];
     show.past.push_back(option.song);
-    show.step = Show::Step::Loading;
-    show.until = Clock::now() + kLoadTime;
+    show.step = Show::Step::Revealing;
+    show.winner = winner;
+    show.until = Clock::now() + (votes.size() - std::count(votes.begin(), votes.end(), 0) > 1
+                                     ? milliseconds{kRevealOfSeveral}
+                                     : kReveal);
     SendVote(static_cast<uint32_t>(winner));
     Emit("show_song", session,
          "\"song\":" + JsonString(LogSafe(option.name)) + Number("id", option.song) + Number("votes", most) +
              Number("place", show.played + 1) + Number("of", show.songs));
+}
+
+void Room::LoadShowSong() {
+    const Show::Option& option = show.options[show.winner];
+    show.step = Show::Step::Loading;
+    show.until = Clock::now() + kLoadTime;
     setlist = {{option.name, option.song, members.front().join.account}};
     NewSetlist(); // each game loads it, and Proceed goes on
 }
@@ -241,6 +263,10 @@ void Room::PollShow() {
         } else if (show.until - now > kLastLook && all([](const auto* m) { return m->show_vote.has_value(); })) {
             show.until = now + kLastLook;
             SendVote(kUnset);
+        }
+    } else if (show.step == Show::Step::Revealing) {
+        if (now >= show.until) {
+            LoadShowSong();
         }
     } else if (now >= show.until) { // somebody's game does not load it
         setlist.clear();

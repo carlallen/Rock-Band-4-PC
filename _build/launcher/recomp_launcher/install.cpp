@@ -7,6 +7,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <intrin.h>
 #include <shellapi.h>
 #else
 #include <strings.h>
@@ -15,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -24,9 +26,11 @@
 #include <map>
 #include <memory>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "game.h"
+#include "launcher_log.h"
 
 namespace launcher {
 namespace {
@@ -78,6 +82,37 @@ std::filesystem::path FromUtf8(const std::string& path) {
 }
 
 #ifdef _WIN32
+// Why the game's executable ended without a word: it did not start here at all, as far as can be told, and what helps.
+struct Silence {
+  std::string error, advice;
+};
+Silence WhySilent(DWORD exit_code) {
+  constexpr DWORD kNoLibrary = 0xC0000135, kNoFunction = 0xC0000139, kNoInstruction = 0xC000001D;
+  const std::string name = game::kRecompExecutable;
+  char code[16];
+  std::snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(exit_code));
+  // The newest function of Windows that it is linked to (shadPS4's memory): Windows starts no program that needs one it
+  // does not have.
+  const HMODULE memory = LoadLibraryExW(L"api-ms-win-core-memory-l1-1-7.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!memory || !GetProcAddress(memory, "CreateFileMapping2")) {
+    return {name + " did not start: this version of Windows is too old.",
+            "Update Windows to Windows 10 22H2 or Windows 11, then try again."};
+  }
+  int cpu[4] = {};
+  __cpuid(cpu, 0);
+  if (cpu[0] >= 7) __cpuidex(cpu, 7, 0);
+  else cpu[1] = 0;
+  if (exit_code == kNoInstruction || !(cpu[1] & (1 << 5))) {
+    return {name + " did not start: this PC's processor is too old.",
+            "The game needs a processor with AVX2: Intel Core of the 4th generation, AMD Ryzen, or newer."};
+  }
+  if (exit_code == kNoLibrary || exit_code == kNoFunction) {
+    return {name + " did not start: a file it needs is missing (" + code + ").",
+            "Extract the whole download again, and check that your antivirus did not remove a file."};
+  }
+  return {name + " closed without saying why (" + code + ").", {}};
+}
+
 struct Handle {
   HANDLE h = INVALID_HANDLE_VALUE;
   ~Handle() {
@@ -500,6 +535,8 @@ void Extraction::RunPackage(const std::filesystem::path& package, const std::fil
     const DWORD error = GetLastError();
     CloseHandle(read_end);
     CloseHandle(write_end);
+    Log("install: %s could not be started: %s (%lu)", game::kRecompExecutable, SystemMessage(error).c_str(),
+        static_cast<unsigned long>(error));
     Fail(Utf8(executable.wstring()), error);
     return;
   }
@@ -624,6 +661,15 @@ void Extraction::RunPackage(const std::filesystem::path& package, const std::fil
                       : error_kind == "open"         ? "The package could not be read (damaged or incomplete?)."
                                                      : "The game executable could not extract the package.";
 #endif
+#ifdef _WIN32
+    if (error_kind.empty()) {
+      Silence why = WhySilent(exit_code);
+      progress_.error = std::move(why.error);
+      progress_.advice = std::move(why.advice);
+    }
+#endif
+    Log("install: stopped (exit code 0x%08lX, %s): %s %s", static_cast<unsigned long>(exit_code),
+        error_kind.empty() ? "nothing said" : error_kind.c_str(), progress_.error.c_str(), error_detail.c_str());
     return;
   }
   std::lock_guard lock(mutex_);

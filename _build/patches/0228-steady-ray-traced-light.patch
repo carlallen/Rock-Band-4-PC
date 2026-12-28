@@ -1,0 +1,119 @@
+From d2dfe7ae4cfbcf450458a94e756b5bf0e9e5ca02 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 16:47:07 -0500
+Subject: [PATCH] rb4 ray tracing: shadows, light and open space that stay calm
+ on bumpy surfaces (Xyberlix, #33)
+
+---
+ .../host_shaders/rb4_rt_resolve.comp          | 54 +++++++++++++++----
+ 1 file changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/src/video_core/host_shaders/rb4_rt_resolve.comp b/src/video_core/host_shaders/rb4_rt_resolve.comp
+index c2d7467d..770c3833 100644
+--- a/src/video_core/host_shaders/rb4_rt_resolve.comp
++++ b/src/video_core/host_shaders/rb4_rt_resolve.comp
+@@ -85,11 +85,37 @@ void main() {
+     if (depth > 0.0) {
+         const vec3 normal = NormalOf(ray.z), place = PlaceOf(q, vec2(size), depth);
+ 
++        // The surface itself, without its bumps: from the nearer in depth of the places to each side.
++        vec3 flat_normal = normal;
++        {
++            vec3 along[2];
++            bool has = true;
++            for (int axis = 0; axis < 2; ++axis) {
++                float nearest = 1e9;
++                for (int side = -1; side < 2; side += 2) {
++                    const ivec2 at = q + side * ivec2(1 - axis, axis);
++                    if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size))) {
++                        continue;
++                    }
++                    const float there = uintBitsToFloat(texelFetch(rays, at, 0).w);
++                    if (there > 0.0 && abs(there - depth) < nearest) {
++                        nearest = abs(there - depth);
++                        along[axis] = float(side) * (PlaceOf(at, vec2(size), there) - place);
++                    }
++                }
++                has = has && nearest < 0.1 * depth;
++            }
++            if (has) {
++                const vec3 n = normalize(cross(along[0], along[1]));
++                flat_normal = dot(n, place) > 0.0 ? -n : n;
++            }
++        }
++
+         // The 5x5 rays around it on its surface. The outer ones count half: the pattern of 4x4 (rb4_rt_light.comp) then
+         // counts each of its 16 points alike.
+         uvec2 bits[25];
+         float weights[25];
+-        float sum = 0.0, near_sum = 0.0;
++        float sum = 0.0, near_sum = 0.0, alike_sum = 0.0;
+         vec3 mean = vec3(0.0);
+         vec3 calm = vec3(0.0); // with less of the brightest
+         float mean2 = 0.0, open = 0.0, calm_sum = 0.0;
+@@ -106,14 +132,20 @@ void main() {
+                 continue;
+             }
+             const float turned = dot(NormalOf(other.z), normal);
+-            const float away = abs(dot(PlaceOf(at, vec2(size), uintBitsToFloat(other.w)) - place, normal));
+-            if (off != ivec2(0) && (turned < 0.8 || away > thick)) {
++            const float away = abs(dot(PlaceOf(at, vec2(size), uintBitsToFloat(other.w)) - place, flat_normal));
++            if (off != ivec2(0) && (turned < 0.3 || away > thick)) {
+                 continue;
+             }
++            const bool alike = off == ivec2(0) || turned >= 0.8;
+             const float weight = (abs(off.x) == 2 ? 0.5 : 1.0) * (abs(off.y) == 2 ? 0.5 : 1.0);
+             bits[i] = other.xy;
+             weights[i] = weight;
+             sum += weight;
++            near_sum += all(lessThanEqual(abs(off), ivec2(1))) ? 1.0 / float(1 << (abs(off.x) + abs(off.y))) : 0.0;
++            if (!alike) { // its shadow is this one's, its light is not
++                continue;
++            }
++            alike_sum += weight;
+             open += weight * unpackUnorm4x8(other.z).w;
+             const vec3 from = texelFetch(bounce, at, 0).rgb;
+             const float dim = weight / (1.0 + 0.5 * Brightness(from));
+@@ -121,11 +153,10 @@ void main() {
+             calm += dim * from;
+             calm_sum += dim;
+             mean2 += weight * Brightness(from) * Brightness(from);
+-            near_sum += all(lessThanEqual(abs(off), ivec2(1))) ? 1.0 / float(1 << (abs(off.x) + abs(off.y))) : 0.0;
+         }
+-        mean /= sum;
+-        open /= sum;
+-        const float spread = sqrt(max(0.0, mean2 / sum - Brightness(mean) * Brightness(mean)));
++        mean /= alike_sum;
++        open /= alike_sum;
++        const float spread = sqrt(max(0.0, mean2 / alike_sum - Brightness(mean) * Brightness(mean)));
+ 
+         // Where it was in the last frame: the four around there that were of this surface.
+         ivec2 old[4];
+@@ -144,9 +175,11 @@ void main() {
+                     continue;
+                 }
+                 const uvec4 was_there = texelFetch(old_rays, old[i], 0);
++                // Much may be turned: on bricks each frame's shift of the camera (temporal.h) finds other bumps in the
++                // same pixel, and to begin anew for them was a flicker, of the shadows' edges the most.
+                 const vec2 turned = abs(unpackUnorm4x8(was_there.z).xy - unpackUnorm4x8(ray.z).xy);
+                 if (was_there.w != 0 && abs(uintBitsToFloat(was_there.w) * old_far - w) < 0.02 * w + 0.01 &&
+-                    max(turned.x, turned.y) < 0.12) {
++                    max(turned.x, turned.y) < 0.6) {
+                     shares[i] = here;
+                     share += here;
+                 }
+@@ -215,7 +248,10 @@ void main() {
+                     }
+                 }
+                 // What moved has another shadow now: no further from what is around than its few rays can tell.
+-                const float sure = 2.5 * sqrt(around * (1.0 - around) / clamp(sum, 1.0, 16.0)) + 0.04;
++                // (Rays that all say the same are not as sure as they look: one more of each is counted.)
++                const float rays_around = clamp(sum, 1.0, 16.0);
++                const float likely = (around * rays_around + 1.0) / (rays_around + 2.0);
++                const float sure = sqrt(likely * (1.0 - likely) / rays_around) + 0.04;
+                 kept = clamp(kept, around - sure, around + sure);
+                 value = mix(kept, mix(near, around, few), 1.0 / frames);
+             }
+-- 
+2.43.0
+

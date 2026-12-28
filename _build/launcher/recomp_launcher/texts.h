@@ -1031,6 +1031,12 @@ struct Texts {
   const char* clone_hero_no_folders = "No folders in your Clone Hero folder yet.";
   const char* clone_hero_stopped = " Stopped: %d left.";  // after clone_hero_ready
   const char* clone_hero_continue = "Continue";
+  const char* clone_hero_keep_title = "Keep your other Clone Hero songs?";
+  const char* clone_hero_keep_text =
+      "Songs in the game that are not from the folder you chose: %d. Keep them, or remove them from the game? Kept songs "
+      "stay each time the launcher starts.\n\nYour own Clone Hero files are not moved or deleted.";
+  const char* clone_hero_keep = "Keep and change";
+  const char* clone_hero_remove = "Remove and change";
   const char* convert_songs = "Songs to convert";
   const char* convert_songs_one = "1 song";
   const char* convert_songs_count = "%d songs";

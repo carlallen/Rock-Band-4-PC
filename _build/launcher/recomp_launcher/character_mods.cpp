@@ -2400,17 +2400,20 @@ constexpr const char* kNoteColorsPage = R"(
 constexpr const char* kVisualsPage = R"(
 (93
   (view {$this get_auto_list_view})
-  (enter {$this setup_confirm_actions 'Visuals' (HUD Track Stage {rb4pc_menu_logo} {rb4pc_lyrics_color} overshell_return)})
+  (enter
+    {$this setup_confirm_actions 'Visuals'
+      (HUD Track Stage Graphics {rb4pc_menu_logo} {rb4pc_lyrics_color} overshell_return)})
   (SELECT_MSG
     {local $list_data {($objId UIListCom) get_data_in_column token}}
     {switch $list_data
       (HUD {$this show_state 88})
       (Track {$this show_state 91})
       (Stage {$this show_state 94})
+      (Graphics {$this show_state 97})
       (('Lyrics Color: Orange' 'Lyrics Color: Yellow' 'Lyrics Color: Green' 'Lyrics Color: Cyan' 'Lyrics Color: Blue'
-        'Lyrics Color: Purple' 'Lyrics Color: Pink' 'Lyrics Color: Red') {rb4pc_lyrics_color 1 {$this get_ui_list} 4})
+        'Lyrics Color: Purple' 'Lyrics Color: Pink' 'Lyrics Color: Red') {rb4pc_lyrics_color 1 {$this get_ui_list} 5})
       (overshell_return {$this show_state 84})
-      {rb4pc_menu_logo 1 {$this get_ui_list} 3}}
+      {rb4pc_menu_logo 1 {$this get_ui_list} 4}}
     {$this trigger_select_effects})
   (on_cancel {$this show_state 84} {$this trigger_cancel_effects})
   (on_start ($user) {$this leave_options} {$this trigger_start_effects})))";
@@ -2445,6 +2448,60 @@ constexpr const char* kStageChoicePage = R"(
       (kAction_Down {rb4pc_stage_move 1 {$this get_ui_list}} {$this trigger_widget_scroll_effects})
       (kAction_Confirm {$this show_state {rb4pc_stage_move 0 {$this get_ui_list}}} {$this trigger_select_effects})
       (kAction_Cancel {$this show_state {rb4pc_stage_move 0 {$this get_ui_list}}} {$this trigger_select_effects})})))";
+// The main menu's graphics settings that need no restart (start_menu.cpp, "The Graphics pages"). Which rows there are is
+// RB4.exe's to say: its three pages are made by GraphicsPage. A row with more than on and off is changed in the state 101.
+constexpr const char* kGraphicsPage = R"(
+(97
+  (view {$this get_auto_list_view})
+  (enter
+    {if_else {rb4pc_graphics_has 2 0}
+      {$this setup_confirm_actions 'Graphics' (Picture Quality 'Ray Tracing' overshell_return)}
+      {$this setup_confirm_actions 'Graphics' (Picture Quality overshell_return)}})
+  (SELECT_MSG
+    {local $list_data {($objId UIListCom) get_data_in_column token}}
+    {switch $list_data
+      (Picture {$this show_state 98})
+      (Quality {$this show_state 99})
+      ('Ray Tracing' {$this show_state 100})
+      (overshell_return {$this show_state 93})}
+    {$this trigger_select_effects})
+  (on_cancel {$this show_state 93} {$this trigger_cancel_effects})
+  (on_start ($user) {$this leave_options} {$this trigger_start_effects})))";
+constexpr const char* kGraphicsChoicePage = R"(
+(101
+  (view {$this get_auto_list_view})
+  (allows_uilist_scrolling FALSE)
+  (allows_uilist_selection FALSE)
+  (UI_BUTTON_DOWN_MSG
+    {switch $action
+      (kAction_Left {rb4pc_graphics_move -1 {$this get_ui_list}} {$this trigger_widget_scroll_effects})
+      (kAction_Up {rb4pc_graphics_move -1 {$this get_ui_list}} {$this trigger_widget_scroll_effects})
+      (kAction_Right {rb4pc_graphics_move 1 {$this get_ui_list}} {$this trigger_widget_scroll_effects})
+      (kAction_Down {rb4pc_graphics_move 1 {$this get_ui_list}} {$this trigger_widget_scroll_effects})
+      (kAction_Confirm {$this show_state {rb4pc_graphics_move 0 {$this get_ui_list}}} {$this trigger_select_effects})
+      (kAction_Cancel {$this show_state {rb4pc_graphics_move 0 {$this get_ui_list}}} {$this trigger_select_effects})})))";
+std::string GraphicsPage(int page, const std::string& title) {
+  // As many rows as RB4.exe has for it, up to the 6 there is room for above Return.
+  const std::string number = std::to_string(page);
+  std::string rows, enter;
+  for (int row = 0; row < 6; ++row) {
+    const std::string at = number + " " + std::to_string(row) + "}";
+    rows += "{rb4pc_graphics " + at + " ";
+    const std::string list = "{$this setup_confirm_actions '" + title + "' (" + rows + "overshell_return)}";
+    enter = row == 0 ? list : "{if_else {rb4pc_graphics_has " + at + " " + list + " " + enter + "}";
+  }
+  return "(" + std::to_string(98 + page) + R"(
+  (view {$this get_auto_list_view})
+  (enter {if {rb4pc_graphics_new} )" + enter + R"(})
+  (SELECT_MSG
+    {local $list_data {($objId UIListCom) get_data_in_column token}}
+    {switch $list_data
+      (overshell_return {$this show_state 97})
+      {if {rb4pc_graphics_open $list_data {$this get_ui_list} )" + number + R"(} {$this show_state 101}}}
+    {$this trigger_select_effects})
+  (on_cancel {$this show_state 97} {$this trigger_cancel_effects})
+  (on_start ($user) {$this leave_options} {$this trigger_start_effects})))";
+}
 // The way to it from the Start menu's list and a paused song's: the row asked for before the game makes its list, and
 // what it opens.
 constexpr const char* kStartMenuRow = "{rb4pc_menu_row}";
@@ -2480,8 +2537,14 @@ bool AddStartMenuPage(Bytes& file) {
   choices->nodes.push_back(ParseScript(choice)[0]);
   song_choices->nodes.push_back(ParseScript(song_choice)[0]);
   for (const char* page : {kStartMenuPage, kSongSpeedPage, kGameplayPage, kMoreGameplayPage, kSoundPage, kHudPage, kHudPiecePage, kHudMovePage,
-                           kTrackPage, kNoteColorsPage, kVisualsPage, kStagePage, kStageChoicePage})
+                           kTrackPage, kNoteColorsPage, kVisualsPage, kStagePage, kStageChoicePage, kGraphicsPage, kGraphicsChoicePage})
     root.nodes.push_back(ParseScript(page)[0]);
+  const char* const titles[] = {"Picture", "Quality", "Ray Tracing"};
+  for (int i = 0; i < 3; ++i) {
+    const std::string page = GraphicsPage(i, titles[i]);
+    const char* text = page.c_str();
+    root.nodes.push_back(ParseScript(text)[0]);
+  }
   file.assign(1, 1);
   WriteScriptArray(file, root);
   return true;
@@ -2870,7 +2933,7 @@ void ReadState(const fs::path& folder, Character& c) {
 
 // What the built files hold beyond the characters (ScreenFixes): a new one rebuilds them once.
 constexpr const char* kStampFile = "rb4_mods.txt";
-constexpr const char* kFilesVersion = "screen fixes 19";
+constexpr const char* kFilesVersion = "screen fixes 20, graphics while playing";
 std::string FilesStamp(bool song_title, ButtonArt buttons) {
   return std::string(kFilesVersion) + (song_title ? ", song title" : "") +
          (buttons == ButtonArt::kColours ? ", buttons without letters" : buttons == ButtonArt::kSteamDeck ? ", Steam Deck buttons" : buttons == ButtonArt::kSwitch ? ", Switch buttons" : "");

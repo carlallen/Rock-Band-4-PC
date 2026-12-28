@@ -1,0 +1,905 @@
+From b857697bae4adb78a2376af2d4acb6c7977b5a12 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:52:17 -0500
+Subject: [PATCH] rb4native: the game's own vote screen in an online show, a
+ choice of menu music, kits that swap pads and cymbals
+
+---
+ CMakeLists.txt                     |   3 +
+ src/input/instrument_report.cpp    |  10 +
+ src/input/instrument_report.h      |   4 +
+ src/input/instruments.cpp          |  66 +++++++
+ src/rb4/launcher_mode.cpp          |   4 +
+ src/rb4native/host/menu_music.h    |  70 +++++++
+ src/rb4native/host/online_show.cpp |  66 ++++++-
+ src/rb4native/host/runtime.cpp     |  47 +++--
+ src/rb4native/host/vote_scene.cpp  | 308 +++++++++++++++++++++++++++++
+ src/rb4native/host/vote_scene.h    |  35 ++++
+ 10 files changed, 593 insertions(+), 20 deletions(-)
+ create mode 100644 src/rb4native/host/menu_music.h
+ create mode 100644 src/rb4native/host/vote_scene.cpp
+ create mode 100644 src/rb4native/host/vote_scene.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 31f7c170..ae1f55a0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1242,8 +1242,11 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/game_font.h
+     src/rb4native/host/lyrics.cpp
+     src/rb4native/host/lyrics_text.h
++    src/rb4native/host/menu_music.h
+     src/rb4native/host/online_show.cpp
+     src/rb4native/host/online_show.h
++    src/rb4native/host/vote_scene.cpp
++    src/rb4native/host/vote_scene.h
+     src/rb4native/host/play_options.cpp
+     src/rb4native/host/play_options.h
+     src/rb4native/host/quit_prompt.cpp
+diff --git a/src/input/instrument_report.cpp b/src/input/instrument_report.cpp
+index 902d713e..827e5099 100644
+--- a/src/input/instrument_report.cpp
++++ b/src/input/instrument_report.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <utility>
+ 
+ #include "core/libraries/pad/pad.h"
+ #include "input/instrument_report.h"
+@@ -34,9 +35,18 @@ static constexpr u8 Lane(DrumLane lane) {
+     return 1 << lane;
+ }
+ 
++static std::atomic<bool> g_swapped_cymbals{false};
++
++void SetSwappedCymbals(bool swapped) {
++    g_swapped_cymbals = swapped;
++}
++
+ // Follows the PlasticBand reference for deciphering pads and cymbals.
+ u8 DecodeFourLaneHits(FourLaneFlags flags, bool& has_flags) {
+     u8 hits = 0;
++    if (g_swapped_cymbals) {
++        std::swap(flags.pad, flags.cymbal);
++    }
+     if (flags.pad || flags.cymbal) {
+         has_flags = true;
+     }
+diff --git a/src/input/instrument_report.h b/src/input/instrument_report.h
+index 7e440539..078a55ae 100644
+--- a/src/input/instrument_report.h
++++ b/src/input/instrument_report.h
+@@ -74,6 +74,10 @@ struct FourLaneFlags {
+ // cymbal flags, which Rock Band 1 kits never do.
+ u8 DecodeFourLaneHits(FourLaneFlags flags, bool& has_flags);
+ 
++// For kits that say cymbal for a pad and pad for a cymbal, as some Xbox 360 MIDI Pro Adapters do. Kicks and menu buttons
++// stay as they are.
++void SetSwappedCymbals(bool swapped);
++
+ // The drum state of four lane hits from kits that report one velocity per color, where a cymbal
+ // hit together with the pad of its color reports its velocity in the red one.
+ DrumState FourLaneDrums(u8 hits, u8 red, u8 yellow, u8 blue, u8 green);
+diff --git a/src/input/instruments.cpp b/src/input/instruments.cpp
+index 0355b1c3..c7a26b34 100644
+--- a/src/input/instruments.cpp
++++ b/src/input/instruments.cpp
+@@ -4,7 +4,9 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstdlib>
++#include <mutex>
+ #include <optional>
++#include <string>
+ #include <string_view>
+ #include <utility>
+ 
+@@ -12,6 +14,7 @@
+ #include <SDL3/SDL_joystick.h>
+ 
+ #include "rb4/controller_remap.h"
++#include "rb4/native_hooks.h"
+ #include "common/singleton.h"
+ #include "core/emulator_settings.h"
+ #include "core/libraries/pad/pad.h"
+@@ -236,6 +239,66 @@ static void ApplyControllerGuitar(const ControllerState& controller, OrbisPadDat
+     EncodeNavigation(controller.GetNavigation(), data);
+ }
+ 
++// What a drum kit sends, each change of it (the first 200), into RB4.log: its own buttons, whatever the player's layout
++// makes of them, and what the game gets. For kits that report something else than theirs should.
++static void LogKit(s32 player, SDL_Gamepad* gamepad, const char* how, const OrbisPadData& data) {
++    const auto log = Rb4::Native::Get().log;
++    SDL_Joystick* const joystick = SDL_GetGamepadJoystick(gamepad);
++    if (!log || SDL_GetJoystickType(joystick) != SDL_JOYSTICK_TYPE_DRUM_KIT) {
++        return;
++    }
++    static int lines = 0;
++    static std::array<u32, 4> last{};
++    static std::array<SDL_JoystickID, 4> known{};
++    static std::mutex mutex;
++    std::scoped_lock lock{mutex};
++    const size_t slot = static_cast<size_t>(player - 1);
++    if (lines >= 200 || slot >= last.size()) {
++        return;
++    }
++    if (const SDL_JoystickID id = SDL_GetGamepadID(gamepad); known[slot] != id) {
++        known[slot] = id;
++        const char* name = SDL_GetGamepadName(gamepad);
++        log("drum kit: player %d: \"%s\" %04x:%04x, read as %s", player, name ? name : "", SDL_GetGamepadVendor(gamepad),
++            SDL_GetGamepadProduct(gamepad), how);
++    }
++    static constexpr std::pair<SDL_GamepadButton, const char*> Buttons[] = {
++        {SDL_GAMEPAD_BUTTON_SOUTH, "A"},           {SDL_GAMEPAD_BUTTON_EAST, "B"},
++        {SDL_GAMEPAD_BUTTON_WEST, "X"},            {SDL_GAMEPAD_BUTTON_NORTH, "Y"},
++        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, "LB"},  {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, "RB"},
++        {SDL_GAMEPAD_BUTTON_LEFT_STICK, "LS"},     {SDL_GAMEPAD_BUTTON_RIGHT_STICK, "RS"},
++        {SDL_GAMEPAD_BUTTON_DPAD_UP, "up"},        {SDL_GAMEPAD_BUTTON_DPAD_DOWN, "down"},
++        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, "left"},    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, "right"},
++        {SDL_GAMEPAD_BUTTON_START, "start"},       {SDL_GAMEPAD_BUTTON_BACK, "back"},
++        {SDL_GAMEPAD_BUTTON_GUIDE, "guide"}};
++    u32 pressed = 0;
++    std::string names;
++    for (size_t i = 0; i < std::size(Buttons); ++i) {
++        if (SDL_GetGamepadButton(gamepad, Buttons[i].first)) {
++            pressed |= 1u << i;
++            names += std::string{names.empty() ? "" : "+"} + Buttons[i].second;
++        }
++    }
++    if (std::exchange(last[slot], pressed) == pressed || pressed == 0) {
++        return;
++    }
++    ++lines;
++    static constexpr const char* Lanes[] = {"red",           "blue",        "yellow",      "green",
++                                            "yellow cymbal", "blue cymbal", "green cymbal"};
++    std::string hits;
++    for (size_t lane = 0; lane < std::size(Lanes); ++lane) {
++        if (data.deviceUniqueData[lane] != 0) {
++            hits += std::string{hits.empty() ? "" : ", "} + Lanes[lane];
++        }
++    }
++    const u32 buttons = static_cast<u32>(data.buttons);
++    if (buttons & static_cast<u32>(Libraries::Pad::OrbisPadButtonDataOffset::L1 |
++                                   Libraries::Pad::OrbisPadButtonDataOffset::R1)) {
++        hits += hits.empty() ? "kick" : ", kick";
++    }
++    log("drum kit: player %d: %s: %s", player, names.c_str(), hits.empty() ? "no hit" : hits.c_str());
++}
++
+ // Xbox 360 Rock Band drums: pads on the face buttons with pad (right stick click) and cymbal
+ // (right bumper) flags, kicks on the left bumper and left stick click, and velocities on the
+ // sticks.
+@@ -343,6 +406,7 @@ void Apply(s32 player, SDL_Gamepad* gamepad, OrbisPadData& data) {
+     case OrbisPadDeviceClass::Drum:
+         // A layout of the player's own is for SDL's buttons.
+         if (!Rb4::Remap::HasLayout(gamepad) && HidInstrument::ApplyDrums(gamepad, data)) {
++            LogKit(player, gamepad, "its own report", data);
+             break;
+         }
+         if (device == GuitarHeroDrums) {
+@@ -350,6 +414,8 @@ void Apply(s32 player, SDL_Gamepad* gamepad, OrbisPadData& data) {
+         } else {
+             ApplyControllerRockBandDrums(player, controller, data);
+         }
++        LogKit(player, gamepad, Rb4::Remap::HasLayout(gamepad) ? "a controller with a layout of the player's" : "a controller",
++               data);
+         break;
+     default:
+         break;
+diff --git a/src/rb4/launcher_mode.cpp b/src/rb4/launcher_mode.cpp
+index f9e55cc0..e0fde6f3 100644
+--- a/src/rb4/launcher_mode.cpp
++++ b/src/rb4/launcher_mode.cpp
+@@ -615,6 +615,10 @@ void ApplyLauncherOptions() {
+                                text("gamepad_tilt_calibration"), text("gamepad_drum_song_binds"),
+                                text("gamepad_strum_song_binds"));
+     }
++    // Settings > General > Swap drum pads and cymbals.
++    if (const auto* swapped = get("rb4_swap_cymbals")) {
++        Input::InstrumentReport::SetSwappedCymbals(*swapped == "true");
++    }
+     // Settings > General > Guitar effects switch: the five positions of a Rock Band guitar's switch, in the
+     // game's order (its fx_switch: 4 is no effect), or the guitar's own.
+     if (const auto* effect = get("rb4_guitar_effects")) {
+diff --git a/src/rb4native/host/menu_music.h b/src/rb4native/host/menu_music.h
+new file mode 100644
+index 00000000..9d48a799
+--- /dev/null
++++ b/src/rb4native/host/menu_music.h
+@@ -0,0 +1,70 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The launcher's Settings > General > Menu music (rb4_menu_music). The menus play one track after another, which the
++// game asks FMOD Studio for by name each time one begins ("event:/Shell/nMusic/nmus_..."): another name is another
++// track. Update 2.21's music bank has the ones of the game at its launch that were left in it, and the bands' that came
++// with the Rivals expansion.
++
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <deque>
++#include <random>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace rb4 {
++
++class MenuMusic {
++public:
++    // `choice`: "original", "rivals", "all"; anything else leaves the game's own order.
++    explicit MenuMusic(std::string_view choice) {
++        if (choice == "original" || choice == "all") m_tracks.insert(m_tracks.end(), std::begin(kOriginal), std::end(kOriginal));
++        if (choice == "rivals" || choice == "all") m_tracks.insert(m_tracks.end(), std::begin(kRivals), std::end(kRivals));
++    }
++
++    bool Active() const { return !m_tracks.empty(); }
++
++    // The event to play for `path`: `path` itself when it is no menu track.
++    std::string For(std::string_view path, std::chrono::steady_clock::time_point now) {
++        if (!Active() || !path.starts_with(kFolder)) return std::string(path);
++        // Asked for twice for the same start: the same answer.
++        if (path == m_asked && now - m_asked_at < std::chrono::seconds(2)) return m_answer;
++        // None of the last ones again.
++        std::vector<const char*> left;
++        for (const char* track : m_tracks) {
++            if (std::find(m_last.begin(), m_last.end(), track) == m_last.end()) left.push_back(track);
++        }
++        const char* track = left[std::uniform_int_distribution<size_t>(0, left.size() - 1)(m_random)];
++        m_last.push_back(track);
++        if (m_last.size() > m_tracks.size() * 2 / 3) m_last.pop_front();
++        m_asked = path;
++        m_asked_at = now;
++        return m_answer = std::string(kFolder) + track;
++    }
++
++private:
++    static constexpr std::string_view kFolder = "event:/Shell/nMusic/nmus_";
++    static constexpr const char* kOriginal[] = {
++        "arthur_ska", "deadblack_tension_02", "fiver_01", "lightupthenight_novox_01", "lightupthenight_novox_02",
++        "me$you_01", "serpenteen_01", "sheriffofbrokenjaw_02", "thewaitinggame_01", "wasted_tension_01", "yeahdontyou_01"};
++    static constexpr const char* kRivals[] = {
++        "AnimalFlag_Sink", "BlameItOnWhitman_Some1Else", "DollySpartans_IHearTheDead", "DuckAndCover_TwoShots",
++        "DutchReBelle_RudeBoys", "GoddamnDraculas_Bethany", "Julie_Rhodes_HurryUpandWait", "Nemes_BlackStreak",
++        "Newfane_Recognize", "NoSmallChildren_Radio", "Orion_TimeForCrime", "RadioCompass_RunWithYou",
++        "RaviShavi_Masquerader", "RubyRoseFox_SkyDiver", "ShipsHaveSailed_LetsJustDance", "SkratchNSnyf_SOMP",
++        "TheWarning_Survive", "ToadAndTheStooligans_StevieSees", "whenParticlesDivide_ConstantDisaster_01",
++        "whenParticlesDivide_ConstantDisaster_02", "worshipper_BlackCorridor"};
++
++    std::vector<const char*> m_tracks;
++    std::deque<const char*> m_last;
++    std::mt19937 m_random{std::random_device{}()};
++    std::string m_asked, m_answer;
++    std::chrono::steady_clock::time_point m_asked_at{};
++};
++
++} // namespace rb4
+diff --git a/src/rb4native/host/online_show.cpp b/src/rb4native/host/online_show.cpp
+index d8514247..a4245e00 100644
+--- a/src/rb4native/host/online_show.cpp
++++ b/src/rb4native/host/online_show.cpp
+@@ -3,8 +3,9 @@
+ 
+ // Play a Show online: several songs, each voted for by the band. The game knows shows only without a session, so our
+ // server runs it (online/somp/src/show.cpp): it takes the band to the song library, asks every game which of some songs
+-// it has notes for, and offers four. Here the vote is shown over the library and the player's button is their vote; the
+-// pads do nothing else meanwhile. The song that won then starts as any other online song.
++// it has notes for, and offers four. Here the vote is shown over the library, on the game's own screen (vote_scene.cpp) or,
++// where that does not open, one of ours, and the player's button is their vote; the pads do nothing else meanwhile. The
++// song that won then starts as any other online song.
+ //
+ //   9879a0   the client's registering of the messages it takes from its server: ours after it
+ //   d2e1c0   the session's, each frame of the game: what we send goes from here
+@@ -12,6 +13,7 @@
+ //            +0x3ad its short name
+ 
+ #include <algorithm>
++#include <array>
+ #include <cfloat>
+ #include <chrono>
+ #include <iterator>
+@@ -30,6 +32,7 @@
+ #include "rb4native/host/log.h"
+ #include "rb4native/host/online_show.h"
+ #include "rb4native/host/sysv.h"
++#include "rb4native/host/vote_scene.h"
+ 
+ namespace rb4 {
+ 
+@@ -53,14 +56,17 @@ size_t g_length = 0;                      // off each time the game starts
+ struct Option {
+     u32 song = 0;
+     u32 votes = 0;
+-    std::string title, artist;
++    std::string title, artist, name; // its short name too
+ };
+ struct Vote {
+     u32 number = 0, place = 0, songs = 0, winner = kNone;
+     Clock::time_point ends{};   // the vote
+     Clock::time_point until{};  // shown
+     std::vector<Option> options;
++    std::array<u32, 4> slots{kNone, kNone, kNone, kNone}; // what the player of each place in the band voted for
+     size_t mine = kNone;
++    Clock::time_point begun{};
++    bool in_library = false; // the library was there with this vote
+ };
+ 
+ std::mutex g_mutex;
+@@ -97,12 +103,13 @@ SYSV void OnVoting(void* stream, void*) {
+     const auto now = Clock::now();
+     std::lock_guard lock(g_mutex);
+     if (g_vote.number != numbers[kNumber]) {
+-        g_vote = {.number = numbers[kNumber]};
++        g_vote = {.number = numbers[kNumber], .begun = now};
+         for (size_t i = kOptions; i < numbers.size(); i += 2) {
+             const u8* data = SongData(numbers[i]);
+             g_vote.options.push_back({.song = numbers[i],
+                                       .title = data ? reinterpret_cast<const char*>(data + 0x20) : "?",
+-                                      .artist = data ? reinterpret_cast<const char*>(data + 0x120) : ""});
++                                      .artist = data ? reinterpret_cast<const char*>(data + 0x120) : "",
++                                      .name = data ? reinterpret_cast<const char*>(data + 0x3ad) : ""});
+         }
+         Log("online show: song %u of %u, a vote between %zu", numbers[kPlace], numbers[kSongs], g_vote.options.size());
+     }
+@@ -113,10 +120,21 @@ SYSV void OnVoting(void* stream, void*) {
+     for (size_t i = 0; i < g_vote.options.size(); ++i) g_vote.options[i].votes = numbers[kOptions + i * 2 + 1];
+     g_vote.ends = now + milliseconds(numbers[kLeft]);
+     // Without a word from the server the pads are the game's again.
+-    g_vote.until = g_vote.winner == kNone ? g_vote.ends + seconds(5) : now + milliseconds(2500);
++    // The winner is shown until the band leaves the library (Poll).
++    g_vote.until = g_vote.winner == kNone ? g_vote.ends + seconds(5) : now + seconds(12);
+     if (g_vote.winner < g_vote.options.size()) Log("online show: %s", g_vote.options[g_vote.winner].title.c_str());
+ }
+ 
++// Whose the votes are. A server of 1.3.8 or before does not say: then only the player's own is on the game's screen.
++SYSV void OnVoters(void* stream, void*) {
++    const std::vector<u32> numbers = ReadNumbers(stream);
++    std::lock_guard lock(g_mutex);
++    if (numbers.size() % 2 == 0 || numbers.empty() || numbers[0] != g_vote.number) return;
++    for (size_t i = 1; i + 1 < numbers.size(); i += 2) {
++        if (numbers[i] < g_vote.slots.size()) g_vote.slots[numbers[i]] = numbers[i + 1];
++    }
++}
++
+ SYSV void OnOver(void* stream, void*) {
+     const std::vector<u32> numbers = ReadNumbers(stream);
+     if (numbers.size() < 3) return;
+@@ -140,6 +158,7 @@ void PS4_SYSV_ABI RegisterMessages(u8* client) {
+     };
+     add("RB4PC_ShowAsk", &OnAsk);
+     add("RB4PC_ShowVoting", &OnVoting);
++    add("RB4PC_ShowVoters", &OnVoters);
+     add("RB4PC_ShowOver", &OnOver);
+ }
+ RB4_REPLACE_ONLINE(0x9879a0, "OnlineShow::RegisterMessages", RegisterMessages, &original_register);
+@@ -158,6 +177,29 @@ void SendSongs(u8* client, const std::vector<u32>& asked) {
+     message.Send(client, "RB4PC_ShowSongs", Message::kReliable);
+ }
+ 
++// The game's own vote screen, as the vote is now.
++void ShowVoteScene() {
++    SceneVote vote;
++    {
++        std::lock_guard lock(g_mutex);
++        const auto now = Clock::now();
++        if (Open(now)) {
++            vote = {.open = true, .number = g_vote.number, .place = g_vote.place, .votes = g_vote.slots,
++                    .seconds = std::chrono::duration<float>(g_vote.ends - now).count(), .winner = g_vote.winner};
++            for (const Option& option : g_vote.options) vote.songs.push_back(option.name);
++            const bool told = std::any_of(vote.votes.begin(), vote.votes.end(), [](u32 v) { return v != kNone; });
++            if (!told && g_vote.mine != kNone) vote.votes[0] = u32(g_vote.mine);
++        }
++    }
++    const bool library = UpdateVoteScene(vote);
++    if (!vote.open) return;
++    std::lock_guard lock(g_mutex);
++    if (g_vote.number != vote.number) return;
++    g_vote.in_library |= library;
++    // On to the song: the pads are the game's again.
++    if (g_vote.winner != kNone && g_vote.in_library && !library) g_vote.until = {};
++}
++
+ void(PS4_SYSV_ABI* original_poll)(u8* session);
+ 
+ void PS4_SYSV_ABI Poll(u8* session) {
+@@ -167,11 +209,15 @@ void PS4_SYSV_ABI Poll(u8* session) {
+     u8* client = Load<u8*>(session, kSessionClient);
+     if (!client || !Load<bool>(session, kInSession)) {
+         told = kNone;
+-        std::lock_guard lock(g_mutex);
+-        g_vote.until = {};
+-        g_asked.clear();
++        {
++            std::lock_guard lock(g_mutex);
++            g_vote.until = {};
++            g_asked.clear();
++        }
++        ShowVoteScene();
+         return;
+     }
++    ShowVoteScene();
+     // Said again now and then: whoever leads the band may change.
+     const auto now = Clock::now();
+     if (told != kLengths[g_length] || now - told_at > seconds(5)) {
+@@ -232,6 +278,8 @@ public:
+             middle(top + 16.0f * k, 34.0f * k, IM_COL32(255, 159, 46, 255), g_note);
+             return;
+         }
++        // Only without the game's own screen, which needs a moment to load.
++        if (VoteSceneShown(g_vote.number) || now - g_vote.begun < seconds(4)) return;
+         const bool decided = g_vote.winner != kNone;
+         const float row_h = 104.0f * k, gap = 12.0f * k, half = 520.0f * k, pad = 36.0f * k;
+         const float height = 150.0f * k + float(g_vote.options.size()) * (row_h + gap) + 34.0f * k;
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index a05a6fb6..5c14a914 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -10,6 +10,7 @@
+ #include <initializer_list>
+ #include <filesystem>
+ #include <map>
++#include <mutex>
+ #include <set>
+ #include <string>
+ 
+@@ -29,6 +30,7 @@
+ #include "rb4native/host/game.h"
+ #include "rb4native/host/imports.h"
+ #include "rb4native/host/log.h"
++#include "rb4native/host/menu_music.h"
+ #include "rb4native/host/options.h"
+ #include "rb4native/host/play_options.h"
+ #include "rb4native/host/redirect.h"
+@@ -426,36 +428,58 @@ void PatchBot() {
+ // sound itself, when its number of whole stars goes up. The game mode's play_star_sfx is read by
+ // nothing in 2.21. So the two sounds are not found when the game asks FMOD Studio for them by name
+ // (System::getEvent, at the game's two calls of it), as when their bank is not loaded: no sound then.
++// The menus' music (menu_music.h) is asked for the same way.
+ constexpr u64 kFmodGetEvent = 0x1243D60;
++bool g_no_star_sound = false;
+ 
+-SYSV s32 GetEventButStars(void* system, const char* path, void** event) {
++MenuMusic& Music() {
++    static MenuMusic music(Option("rb4_menu_music"));
++    return music;
++}
++
++SYSV s32 GetEventAsChosen(void* system, const char* path, void** event) {
++    using GetEvent = SYSV s32 (*)(void*, const char*, void**);
++    const auto get = reinterpret_cast<GetEvent>(g_image.base + kFmodGetEvent);
+     const std::string_view name = path ? path : "";
+-    if (name.ends_with("/star_ingame") || name.ends_with("/star_gold")) {
++    if (g_no_star_sound && (name.ends_with("/star_ingame") || name.ends_with("/star_gold"))) {
+         static std::atomic<bool> logged{false};
+         if (!logged.exchange(true)) Log("star sound: \"%s\" left out", path);
+         return 74;  // FMOD_ERR_EVENT_NOTFOUND
+     }
+-    using GetEvent = SYSV s32 (*)(void*, const char*, void**);
+-    return reinterpret_cast<GetEvent>(g_image.base + kFmodGetEvent)(system, path, event);
++    if (Music().Active()) {
++        static std::mutex mutex;
++        std::string track;
++        {
++            std::lock_guard lock(mutex);
++            track = Music().For(name, std::chrono::steady_clock::now());
++        }
++        if (track != name && get(system, track.c_str(), event) == 0) {
++            Log("menu music: %s", track.c_str());
++            return 0;
++        }
++    }
++    return get(system, path, event);
+ }
+ 
+-void PatchStarSound() {
++void PatchSounds() {
++    g_no_star_sound = Option("rb4_star_sound") == "false";
++    if (!g_no_star_sound && !Music().Active()) return;
+     constexpr u64 kCalls[] = {0x26ED6C, 0x270C87};
+     for (const u64 at : kCalls) {
+         const auto* call = reinterpret_cast<const unsigned char*>(g_image.base + at);
+         s32 to = 0;
+         std::memcpy(&to, call + 1, 4);
+         if (call[0] != 0xE8 || at + 5 + to != kFmodGetEvent) {
+-            Log("star sound: not where version 2.21 has it (%#llx); left on", (unsigned long long)at);
++            Log("sounds: not where version 2.21 has them (%#llx); the game's own", (unsigned long long)at);
+             return;
+         }
+     }
+     unsigned char* stub = GameNearMemory(64, uintptr_t(g_image.base + kCalls[0]));
+     if (!stub) {
+-        Log("star sound: no memory near the game's code; left on");
++        Log("sounds: no memory near the game's code; the game's own");
+         return;
+     }
+-    const u64 host = reinterpret_cast<u64>(&GetEventButStars);  // "mov rax, host; jmp rax"
++    const u64 host = reinterpret_cast<u64>(&GetEventAsChosen);  // "mov rax, host; jmp rax"
+     stub[0] = 0x48, stub[1] = 0xB8;
+     std::memcpy(stub + 2, &host, 8);
+     stub[10] = 0xFF, stub[11] = 0xE0;
+@@ -464,10 +488,11 @@ void PatchStarSound() {
+         const s32 to = s32(s64(reinterpret_cast<u64>(stub)) - s64(g_image.base + at + 5));
+         std::memcpy(reinterpret_cast<void*>(g_image.base + at + 1), &to, 4);
+     }
+-    Log("star sound: off");
++    if (g_no_star_sound) Log("star sound: off");
++    if (Music().Active()) Log("menu music: %s", Option("rb4_menu_music").c_str());
+ }
+ 
+-// The launcher's Settings > Developer Settings > Skip the intro: GameStartupCom's Poll (0xDB2CD0) goes on
++// The launcher's Settings > General > Skip the intro: GameStartupCom's Poll (0xDB2CD0) goes on
+ // when nothing loads any more, from its state (+0x18) to the one that the startup scene asks for (+0x1C): 1
+ // loads what the menus need, behind the rating, 2 is the logo's movie, 3 the title screen. Skipped: from
+ // 1 it goes to 3 by itself, as soon as all of it has loaded.
+@@ -739,7 +764,7 @@ void PrepareImage(const fs::path& game_folder) {
+         }
+     }
+     PatchBot();
+-    if (Option("rb4_star_sound") == "false") PatchStarSound();
++    PatchSounds();
+     if (Option("rb4_skip_intro") == "true") PatchIntro();
+     PatchDrumNavigation();
+     PatchTrackSpeed();
+diff --git a/src/rb4native/host/vote_scene.cpp b/src/rb4native/host/vote_scene.cpp
+new file mode 100644
+index 00000000..6568c34f
+--- /dev/null
++++ b/src/rb4native/host/vote_scene.cpp
+@@ -0,0 +1,308 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The game's own vote screen ("Vote on a Setlist") for an online show (online_show.cpp). It is a scene of its own,
++// ui/voting/vote_setlist.scene, which a show offline opens over the venue. Here it opens over the song library, whose
++// list is hidden meanwhile. Its component, RBGigVote, has all that is on it: the songs' buttons, each player's vote, the
++// time left and the winner. The screen's own animations and sounds follow those. Offline the game mode sets it up and it
++// counts the votes itself; for an online show we do both, with what our server says.
++//
++//   1ac9a78  the UI manager: +0x20 its layout, the scenes on the screen
++//   8ca3a0, 8ca460, 8ca4e0   it adds a scene below another one, removes one, shows or hides one
++//   8ae480   a layout's object of a scene, by its path
++//   97e710   RBGigVote: asks the game mode to set it up, when its scene is there
++//   97e7d0   its poll
++//   981810, 9812c0, 97fae0   it writes the songs on the buttons, begins the vote, shows the winner
++//   RBGigVote: +0x08 its object, +0x18 the seconds left, +0x1c, +0x20 the rounds and the round, +0x58 the songs of the
++//            setlist above, +0x80 the votes, +0xa4 its state, +0xc0 what is asked, +0xc4 with a "More" button,
++//            +0xc8 the winner, +0x1d0 the options, +0x240 how many votes each has, +0x260 who voted
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstring>
++#include <mutex>
++
++#include "rb4/replacements/online_message.h"
++#include "rb4native/host/log.h"
++#include "rb4native/host/vote_scene.h"
++
++namespace rb4 {
++
++namespace {
++
++using namespace Rb4::Replacements;
++using Clock = std::chrono::steady_clock;
++
++constexpr u64 kUi = 0x1ac9a78, kSongMgr = 0x1b43a10, kNoSymbol = 0x18efb28;
++constexpr u64 kMakeSymbol = 0x256fd0, kMakePath = 0x1af950, kAllocate = 0x252cf0, kFree = 0x252d30;
++
++enum State : s32 { kInit, kVoting, kReveal, kCompleted, kDone, kCounting };
++enum SlotState : s32 { kIdle, kChose, kLocked };
++
++struct VoteOption { // 0x28 bytes
++    s32 type = 0;   // a song
++    s32 text = 0;   // its title and artist
++    s32 hidden = 0;
++    s32 category = -1;
++    u64 song = 0;   // a symbol
++    u64 token = 0;
++    s32 button = -1;
++    s32 unused = 0;
++};
++static_assert(sizeof(VoteOption) == 0x28);
++struct Slot { // 0x18 bytes
++    s32 state;
++    float interp;
++    s32 vote;
++    s32 unused;
++    u64 instrument; // a symbol
++};
++static_assert(sizeof(Slot) == 0x18);
++struct Voter {
++    s32 slot;
++    const Slot* vote;
++};
++static_assert(sizeof(Voter) == 0x10);
++
++std::mutex g_mutex;
++SceneVote g_vote;
++const u8* g_component = nullptr; // the one of our vote; only ever compared
++u32 g_component_vote = SceneVote::kNobody;
++bool g_decided = false;
++std::atomic<u32> g_shown{SceneVote::kNobody};
++std::atomic<s64> g_shown_at{0};
++
++s64 Now() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
++}
++
++u64 Symbol(const std::string& text) {
++    u64 symbol = 0;
++    Call<void>(kMakeSymbol, &symbol, text.c_str());
++    return symbol;
++}
++
++u64 NoSymbol() {
++    return Global<u64>(kNoSymbol);
++}
++
++// A vector of the game's own (begin, end, capacity, and its allocator after them) with these in it.
++template <typename T>
++void SetVector(u8* component, size_t offset, const std::vector<T>& values) {
++    const size_t bytes = values.size() * sizeof(T);
++    u8* begin = Load<u8*>(component, offset);
++    u8* capacity = Load<u8*>(component, offset + 0x10);
++    if (size_t(capacity - begin) < bytes) {
++        u8* allocator = component + offset + 0x18;
++        u8* larger = Call<u8*>(kAllocate, allocator, u64(bytes), s32{0});
++        if (begin) Call<void>(kFree, allocator, begin, u64(capacity - begin));
++        begin = larger;
++        Store(component, offset, begin);
++        Store(component, offset + 0x10, begin + bytes);
++    }
++    if (bytes) std::memcpy(begin, values.data(), bytes);
++    Store(component, offset + 8, begin + bytes);
++}
++
++// The component of an object by its class's name (its list: 0x18 bytes each, the component and the class).
++u8* ComponentOf(const u8* object, u64 type) {
++    const u8* at = Load<const u8*>(object, 0x38);
++    for (u32 i = 0, count = Load<u32>(object, 0x40); i < count; ++i, at += 0x18) {
++        if (Load<u64>(at, 8) == type) return Load<u8*>(at, 0);
++    }
++    return nullptr;
++}
++
++// The number of the song before its name, as the game sets the text after it (97fae0).
++void SetSongNumber(const u8* component, u32 place) {
++    const u8* refs = Load<const u8*>(component, 0x58);
++    if (!refs || Load<u32>(component, 0x60) == 0) return;
++    const u32 id = Load<u32>(refs, 0);
++    const u8* entity = Load<const u8*>(Load<const u8*>(component, 8), 0);
++    const u8* pages = Load<const u8*>(entity, 0xb0);
++    const u8* page = Load<const u8*>(pages, size_t(id >> 12 & 0xf) * 0x30 + 8);
++    const u8* object = page ? Load<const u8*>(page, size_t(id & 0xfff) * 8) : nullptr;
++    u8* interface_com = object ? ComponentOf(object, Call<u64>(0x983a90)) : nullptr;
++    if (!interface_com) return;
++    struct Path {
++        struct Part {
++            u64 kind = 2; // none; 0: a property's name
++            u64 name = 0;
++        } parts[12];
++        u64 count = 0;
++    } path;
++    path.parts[0] = {.kind = 0, .name = Symbol("item_number")};
++    path.count = 1;
++    void* target = interface_com;
++    void* type = CallVirtual<void*>(interface_com, 0xb0);
++    void* property = Call<void*>(0x180b40, type, &path, &target);
++    if (!property) return;
++    const u64 number = Symbol(std::to_string(place) + ".");
++    Call<bool>(0x18a440, static_cast<void*>(interface_com), &path, property, target, &number, s32{0xb}, s32{0});
++}
++
++// ---- The component
++
++void(PS4_SYSV_ABI* original_set_up)(u8* component);
++
++void PS4_SYSV_ABI SetUp(u8* component) {
++    SceneVote vote;
++    {
++        std::lock_guard lock(g_mutex);
++        g_component = nullptr;
++        vote = g_vote;
++    }
++    if (!vote.open || Load<u32>(component, 0x88) < 4) return original_set_up(component);
++    std::vector<VoteOption> options;
++    for (const std::string& name : vote.songs) {
++        const u64 song = Symbol(name);
++        if (!Call<const u8*>(0xf2e840, Global(kSongMgr), song, true)) {
++            Log("online show: the game's vote screen does not know \"%s\"; the launcher's instead", name.c_str());
++            return;
++        }
++        options.push_back({.song = song, .token = NoSymbol()});
++    }
++    SetVector(component, 0x1d0, options);
++    Store(component, 0x1c, s32{1});
++    Store(component, 0x20, s32{0});
++    Store(component, 0xc0, s32{0});   // a song
++    Store(component, 0xc4, false);    // no "More"
++    Call<void>(0x981810, component);
++    Call<void>(0x9812c0, component);
++    SetSongNumber(component, vote.place);
++    std::lock_guard lock(g_mutex);
++    g_component = component;
++    g_component_vote = vote.number;
++    g_decided = false;
++    Log("online show: the game's own vote screen is open");
++}
++RB4_REPLACE_ONLINE(0x97e710, "RBGigVote::SetUp", SetUp, &original_set_up);
++
++void Decide(u8* component, Slot* slots, u32 winner, size_t options) {
++    std::vector<s32> counts(5);
++    std::vector<Voter> voters;
++    bool won = false;
++    for (s32 i = 0; i < 4; ++i) {
++        if (slots[i].state == kIdle || slots[i].vote < 0 || size_t(slots[i].vote) >= options) continue;
++        slots[i].state = kLocked;
++        slots[i].interp = 1.0f;
++        ++counts[size_t(slots[i].vote)];
++        voters.push_back({.slot = i, .vote = &slots[i]});
++        won |= u32(slots[i].vote) == winner;
++    }
++    SetVector(component, 0x240, counts);
++    SetVector(component, 0x260, voters);
++    Call<void>(0x97fae0, component, s32(winner));
++    // Its next state runs through the voters until it is at one who chose the winner. Without one it would not end.
++    if (!won) Call<void>(0x97f370, component, s32{kCompleted});
++}
++
++void(PS4_SYSV_ABI* original_poll)(u8* component);
++
++void PS4_SYSV_ABI Poll(u8* component) {
++    SceneVote vote;
++    bool decided = false;
++    {
++        std::lock_guard lock(g_mutex);
++        if (component != g_component) {
++            // Another vote of the game's own, or one that could not be set up.
++            if (!g_vote.open) {
++                original_poll(component);
++            }
++            return;
++        }
++        if (!g_vote.open || g_vote.number != g_component_vote) return; // its scene goes away
++        vote = g_vote;
++        decided = g_decided;
++    }
++    g_shown = vote.number;
++    g_shown_at = Now();
++    if (decided) return original_poll(component);
++    auto* slots = Load<Slot*>(component, 0x80);
++    for (s32 i = 0; i < 4; ++i) {
++        const u32 choice = vote.votes[size_t(i)];
++        if (choice >= vote.songs.size()) continue;
++        if (slots[i].state != kIdle && u32(slots[i].vote) == choice) continue;
++        constexpr s32 kInstruments[] = {1, 0, 3, 2}; // of TRACK_SYMBOLS: guitar, drums, vocals, bass
++        slots[i].state = kChose;
++        slots[i].vote = s32(choice);
++        slots[i].instrument = Call<u64>(0x922e10, kInstruments[i]);
++    }
++    if (vote.winner < vote.songs.size()) {
++        Decide(component, slots, vote.winner, vote.songs.size());
++        std::lock_guard lock(g_mutex);
++        g_decided = true;
++        return;
++    }
++    // The server's clock: it never ends here by itself.
++    Store(component, 0x18, std::max(vote.seconds, 0.5f));
++    Store(component, 0x218, 1.0f);
++    original_poll(component);
++}
++RB4_REPLACE_ONLINE(0x97e7d0, "RBGigVote::Poll", Poll, &original_poll);
++
++} // namespace
++
++bool UpdateVoteScene(const SceneVote& vote) {
++    static u32 added = SceneVote::kNobody; // the vote the scene was added for
++    static int tries = 0;                  // to add it
++    static s64 tried_at = 0;
++    static bool hidden = false;            // the library's list
++    {
++        std::lock_guard lock(g_mutex);
++        g_vote = vote;
++    }
++    if (!vote.open && added == SceneVote::kNobody && !hidden) return false;
++    u8* ui = Global(kUi);
++    u8* layout = ui ? Call<u8*>(0x8ca4c0, ui) : nullptr;
++    if (!layout) return true; // not to be asked now
++    const auto path = [](const char* name) {
++        u64 symbol = NoSymbol();
++        Call<void>(kMakePath, &symbol, name);
++        return symbol;
++    };
++    static const u64 vote_scene = path("ui/voting/vote_setlist.scene");
++    static const u64 songs_scene = path("ui/songs/songs.scene");
++    const auto there = [&](const u64& scene) { return Call<const u8*>(0x8ae480, layout, &scene) != nullptr; };
++    const auto show_songs = [&](bool shown) { Call<void>(0x8ca4e0, ui, &songs_scene, shown); };
++    const bool has_songs = there(songs_scene), has_vote = there(vote_scene);
++    if (!has_songs) hidden = false; // another library, another list
++    if (vote.open && has_songs) {
++        if (has_vote && added != vote.number) {
++            if (!Call<bool>(0x8ae430, layout, &vote_scene)) Call<void>(0x8ca460, ui, &vote_scene, s32{0});
++        } else if (has_vote) {
++            if (VoteSceneShown(vote.number)) {
++                show_songs(false);
++                hidden = true;
++            }
++        } else {
++            // The layout makes it out of its queue at its next poll.
++            const u8* at = Load<const u8*>(layout, 0x310);
++            const u8* end = Load<const u8*>(layout, 0x318);
++            while (at < end && Load<u64>(at, 0) != vote_scene) at += 0x18;
++            if (added != vote.number) tries = 0;
++            if (at >= end && tries < 5 && Now() - tried_at > 1000) {
++                ++tries;
++                tried_at = Now();
++                Call<void>(0x8ca3a0, ui, &vote_scene, Call<s32>(0xbf7b30), s32{2}); // as the game: below the overshell
++                added = vote.number;
++            }
++        }
++        return true;
++    }
++    if (added != SceneVote::kNobody && has_vote) {
++        if (!Call<bool>(0x8ae430, layout, &vote_scene)) Call<void>(0x8ca460, ui, &vote_scene, s32{0});
++        return has_songs;
++    }
++    added = SceneVote::kNobody;
++    if (hidden) show_songs(true);
++    hidden = false;
++    return has_songs;
++}
++
++bool VoteSceneShown(u32 number) {
++    return g_shown == number && Now() - g_shown_at < 500;
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/vote_scene.h b/src/rb4native/host/vote_scene.h
+new file mode 100644
+index 00000000..3042452d
+--- /dev/null
++++ b/src/rb4native/host/vote_scene.h
+@@ -0,0 +1,35 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The game's own vote screen for an online show (vote_scene.cpp).
++
++#pragma once
++
++#include <array>
++#include <string>
++#include <vector>
++
++#include "common/types.h"
++
++namespace rb4 {
++
++struct SceneVote {
++    static constexpr u32 kNobody = 0xffffffff;
++
++    bool open = false;
++    u32 number = 0; // of the vote: another one is another screen
++    u32 place = 1;  // the song of the show
++    std::vector<std::string> songs; // their short names, at most four
++    // What the player of each slot voted for: guitar, drums, vocals, bass.
++    std::array<u32, 4> votes{kNobody, kNobody, kNobody, kNobody};
++    float seconds = 0.0f;
++    u32 winner = kNobody;
++};
++
++/// Each frame, on the game's thread: opens the screen over the song library, or closes it. Whether the library is there.
++bool UpdateVoteScene(const SceneVote& vote);
++
++/// Whether the game shows this vote itself.
++bool VoteSceneShown(u32 number);
++
++} // namespace rb4
+-- 
+2.43.0
+

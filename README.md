@@ -2,7 +2,7 @@
   <img src="_build/launcher/res/icon.png" alt="Rock Band 4 PC icon: a drum head printed with a speaker" width="160">
 </p>
 
-<h1 align="center">Rock Band 4 PC Unrivaled Edition</h1>
+<h1 align="center">Rock Band 4 PC: Unrivaled Edition</h1>
 
 <p align="center"><b>A native PC port of Rock Band 4, built from your own PlayStation 4 copy.</b></p>
 
@@ -24,7 +24,7 @@
 >
 > For Windows, use the [original project's releases](https://github.com/Jacxpearce/Rock-Band-4-PC/releases).
 
-**Latest version: 1.3.4**
+**Latest version: 1.4.0**
 
 [Install](#install) · [Graphics](#graphics) · [Instruments](#instruments-and-controls) · [Start menu](#options-in-the-start-menu) · [Online](#online) · [Songs and characters](#songs-and-characters) · [Problems](#found-a-problem) · [Credits](#credits) · [Building](#for-developers)
 
@@ -41,7 +41,7 @@
    installed. A dump of version 2.21 also works.
    - the **base game** (required)
    - **update 2.21** (required)
-   - Rivals (optional)
+   - Rivals (optional, Required for online play)
 3. **Open `Rock Band 4 Launcher.exe`** and choose any one of those packages, or a dump's `eboot.bin`. The launcher
    tells you if the base game or the update is missing. Installing takes 10 to 30 minutes.
 4. **Press Play.**
@@ -52,8 +52,8 @@ Turn on beta versions there to get the test builds too, from
 
 | You need | |
 |---|---|
-| **System** | Windows 10 or 11 |
-| **Graphics card** | GTX 1660 Super / Radeon RX 5600 XT or better |
+| **System** | Windows 10 22H2 or Higher |
+| **Graphics card** | Lowest tested is an AMD Radeon 740M |
 | **Processor** | x86-64 with at least 4 cores |
 | **Memory** | 16 GB |
 | **Free space** | About 24 GB, plus your songs |
@@ -73,6 +73,7 @@ The game is drawn by this project's own renderer, not by PS4 graphics emulation.
 - **NVIDIA Reflex** for less delay on GeForce cards.
 - **Quality settings:** detail level, shadows, ambient occlusion, fog and light beams, bloom, depth of field,
   antialiasing, texture filtering and sharpness, and HDR (experimental).
+- **AMD FSR 3.1** for the stage, the band and the crowd: finer edges, at the full size (Native) or enlarged to it.
 - **AMD FSR 1**, sharpening and brightness.
 
 ## Instruments and controls
@@ -123,6 +124,7 @@ Press Start in the game and choose **RB4PC Settings**. These change while you pl
 - **Track:** hit effects, track shine, full combo marker, solo callouts, the blue streak pattern, note colors, and the
   highway: your track skin, black, or a PNG of your own from `highways\`.
 - **Stage:** the venue, its frame rate and filters, a black background, Performance Mode, and the main menu's theme and logo.
+- **Graphics:** the settings from the main menu's Settings > Graphics that need no restart.
 - **Lyrics Color:** the color of the karaoke lyrics as they are sung.
 
 Songs played below 100% speed, with autoplay, in Drunk Mode, or on bass with Two Guitars don't save a score.
@@ -220,6 +222,10 @@ and `launcher_*.log` (the launcher).
   - a main menu that goes around ([#28](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/28))
   - less delay in the normal audio ([#29](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/29))
   - even pictures with V-Sync off ([#30](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/30))
+  - AMD FSR 3.1 for the stage ([#32](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/32))
+  - steadier ray traced shadows on bumpy surfaces ([#33](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/33))
+  - graphics settings in the Start menu ([#34](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/34))
+  - the installer says why the game did not start ([#35](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/35))
 - [carlallen](https://github.com/carlallen): hid Get More Songs
   ([#8](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/8)) and fixed the black screen with sound
   ([#9](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/9)).

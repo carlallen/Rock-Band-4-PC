@@ -213,6 +213,9 @@ class App {
     // Optional: Cancel's own label ("Not now"; empty: "Cancel"), and what Cancel does besides closing.
     std::string cancel_label;
     std::function<void()> decline;
+    // Optional: a third button between them, and what it does.
+    std::string other;
+    std::function<void()> other_accept;
     // The buttons: 2 (Cancel and the action), 1 (the action only; B and Escape do nothing) or 0 (none: a step that
     // runs, which its owner closes). `busy`: a turning ring in place of the icon.
     int buttons = 2;
@@ -853,6 +856,7 @@ class App {
   // The Clone Hero library (clone_hero_library.h): read at the start and when its folder changes, its new songs made.
   void PollCloneHero();
   void StartCloneHeroScan();
+  void ChangeCloneHeroFolder(const std::filesystem::path& folder, bool remove_others);
   void BrowseCloneHero();
   void BrowseConvertFolder();
   void BrowseConvertFiles();
@@ -875,6 +879,7 @@ class App {
   bool clone_hero_started_ = false;
   int clone_hero_known_ = 0;  // songs made before the running making
   int clone_hero_left_ = 0;   // songs the player's Stop left unmade: Continue, or the next start, makes them
+  bool clone_hero_remove_others_ = false;  // the next reading removes the songs of folders chosen before
   bool clone_hero_rescan_ = false;  // the folder changed while it was read or made: again after
   Conversion::State clone_hero_seen_ = Conversion::State::kIdle;
   std::string convert_notice_;

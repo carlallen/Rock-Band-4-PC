@@ -99,7 +99,7 @@ private:
     };
     // Play a Show: one song after another, each voted for in the library.
     struct Show {
-        enum class Step { None, Asking, Voting, Loading };
+        enum class Step { None, Asking, Voting, Revealing, Loading };
         struct Option {
             uint32_t song = 0;
             std::string name;
@@ -114,6 +114,7 @@ private:
         Clock::time_point until{};
         SongIds asked;
         std::vector<Option> options;
+        size_t winner = 0; // of them
     };
     enum class SongStep { Loading, Playing, Results };
     struct Song {
@@ -198,6 +199,7 @@ private:
     void OfferShowSongs();
     void SendVote(uint32_t winner);
     void EndVote();
+    void LoadShowSong();
     void EndShow();
     void PollShow();
 
