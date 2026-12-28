@@ -39,6 +39,7 @@ Response Get(const std::string& url, const char* accept) {
   posix::Child curl;
   posix::Child::Options options;
   options.capture_output = true;
+  options.system_program = true;
   std::string error;
   if (!curl.Start("/usr/bin/curl", arguments, options, &error)) {
     response.error = "curl: " + error;
@@ -84,6 +85,7 @@ bool Download(const std::string& url, const std::filesystem::path& file,
   posix::Child curl;
   posix::Child::Options options;
   options.quiet = true;
+  options.system_program = true;
   std::string start_error;
   if (!curl.Start("/usr/bin/curl", {"-sS", "-L", "-f", "-A", UserAgent(), "-o", file.string(), url}, options,
                   &start_error)) {

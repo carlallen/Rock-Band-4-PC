@@ -96,6 +96,10 @@ class Child {
     // the launcher the game goes too). Not for a start from a worker thread, which ends before the program.
     bool die_with_launcher = false;
     std::vector<std::string> environment;  // "NAME=value", over the launcher's own environment
+    // A program of the system's (curl, tar): without the libraries Steam sets for what it starts (LD_LIBRARY_PATH,
+    // LD_PRELOAD), and its standard error to /dev/null. Else the loader's "cannot be preloaded" about Steam's overlay
+    // came with its output, and an older library of Steam's could keep it from starting.
+    bool system_program = false;
   };
 
   Child() = default;

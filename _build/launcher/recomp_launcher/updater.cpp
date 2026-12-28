@@ -419,6 +419,7 @@ void Update::Run(Release release, std::filesystem::path exe_dir) {
   posix::Child tar;
   posix::Child::Options tar_options;
   tar_options.quiet = true;
+  tar_options.system_program = true;
   if (!tar.Start("/usr/bin/tar", {"-xzf", archive_path.string(), "-C", staging.string(), "--strip-components=1",
                                   "--no-same-owner"}, tar_options, &error)) {
     Fail("tar: " + error);
