@@ -365,6 +365,7 @@ bool Child::Start(const std::filesystem::path& exe, const std::vector<std::strin
   for (char** variable = environ; variable && *variable; ++variable) {
     const std::string_view text = *variable;
     const std::string_view name = text.substr(0, text.find('=') + 1);  // with its '='
+    if (options.system_program && (name == "LD_LIBRARY_PATH=" || name == "LD_PRELOAD=")) continue;
     const bool replaced = !name.empty() && std::any_of(added.begin(), added.end(), [&](const std::string& other) {
       return other.compare(0, name.size(), name) == 0;
     });
@@ -394,6 +395,10 @@ bool Child::Start(const std::filesystem::path& exe, const std::vector<std::strin
         dup2(null, 1);
         dup2(null, 2);
       }
+    }
+    if (options.system_program) {
+      int null = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+      if (null >= 0) dup2(null, 2);
     }
     if (!options.folder.empty() && chdir(options.folder.c_str()) != 0) {
       int code = errno;
