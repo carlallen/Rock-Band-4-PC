@@ -1,4 +1,4 @@
-From e55f28c3d333152c3d62037ee9a5df63649104c6 Mon Sep 17 00:00:00 2001
+From c82cdfd81980a2b3d7a97360c6ce241456447638 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 21:39:12 +0000
 Subject: [PATCH] rb4native: Stage Kit: a song's lighting cues as its commands
@@ -7,9 +7,9 @@ Subject: [PATCH] rb4native: Stage Kit: a song's lighting cues as its commands
 ---
  CMakeLists.txt                      |   2 +
  src/rb4native/host/runtime.cpp      |   2 +
- src/rb4native/host/stage_kit.cpp    | 431 ++++++++++++++++++++++++++++
- src/rb4native/host/stage_kit_show.h | 391 +++++++++++++++++++++++++
- 4 files changed, 826 insertions(+)
+ src/rb4native/host/stage_kit.cpp    | 433 ++++++++++++++++++++++++++++
+ src/rb4native/host/stage_kit_show.h | 424 +++++++++++++++++++++++++++
+ 4 files changed, 861 insertions(+)
  create mode 100644 src/rb4native/host/stage_kit.cpp
  create mode 100644 src/rb4native/host/stage_kit_show.h
 
@@ -48,10 +48,10 @@ index 2a73a9d8..ac5143fc 100644
      PatchSearchTyping();
 diff --git a/src/rb4native/host/stage_kit.cpp b/src/rb4native/host/stage_kit.cpp
 new file mode 100644
-index 00000000..645bab40
+index 00000000..19336614
 --- /dev/null
 +++ b/src/rb4native/host/stage_kit.cpp
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,433 @@
 +// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -287,9 +287,11 @@ index 00000000..645bab40
 +    std::array<std::vector<Note>, kInstruments> all;
 +    // `lanes`: only the notes of just these; 0: all. A snare hit with a cymbal is none, as in Rock Band 3.
 +    const auto read = [&](Instrument instrument, const char* name, u32 lanes) {
++        float before = -1000;
 +        for (const ChartNote& note : ExpertNotes(*file->chart, name)) {
-+            if (lanes && note.lanes != lanes) continue;
-+            all[instrument].push_back({beat(note.tick), beat(note.tick + note.length_ticks)});
++            const float end = beat(note.tick + note.length_ticks);
++            if (!lanes || note.lanes == lanes) all[instrument].push_back(Early(beat(note.tick), end, before));
++            before = end;
 +        }
 +    };
 +    read(kGuitar, "PART GUITAR", 0);
@@ -485,10 +487,10 @@ index 00000000..645bab40
 +} // namespace rb4
 diff --git a/src/rb4native/host/stage_kit_show.h b/src/rb4native/host/stage_kit_show.h
 new file mode 100644
-index 00000000..ddbe9326
+index 00000000..9a76ff7c
 --- /dev/null
 +++ b/src/rb4native/host/stage_kit_show.h
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,424 @@
 +// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -528,10 +530,15 @@ index 00000000..ddbe9326
 +    std::string value;
 +};
 +
-+// A note of an instrument, in beats.
++// When a note's lights are on, in beats.
 +struct Note {
 +    float beat, end;
 +};
++
++// The lights of a note from `start` to `end`, after one that ended at `before`: a little early, as Rock Band 3 has them.
++inline Note Early(float start, float end, float before) {
++    return {start - std::clamp(start - before, 0.2f, 0.24f), end - 0.2f};
++}
 +
 +enum Instrument : size_t { kGuitar, kBass, kKick, kSnare, kInstruments };
 +
@@ -583,18 +590,23 @@ index 00000000..ddbe9326
 +    constexpr Keyframe kSilhouettes{.green = kAll, .blue = {0xAA, kKick}};
 +    static const std::vector<PresetLook> presets{
 +        {"intro", true, {{.red = {0x01, kLeft1}, .green = {0x01, kRight2}, .blue = {0x01, kLeft1}, .yellow = {0x01, kRight1}}}},
-+        {"verse", true, {{.yellow = kAll}, {.green = kAll}, {.yellow = kAll}, {.yellow = kAll}}},
-+        {"chorus", true, {{.red = kAll}, {.blue = kAll}}},
++        {"verse",
++         true,
++         {{.fade = 120, .yellow = kAll},
++          {.fade = 120, .green = kAll},
++          {.fade = 120, .yellow = kAll},
++          {.fade = 120, .yellow = kAll}}},
++        {"chorus", true, {{.fade = 120, .red = kAll}, {.fade = 120, .blue = kAll}}},
 +        {"manual_cool", true, {kCoolKick}},
 +        {"manual_warm", true, {kWarm}},
 +        {"loop_cool", false, {kCool}},
 +        {"loop_warm", false, {kWarm}},
 +        {"dischord",
 +         true,
-+         {{.red = {0xFF, kSnare}, .green = {0x01, kRight4}, .blue = {0x44, kGuitar}, .yellow = {0x01, kLeft1}},
-+          {.red = {0xFF, kSnare}, .green = {0x01, kRight4}, .blue = {0x55, kBass}, .yellow = {0x01, kLeft1}}}},
++         {{.fade = 120, .red = {0xFF, kSnare}, .green = {0x01, kRight4}, .blue = {0x44, kGuitar}, .yellow = {0x01, kLeft1}},
++          {.fade = 120, .red = {0xFF, kSnare}, .green = {0x01, kRight4}, .blue = {0x55, kBass}, .yellow = {0x01, kLeft1}}}},
 +        {"harmony", false, {{.red = {0x10, kRight1}, .yellow = {0x01, kRight1}}}},
-+        {"stomp", true, {kEveryLight, {}}},
++        {"stomp", true, {{.fade = 120, .red = kAll, .green = kAll, .blue = kAll, .yellow = kAll}, {.fade = 60}}},
 +        {"frenzy",
 +         false,
 +         {{.ticks = 22.5f, .fade = 120, .blue = kAll},
@@ -675,28 +687,51 @@ index 00000000..ddbe9326
 +    return next == cues.begin() ? nullptr : &*std::prev(next);
 +}
 +
++// The preset shown at `beat`, and since when. A cue that is there twice and then changes ("intro", "intro", "verse")
++// is a fade from the second to the change, and the lights are the next preset's from its start, as in Rock Band 3. The
++// same cue again does not start its preset again.
++struct Shown {
++    std::string_view name;
++    float from = 0;
++};
++inline Shown PresetAt(const std::vector<Cue>& cues, float beat) {
++    constexpr float kLongestFade = 4.0f;  // more is a cue that is only repeated
++    Shown shown;
++    for (size_t i = 0; i < cues.size() && cues[i].beat <= beat; ++i) {
++        const auto show = [&](const Cue& cue) {
++            if (cue.value != shown.name) shown = {cue.value, cues[i].beat};
++        };
++        show(cues[i]);
++        const bool fades = i > 0 && i + 1 < cues.size() && cues[i - 1].value == cues[i].value &&
++                           cues[i + 1].beat - cues[i].beat <= kLongestFade;
++        if (fades) show(cues[i + 1]);
++    }
++    return shown;
++}
++
++// The keyframe the song's steps have come to since `from`. Each comes early by the fade of the keyframe it ends.
++inline size_t StepAt(const std::vector<Keyframe>& keyframes, const std::vector<Cue>& steps, float from, float beat) {
++    size_t at = 0;
++    auto step = std::upper_bound(steps.begin(), steps.end(), from, [](float b, const Cue& c) { return b < c.beat; });
++    for (; step != steps.end() && step->beat - keyframes[at].fade / 480.0f <= beat; ++step) {
++        if (step->value == "first") at = 0;
++        if (step->value == "next") at = (at + 1) % keyframes.size();
++        if (step->value == "prev") at = (at + keyframes.size() - 1) % keyframes.size();
++    }
++    return at;
++}
++
 +inline Lights LightsAt(const Cues& cues, float beat) {
 +    Lights l;
-+    const Cue* cue = At(cues.presets, beat);
-+    const auto look = std::find_if(Presets().begin(), Presets().end(), [&](const PresetLook& p) { return cue && p.name == cue->value; });
++    const Shown shown = PresetAt(cues.presets, beat);
++    const auto look = std::find_if(Presets().begin(), Presets().end(), [&](const PresetLook& p) { return p.name == shown.name; });
 +    if (look != Presets().end()) {
 +        const std::vector<Keyframe>& all = look->keyframes;
-+        const Keyframe* keyframe = &KeyframeAt(all, (beat - cue->beat) * 480.0f);
-+        if (look->steps) {
-+            int step = 0;
-+            auto next = std::upper_bound(cues.steps.begin(), cues.steps.end(), cue->beat,
-+                                         [](float b, const Cue& c) { return b < c.beat; });
-+            for (; next != cues.steps.end() && next->beat <= beat; ++next) {
-+                if (next->value == "first") step = 0;
-+                if (next->value == "next") ++step;
-+                if (next->value == "prev") --step;
-+            }
-+            const int count = int(all.size());
-+            keyframe = &all[size_t((step % count + count) % count)];
-+        }
-+        const auto lit = [&](const Ring& ring) { return Lit(ring, cues, cue->beat, beat); };
-+        l.leds = {lit(keyframe->red), lit(keyframe->green), lit(keyframe->blue), lit(keyframe->yellow)};
-+        l.strobe = keyframe->strobe;
++        const Keyframe& keyframe = look->steps ? all[StepAt(all, cues.steps, shown.from, beat)]
++                                               : KeyframeAt(all, (beat - shown.from) * 480.0f);
++        const auto lit = [&](const Ring& ring) { return Lit(ring, cues, shown.from, beat); };
++        l.leds = {lit(keyframe.red), lit(keyframe.green), lit(keyframe.blue), lit(keyframe.yellow)};
++        l.strobe = keyframe.strobe;
 +    }
 +    const Cue* fog = At(cues.fog, beat);
 +    l.fog = fog && fog->value == "on";
