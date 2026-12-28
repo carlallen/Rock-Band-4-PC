@@ -28,9 +28,9 @@ The runtime's system calls go through platform.h (threads' ids and names, the ex
  src/rb4native/host/runtime.cpp          | 141 +++++++---
  src/rb4native/host/search_typing.cpp    |   8 +-
  src/rb4native/host/song_sources.cpp     |  35 ++-
- src/rb4native/host/title_screen.cpp     |  11 +-
+ src/rb4native/host/title_screen.cpp     |   9 +-
  src/rb4native/host/visuals.cpp          |  16 +-
- 25 files changed, 1201 insertions(+), 213 deletions(-)
+ 25 files changed, 1200 insertions(+), 212 deletions(-)
  create mode 100644 src/rb4native/host/platform.cpp
  create mode 100644 src/rb4native/host/platform.h
 
@@ -2638,7 +2638,7 @@ index 2717e484..eca1b90e 100644
              std::memcpy(at(kHeaderSlot), &stub_address, 8);
              unsigned char* p = at(kHeaderAt);
 diff --git a/src/rb4native/host/title_screen.cpp b/src/rb4native/host/title_screen.cpp
-index d2731dfa..57e8af47 100644
+index d2731dfa..daf4325d 100644
 --- a/src/rb4native/host/title_screen.cpp
 +++ b/src/rb4native/host/title_screen.cpp
 @@ -16,9 +16,8 @@
@@ -2673,15 +2673,6 @@ index d2731dfa..57e8af47 100644
  }
  
  // Called as each scene starts: cheap, unless the texts were read since.
-@@ -54,7 +53,7 @@ void SteamTexts() {
-         const char** tokens;
-         const char** texts;
-     };
--    static std::atomic<s32> done = 0;
-+    static std::atomic<s32> done = -1;  // (the game counts from its second reading on: 0 is the first)
-     s32& reads = *Game<s32>(kLocaleReads);
-     if (reads == done) return;
-     static std::mutex mutex;
 diff --git a/src/rb4native/host/visuals.cpp b/src/rb4native/host/visuals.cpp
 index 38f9ca9d..7774c3a5 100644
 --- a/src/rb4native/host/visuals.cpp
