@@ -26,6 +26,8 @@ public:
     std::string NameOf(uint64_t id) const;
     std::vector<uint64_t> Friends() const;
     bool IsFriend(uint64_t id) const;
+    // Signed in as Invisible (or Offline): friends see neither this player nor what they announce.
+    bool Invisible() const;
 
     // Friends in the same app can read what each other announces.
     bool Announce(const char* key, const char* value) const;

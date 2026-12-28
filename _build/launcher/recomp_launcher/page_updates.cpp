@@ -888,13 +888,13 @@ void App::UpdatesBoard(const ImRect& window, const ImRect& column, const ImRect&
       for (const Release* release : offered) {
         const bool installed = release->version == running;
         const ImRect r(ImVec2(list.Min.x + Px(2.0f), ry), ImVec2(list.Max.x - Px(2.0f), ry + Px(62.0f)));
-        ImGui::PushID(release->tag.c_str());
+        ImGui::PushID(release->page.c_str());  // not the tag: a beta and a stable release can have the same
         const ItemState state = Item("##version", r, !updating);
         const ImGuiID id = ImGui::GetItemID();
         ImGui::PopID();
         if (!updating) ids.push_back({id, id});
-        if (g.NavId == id || (state.hovered && mouse_moved)) versions_chosen_ = release->tag;
-        const bool on = versions_chosen_ == release->tag;
+        if (g.NavId == id || (state.hovered && mouse_moved)) versions_chosen_ = release->page;
+        const bool on = versions_chosen_ == release->page;
         if (state.focused) {
           FillRect(r, Fade(col::kAccent, 0.14f), 14.0f);
           StrokeRect(r, col::kAccent, 14.0f, 2.0f);
@@ -927,7 +927,7 @@ void App::UpdatesBoard(const ImRect& window, const ImRect& column, const ImRect&
       }
       y = ry;
       for (const Release* release : offered) {
-        if (release->tag == versions_chosen_) chosen_version = release;
+        if (release->page == versions_chosen_) chosen_version = release;
       }
       if (install) InstallRelease(*install);
     }

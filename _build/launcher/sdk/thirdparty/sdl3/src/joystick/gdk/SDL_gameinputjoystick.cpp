@@ -229,6 +229,11 @@ static bool GAMEINPUT_InternalAddOrFind(IGameInputDevice *pDevice)
     subtype = GAMEINPUT_GetDeviceSubtype(info);
     raw_type = GAMEINPUT_GetDeviceRawType(info);
 
+    // Raw reports alone are for the instruments: what else has them stays with the driver that had it.
+    if (raw_type == SDL_GAMEINPUT_RAWTYPE_NONE && !SDL_GetHintBoolean(SDL_HINT_JOYSTICK_GAMEINPUT, SDL_GAMEINPUT_DEFAULT)) {
+        return true;
+    }
+
 #if GAMEINPUT_API_VERSION >= 1
     if (info->displayName) {
         product_string = info->displayName;
@@ -744,6 +749,7 @@ static void GAMEINPUT_DrumUpdate(SDL_Joystick *joystick, IGameInputReading *read
             SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_LEFT_STICK, rawData[2] || rawData[3]);
             SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_RIGHT_STICK, rawData[4] || rawData[5]);
         }
+        rawState->Release();
     }
 #endif // GAMEINPUT_API_VERSION >= 3
 }
@@ -799,8 +805,9 @@ static void GAMEINPUT_GuitarUpdate(SDL_Joystick *joystick, IGameInputReading *re
             SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, (rawData[6]) ? 32767 : -32768);
             // Align pickup selector mappings with PS3 instruments
             static const Sint16 effects_mappings[] = {-26880, -13568, -1792, 11008, 24576};
-            SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHTY, effects_mappings[rawData[4] >> 4]);
+            SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHTY, effects_mappings[SDL_min(rawData[4] >> 4, 4)]);
         }
+        rawState->Release();
     }
 #endif // GAMEINPUT_API_VERSION >= 3
 }

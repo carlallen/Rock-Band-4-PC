@@ -111,25 +111,30 @@ struct OtherHost {
 };
 
 // The friends who host too. Of two hosts the one without guests moves, else the one whose SteamID is higher: the same
-// rule on both PCs, so one of them stays.
+// rule on both PCs, so one of them stays. A player who is invisible in Steam always moves: the friends do not see them.
 std::vector<OtherHost> OtherHosts(const Steam& steam, bool guests) {
     std::vector<OtherHost> hosts;
+    const bool invisible = steam.Invisible();
     for (const uint64_t id : steam.Friends()) {
         if (steam.AnnouncedBy(id, kPresenceKey).empty()) {
             continue;
         }
         const bool theirs = !steam.AnnouncedBy(id, kGuestsKey).empty();
-        hosts.push_back({id, theirs == guests ? id < steam.MyId() : theirs});
+        hosts.push_back({id, invisible || (theirs == guests ? id < steam.MyId() : theirs)});
     }
     return hosts;
 }
 
-// Asks in a box, which friends' connections do not wait for.
+// Asks in the launcher; in a box when it does not run this. Friends' connections do not wait for it.
 constexpr int kAsking = -1, kNobodyAsked = 0;
 std::atomic<int> g_answer = kNobodyAsked; // IDYES or IDNO
 
-void Ask(const std::string& question) {
+void Ask(const std::string& question, uint64_t host, const std::string& name) {
     g_answer = kAsking;
+    if (Hidden()) {
+        AskLauncher(question, {{host, "Join " + name}});
+        return;
+    }
     std::thread([text = Wide(question)] {
         g_answer = MessageBoxW(nullptr, text.c_str(), L"Rock Band 4 online", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES ? IDYES : IDNO;
     }).detach();
@@ -173,6 +178,7 @@ int main(int count, char** args) {
     std::set<uint64_t> told; // the hosts that the player knows of
     uint64_t asked = 0;      // the one the box is about, or that was said yes to
     bool leaving = false;    // to them, once the game is closed
+    bool invisible = false;
     while (!g_quit) {
         if (guests == players.empty()) {
             guests = !guests;
@@ -180,10 +186,22 @@ int main(int count, char** args) {
         }
         if (yield && Clock::now() >= look_at) {
             look_at = Clock::now() + std::chrono::seconds{1};
+            if (const bool before = std::exchange(invisible, steam->Invisible()); invisible && !before) {
+                Say("You are invisible in Steam: friends cannot find you, but this PC joins them when they go online.");
+            }
+            if (Hidden() && g_answer == kAsking && !leaving) {
+                if (const auto given_answer = TakeAnswer()) {
+                    g_answer = *given_answer == asked ? IDYES : IDNO;
+                }
+            }
             const std::vector<OtherHost> others = OtherHosts(*steam, guests);
             std::erase_if(told, [&](uint64_t id) { // gone: said again when they are back
                 return std::none_of(others.begin(), others.end(), [&](const OtherHost& other) { return other.id == id; });
             });
+            if (Hidden() && g_answer == kAsking && !leaving && !told.contains(asked)) { // whom it is about is gone
+                AskLauncher("", {});
+                g_answer = kNobodyAsked;
+            }
             const auto join = [&](uint64_t id) {
                 Say(steam->NameOf(id) + " is online too. Joining them (" + std::to_string(id) + ").");
                 return kGoOn;
@@ -215,10 +233,14 @@ int main(int count, char** args) {
                 } else if (g_answer == kNobodyAsked && told.insert(other.id).second) {
                     asked = other.id;
                     Say(name + " is online too, but not with you.");
-                    Ask(name + " is playing online too, but not with you. Join them?\n\n" +
-                        (GameRuns() ? "Yes: close Rock Band 4 when it suits you. This PC then joins them, and you press Play again.\n" : "") +
-                        (guests ? "Friends who are with you now come along only if " + name + " is their Steam friend too.\n" : "") +
-                        "No: you stay as you are.");
+                    const bool playing = GameRuns(); // the launcher is behind the game: it asks once that is closed
+                    if (playing && Hidden()) {
+                        Notice(name + " is online too, but not with you. Close Rock Band 4 to join them: the launcher asks.");
+                    }
+                    Ask(name + " is playing online too, but not with you. Join them?" +
+                            (playing && !Hidden() ? " Yes: close Rock Band 4 when it suits you. This PC then joins them, and you press Play again." : "") +
+                            (guests ? " Friends who are with you now come along only if " + name + " is their Steam friend too." : ""),
+                        other.id, name);
                 }
             }
         }

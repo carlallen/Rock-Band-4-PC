@@ -223,7 +223,7 @@ void App::OfficialDlcBoard(const ImRect& window) {
   if (install.state == DlcInstall::State::kRunning) {
     char text[512];
     std::snprintf(text, sizeof(text), t_.dlc_pkg_installing, int(install.index + 1), int(install.count),
-                  install.current.c_str(), install.total ? int(install.done * 100 / install.total) : 0);
+                  install.total ? int(install.done * 100 / install.total) : 0, install.current.c_str());
     install_line = text;
   } else if (dlc_search_.valid()) {
     install_line = t_.dlc_pkg_reading;

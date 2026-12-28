@@ -446,7 +446,7 @@ void App::DlcFolderPage(const ImRect& rect) {
         int percent = install.total ? int(install.done * 100 / install.total) : 0;
         char text[512];
         std::snprintf(text, sizeof(text), t_.dlc_pkg_installing, int(install.index + 1), int(install.count),
-                      install.current.c_str(), percent);
+                      percent, install.current.c_str());
         line = text;
       } else if (dlc_search_.valid()) {
         line = t_.dlc_pkg_reading;

@@ -13,6 +13,7 @@ namespace {
 
 const char* g_listen = "127.0.0.1";
 bool g_none_chosen = false;
+std::vector<uint64_t> g_asked; // the friends the launcher asks about now; empty: it does not
 constexpr const char* kQuitEvent = "Local\\rb4pc_steam_join_quit"; // client/play.ps1 sets it after the game
 
 class JoinTunnel final : public Tunnel {
@@ -130,14 +131,22 @@ uint64_t Choose(const Steam& steam, const std::vector<uint64_t>& hosts) {
     if (hosts.size() == 1) {
         return hosts.front();
     }
-    if (Hidden()) { // no window to type in: a box for each of them
-        for (const uint64_t host : hosts) {
-            const std::string question = "More than one friend is hosting. Join " + steam.NameOf(host) + "?";
-            wchar_t text[512]{};
-            MultiByteToWideChar(CP_UTF8, 0, question.c_str(), -1, text, 511);
-            if (MessageBoxW(nullptr, text, L"Rock Band 4 online", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES) {
-                return host;
+    if (Hidden()) { // no window to type in: the launcher asks, and Choose is called again until there is an answer
+        if (g_asked != hosts) {
+            g_asked = hosts;
+            std::vector<std::pair<uint64_t, std::string>> choices;
+            for (const uint64_t host : hosts) {
+                choices.emplace_back(host, steam.NameOf(host));
             }
+            AskLauncher("More than one friend is online. Who do you want to play with?", choices);
+            return 0;
+        }
+        const auto answer = TakeAnswer();
+        if (!answer) {
+            return 0;
+        }
+        if (std::find(hosts.begin(), hosts.end(), *answer) != hosts.end()) {
+            return *answer;
         }
         Say("No friend was chosen.");
         g_none_chosen = true;
@@ -202,20 +211,24 @@ int main(int count, char** args) {
     const Clock::time_point give_up = Clock::now() + std::chrono::seconds{find};
     while (!g_quit && WaitForSingleObject(quit, 0) != WAIT_OBJECT_0) {
         const auto now = Clock::now();
-        if (find && !connection && (lost || now >= give_up)) {
+        if (find && !connection && g_asked.empty() && (lost || now >= give_up)) {
             return kGoOn;
         }
         if (!connection && now >= look_at) {
             look_at = now + std::chrono::seconds{1};
             const std::vector<uint64_t> hosts = wanted ? std::vector{wanted} : Hosts(*steam);
+            if (hosts.size() < 2 && !std::exchange(g_asked, {}).empty()) {
+                AskLauncher("", {}); // nothing to choose any more
+            }
             if (!hosts.empty() && (host = Choose(*steam, hosts))) {
+                g_asked.clear();
                 Say("Connecting to " + steam->NameOf(host) + "...");
                 connection = steam->Connect(host);
                 if (!connection) {
                     Say("Steam did not start the connection. Trying again in 10 seconds.");
                     look_at = now + std::chrono::seconds{10};
                 }
-            } else if (now >= hint_at) {
+            } else if (g_asked.empty() && now >= hint_at) {
                 hint_at = now + std::chrono::seconds{30};
                 Say("Nobody found yet. You and the host must be friends in Steam, both signed in to it, and "
                     "they must be hosting through Steam.");

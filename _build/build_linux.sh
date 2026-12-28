@@ -63,6 +63,17 @@ run git clean -fdq
 say "Updating the submodules..."
 run git submodule update --init --recursive --depth 1
 
+# This project's change of the game's SDL, as build_all.ps1 has it: most of it is for Windows, but SDL also learns there
+# to ask RedOctane's (Stage Tour) PS4 and PS5 instruments what they are.
+sdl="$src/externals/sdl3"
+sdl_patch="$root/sdl3-directinput-scan.patch"
+sdl_applied="$(git rev-parse --absolute-git-dir)/rb4-sdl3.patch"  # the one that is in SDL now
+if ! cmp -s "$sdl_patch" "$sdl_applied" || ! git -C "$sdl" apply --reverse --check --ignore-whitespace "$sdl_patch" 2> /dev/null; then
+    run git -C "$sdl" checkout -q -- .
+    run git -C "$sdl" apply --ignore-whitespace "$sdl_patch"
+    cp "$sdl_patch" "$sdl_applied"
+fi
+
 # libusb's udev backend (USB hotplug) needs libudev's headers; without them it is left out.
 udev=ON
 pkg-config --exists libudev 2> /dev/null || { udev=OFF; say "no libudev headers: USB hotplug left out"; }

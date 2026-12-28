@@ -1,0 +1,31 @@
+From 0d5f415b01aefee2ada703f1d6209d79b5a4b0b6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 03:38:40 -0500
+Subject: [PATCH] rb4native: a list that scrolls gets its new row back: the
+ song library crashed
+
+---
+ src/rb4native/host/settings_page.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index 108c5414..c19309af 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -440,10 +440,11 @@ SYSV void Slide(u8* list) {
+     slide();
+ }
+ 
+-SYSV void AddItem(u8* list, bool at_end) {
++SYSV void* AddItem(u8* list, bool at_end) {
+     const UsualSize size(list);
+-    Game<SYSV void(void*, bool)>(kAddItem)(list, at_end);
++    void* const item = Game<SYSV void*(void*, bool)>(kAddItem)(list, at_end);
+     size.PutBack();
++    return item;  // every list goes on with it
+ }
+ 
+ void* ListOf(void* provider) {  // the UIListCom beside it, among its object's components
+-- 
+2.43.0
+

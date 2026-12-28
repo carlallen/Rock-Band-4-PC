@@ -10,7 +10,7 @@
   <a href="https://discord.gg/GzQ2yq6QhM"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Discord: join the server" title="Join the Discord server"></a>
 </p>
 
-**Latest version: 1.3.9**
+**Latest version: 1.4.4**
 
 [Install](#install) · [Graphics](#graphics) · [Instruments](#instruments-and-controls) · [Start menu](#options-in-the-start-menu) · [Online](#online) · [Songs and characters](#songs-and-characters) · [Problems](#found-a-problem) · [Credits](#credits) · [Building](#for-developers)
 
@@ -73,6 +73,7 @@ Up to **four players**, each with their own controller and instrument. Set them 
 | **Drums** | Drum kits and MIDI kits, Pro Drums included. PS3, Wii and PS4 kits work plugged in: choose Drums as the instrument. |
 | **Vocals** | Choose the microphone and check its level. |
 | **Keyboard** | Guitar, drums and vocals each keep their own keys. Up to four players can share one keyboard. |
+| **Mouse** | In the game's menus: point at something to mark it, left click chooses, right click goes back, the wheel scrolls, and a list's bar can be dragged. |
 
 **Guitar**
 
@@ -85,6 +86,7 @@ Up to **four players**, each with their own controller and instrument. Set them 
 
 - **MIDI kits:** turn yours on under Controls → MIDI drums. Most need no setup, and any pad can be assigned by hitting it.
 - Pads can also be menu buttons, and cymbals can have buttons or keys of their own.
+- In the menus, hit the green pad again and again (a roll) where the game wants green held, as to ready up online.
 - Each pad can have its own lightest hit, and hits that one pad sets off on another can be ignored.
 - **Expert+:** converted Clone Hero songs with notes for a second kick pedal get an Expert+ row under Expert.
   Their original drum chart is kept with the converted song, so it still works in a copied add-on.
@@ -103,9 +105,10 @@ Press Start in the game and choose **RB4PC Settings**. These change while you pl
 - **Song speed** from 50% to 200%, and **track speed** in steps of 0.05.
 - **Autoplay** for everyone, or only for guitar, bass, drums or vocals.
 - **Gameplay:** Precision Mode, Drunk Mode, Start on Expert, the same track speed for everyone, Overdrive gain, and
-  Overdrive in Practice. **More Options** has Two Guitars (the bass plays the guitar's notes; online, everyone turns it
-  on) and Rockudrama without the songs of the disc and Rivals.
-- **Sound:** mute on a miss, overstrum sound, whammy bend and the crowd in the menus.
+  Overdrive in Practice. **More Options** has Two Guitars (the bass plays the guitar's notes; online, one player's
+  switch is for the whole band) and Rockudrama without the songs of the disc and Rivals.
+- **Sound:** mute on a miss, overstrum sound, whammy bend, the crowd in the menus, and the volume of a song's guitar, bass,
+  drums and vocals, each by itself (for songs that have them on tracks of their own).
 - **HUD:** hide it, or move and hide its parts one by one.
 - **Track:** hit effects, track shine, full combo marker, solo callouts, the blue streak pattern, note colors, and the
   highway: your track skin, black, or a PNG of your own from `highways\`.
@@ -123,8 +126,9 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
 2. Everyone turns on **Online** in the launcher.
 3. Press Play. Whoever is first has the server, and the others join by themselves.
 
-- A friend who is online shows up in a corner of the screen. When both of you already have a server, one of you is
-  asked to join the other.
+- A friend who is online shows up in a corner of the screen. When both of you already have a server, or more than one
+  friend is online, the launcher asks whom to join.
+- Invisible in Steam? Friends can't find you then, but your PC still joins them. At least one of you has to be visible.
 - One player per PC. Up to three players have been tested together.
 - Online and offline play share one save and your trophies.
 - It never contacts Sony or Harmonix.
@@ -144,7 +148,8 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
 - **Song sources:** the song list shows where each song comes from, such as Rock Band DLC by game, Rock Band Network,
   Guitar Hero by game, Fortnite Festival, Clone Hero, or a source you choose.
 - **Charter:** the chosen song shows who charted it, between the artist and your score.
-- **Song search:** type on your keyboard. Backspace deletes, and Enter finishes.
+- **Song search:** start typing in the song list and the search opens. Backspace deletes, and Enter finishes. Keys that
+  play as a controller (Controls > Keyboard) only type once it is open.
 - **Lyrics on screen** (Settings → General): karaoke while you play, for songs with vocals.
 - **Song title stays on screen** (Settings → General): the title and artist, for the whole song.
 - **Custom characters:** add Guitar Hero World Tour: Definitive Edition character mods on the **Mods** tab, about ten at
@@ -212,6 +217,12 @@ and `launcher_*.log` (the launcher).
   - steadier ray traced shadows on bumpy surfaces ([#33](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/33))
   - graphics settings in the Start menu ([#34](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/34))
   - the installer says why the game did not start ([#35](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/35))
+  - the mouse in the game's menus ([#36](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/36))
+  - Xbox One guitars and drum kits in the launcher ([#37](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/37))
+  - the percent of an add-on's install is always seen ([#38](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/38))
+  - a smooth launcher while files are chosen ([#39](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/39))
+  - the volume of each instrument in a song ([#40](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/40))
+  - typing opens the song search, and small letters in band names ([#41](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/41))
 - [carlallen](https://github.com/carlallen): hid Get More Songs
   ([#8](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/8)) and fixed the black screen with sound
   ([#9](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/9)).

@@ -342,6 +342,11 @@ Every member of the band has to have a game that says `RB4PC_Show`. Without that
 
 Tested with this server and simulated players, 2026-12-27. Not yet in two real games.
 
+Two Guitars (the Start menu's switch: the bass has the guitar's notes) must be the same in every game of a band, as what a
+player hit is told by the note's number. Each game says its own switch with `RB4PC_TwoGuitars` (1 on, 0 off; every 5
+seconds, as `RB4PC_Show`), and the server answers the band with `RB4PC_BandTwoGuitars`: 1 when anyone has it on and every
+game has said it. It does not change while a song is played.
+
 ### Playing a song
 
 Read from the game's code, and checked by running two copies of it against our server

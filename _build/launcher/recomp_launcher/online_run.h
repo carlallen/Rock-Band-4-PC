@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace launcher {
@@ -20,6 +21,14 @@ class OnlineRun {
   bool Stopping() const { return stopping_; }
   // What the last one has said, the newest last; read again at most twice a second.
   const std::vector<std::string>& Lines();
+  // What Steam's programs ask the player (client/online.mjs's `ask`): the question, and the choices with their numbers.
+  // Empty when nothing is asked; read again at most twice a second.
+  struct Question {
+    std::string text;
+    std::vector<std::pair<std::string, std::string>> choices;  // number, name
+  };
+  const Question& Asked();
+  void Answer(const std::string& number);  // a choice's, or "0" for none
   // The user folder the game goes online with (RB4_USER_DIR), once this PC is online; else empty.
   std::filesystem::path Ready();
 
@@ -28,7 +37,8 @@ class OnlineRun {
   bool stopping_ = false;
   std::filesystem::path log_, stop_file_, ready_file_;
   std::vector<std::string> lines_;
-  std::chrono::steady_clock::time_point read_at_{};
+  std::chrono::steady_clock::time_point read_at_{}, asked_at_{};
+  Question question_;
 };
 
 }  // namespace launcher

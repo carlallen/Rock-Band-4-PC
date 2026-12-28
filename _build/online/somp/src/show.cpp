@@ -37,7 +37,28 @@ bool Fits(uint32_t parts, const std::vector<uint32_t>& slots) {
 
 } // namespace
 
+// Two Guitars, where the bass has the guitar's notes, must be the same in every game, as each says what was hit by the
+// notes' numbers. One player's switch is the band's, once every game can be told; not in the middle of a song.
+bool Room::OnTwoGuitars(RakNet::BitStream& data, MemberEntry& member) {
+    ShowLength message;
+    if (!Read(data, message)) {
+        return false;
+    }
+    member.two_guitars = message.songs != 0;
+    if (!In(Stage::InGame)) {
+        const auto all = Band();
+        band_two_guitars =
+            std::all_of(all.begin(), all.end(), [](const auto* each) { return each->two_guitars.has_value(); }) &&
+            std::any_of(all.begin(), all.end(), [](const auto* each) { return each->two_guitars == true; });
+    }
+    SendNumbers("RB4PC_BandTwoGuitars", {band_two_guitars});
+    return true;
+}
+
 bool Room::OnShowMessage(std::string_view name, RakNet::BitStream& data, MemberEntry& member) {
+    if (name == "RB4PC_TwoGuitars") {
+        return OnTwoGuitars(data, member);
+    }
     if (name == "RB4PC_Show") {
         ShowLength message;
         if (!Read(data, message) || message.songs > kMaxSongs) {

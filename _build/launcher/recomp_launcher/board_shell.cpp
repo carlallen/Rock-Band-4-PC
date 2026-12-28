@@ -414,8 +414,11 @@ void App::ConfirmWindow(ImVec2 size) {
     const float text_height =
         confirm_.text.empty() ? 0.0f : DrawParagraph(kText, ImVec2(0, 0), inner, 1.5f, 0, confirm_.text, false);
     const float buttons_height = confirm_.buttons > 0 ? Px(36.0f + 68.0f + 45.0f) : Px(49.0f);
+    constexpr float kChoice = 64.0f, kChoiceGap = 10.0f;
+    // shortcut: seven fit on the card, a scroll when anyone has more friends online at once
+    const size_t choices = std::min<size_t>(confirm_.choices.size(), 7);
     const float height = Px(49.0f + 72.0f + 26.0f) + title_height + (text_height > 0.0f ? Px(14.0f) + text_height : 0.0f) +
-                         buttons_height;
+                         (choices ? Px(36.0f - kChoiceGap) + float(choices) * Px(kChoice + kChoiceGap) : 0.0f) + buttons_height;
     const ImVec2 middle = window.GetCenter();
     ImRect card(Snap(ImVec2(middle.x - card_width * 0.5f, middle.y - height * 0.5f)),
                 Snap(ImVec2(middle.x + card_width * 0.5f, middle.y + height * 0.5f)));
@@ -441,6 +444,20 @@ void App::ConfirmWindow(ImVec2 size) {
       y += DrawParagraph(kText, ImVec2(card.Min.x + padding, y), inner, 1.5f, Hex(0xCFC4BE), confirm_.text, true, 0.5f);
     }
     y += Px(36.0f);
+    size_t chosen = choices;
+    for (size_t i = 0; i < choices; ++i, y += Px(kChoice + kChoiceGap)) {
+      constexpr Type kName{Font::kUiSemiBold, 21};
+      const ImRect row(ImVec2(card.Min.x + padding, y), ImVec2(card.Max.x - padding, y + Px(kChoice)));
+      if (first && i == 0) ImGui::SetKeyboardFocusHere();
+      const ItemState state = Item(("##confirm_choice" + std::to_string(i)).c_str(), row);
+      FillRect(row, state.focused ? Fade(col::kAccent, 0.14f) : Hex(0xFFFFFF, state.hovered ? 20 : 9), 16.0f);
+      StrokeRect(row, state.focused ? col::kAccent : Hex(0xFFFFFF, 31), 16.0f, state.focused ? 2.0f : 1.0f);
+      DrawIcon(Icon::kGlobe, ImVec2(row.Min.x + Px(22.0f), row.GetCenter().y - Px(12.0f)), 24.0f, col::kAccent, 2.0f);
+      LabelMid(kName, row.Min.x + Px(62.0f), row.GetCenter().y, col::kText,
+               Ellipsize(kName, confirm_.choices[i], row.GetWidth() - Px(84.0f)));
+      if (state.pressed) chosen = i;
+    }
+    if (choices) y += Px(36.0f - kChoiceGap);
     // No buttons: a step that runs; its owner changes or closes the dialog. The veil and the keys do nothing meanwhile.
     if (confirm_.buttons <= 0) {
       confirm_.opened = true;
@@ -454,14 +471,16 @@ void App::ConfirmWindow(ImVec2 size) {
     cancel_spec.has_key = true;
     cancel_spec.key = PadButton::kB;
     PillSpec accept_spec;
-    accept_spec.look = PillLook::kPrimary;
-    accept_spec.glow = true;
-    accept_spec.pad = 32.0f;
-    accept_spec.font = 22.0f;
-    accept_spec.has_key = true;
-    accept_spec.key = PadButton::kA;
-    // The main one has the ring while nothing shows the focus (Enter presses it).
-    accept_spec.halo = !GImGui->NavCursorVisible;
+    if (!choices) {
+      accept_spec.look = PillLook::kPrimary;
+      accept_spec.glow = true;
+      accept_spec.pad = 32.0f;
+      accept_spec.font = 22.0f;
+      accept_spec.has_key = true;
+      accept_spec.key = PadButton::kA;
+      // The main one has the ring while nothing shows the focus (Enter presses it).
+      accept_spec.halo = !GImGui->NavCursorVisible;
+    }
     const std::string cancel_label = confirm_.cancel_label.empty() ? std::string(t_.cancel) : confirm_.cancel_label;
     const float cancel_width = with_cancel ? PillWidth(cancel_spec, cancel_label) + Px(18.0f) : 0.0f;
     const float accept_width = PillWidth(accept_spec, confirm_.action);
@@ -476,10 +495,11 @@ void App::ConfirmWindow(ImVec2 size) {
       ImGui::SetKeyboardFocusHere();
     }
     bool accept = PillButton("##confirm_action", ImVec2(x + cancel_width + other_width, y), accept_spec, confirm_.action).pressed;
-    if (first && !with_cancel) {
+    if (first && !with_cancel && !choices) {
       ImGui::SetItemDefaultFocus();
     }
-    std::vector<Hint> hints = {{HintKey::kA, confirm_.action.c_str()}};
+    std::vector<Hint> hints;
+    if (!choices) hints.push_back({HintKey::kA, confirm_.action.c_str()});
     if (with_cancel) hints.push_back({HintKey::kB, cancel_label.c_str()});
     const BarPress press = BottomBar(window, hints, 72.0f, 30.0f, false);
     if (press.pressed && press.key == HintKey::kA) accept = true;
@@ -491,9 +511,20 @@ void App::ConfirmWindow(ImVec2 size) {
           ImGui::GetIO().MousePos.y < window.Max.y - Px(80.0f)))) {
       cancel = true;
     }
-    if (first) accept = cancel = other = false;
+    if (first) {
+      accept = cancel = other = false;
+      chosen = choices;
+    }
     confirm_.opened = true;
-    if (accept || cancel || other) {
+    if (confirm_.close) {
+      confirm_ = ConfirmDialog{};
+      ImGui::CloseCurrentPopup();
+    } else if (chosen < choices) {
+      const std::function<void(size_t)> choose = std::move(confirm_.choose);
+      confirm_ = ConfirmDialog{};
+      ImGui::CloseCurrentPopup();
+      if (choose) choose(chosen);
+    } else if (accept || cancel || other) {
       std::function<void()> action = std::move(accept ? confirm_.accept : other ? confirm_.other_accept : confirm_.decline);
       confirm_ = ConfirmDialog{};
       ImGui::CloseCurrentPopup();

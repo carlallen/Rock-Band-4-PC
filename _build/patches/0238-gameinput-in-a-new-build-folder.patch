@@ -1,0 +1,27 @@
+From dbb7f2430ed0c3bafdd0de1457f2b400a3beb039 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 02:47:41 -0500
+Subject: [PATCH] input: Xbox One guitars in a new build folder too (PR 37,
+ Xyberlix)
+
+---
+ externals/CMakeLists.txt | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/externals/CMakeLists.txt b/externals/CMakeLists.txt
+index 9ecd6dda..8ec46354 100644
+--- a/externals/CMakeLists.txt
++++ b/externals/CMakeLists.txt
+@@ -84,6 +84,9 @@ if (NOT TARGET SDL3::SDL3)
+         # GameInput 3's header, before the Windows SDK's, which is too old for SDL to read Xbox One guitars with.
+         set(CMAKE_REQUIRED_INCLUDES_BEFORE_SDL ${CMAKE_REQUIRED_INCLUDES})
+         list(PREPEND CMAKE_REQUIRED_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/gameinput")
++        # SDL's own check for it is in C, which this header refuses: without this, SDL leaves GameInput out, except in a
++        # build folder where the Windows SDK's header had passed before.
++        set(HAVE_GAMEINPUT_H 1 CACHE INTERNAL "")
+     endif()
+     add_subdirectory(sdl3)
+     if (WIN32)
+-- 
+2.43.0
+
