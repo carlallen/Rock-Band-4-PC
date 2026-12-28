@@ -1,0 +1,1101 @@
+From 1c2da61fe814a165f8da9760796228dd74819549 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 02:47:36 -0500
+Subject: [PATCH] rb4: the mouse in the game's menus, and the settings page
+ slides evenly (PR 36, Xyberlix)
+
+---
+ CMakeLists.txt                       |   1 +
+ src/rb4native/host/lib_pad.cpp       |  27 +-
+ src/rb4native/host/mouse_menus.cpp   | 756 +++++++++++++++++++++++++++
+ src/rb4native/host/runtime.cpp       |   3 +
+ src/rb4native/host/settings_page.cpp | 121 ++++-
+ src/rb4native/host/settings_page.h   |   4 +
+ 6 files changed, 898 insertions(+), 14 deletions(-)
+ create mode 100644 src/rb4native/host/mouse_menus.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ae1f55a0..9669f129 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1243,6 +1243,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/lyrics.cpp
+     src/rb4native/host/lyrics_text.h
+     src/rb4native/host/menu_music.h
++    src/rb4native/host/mouse_menus.cpp
+     src/rb4native/host/online_show.cpp
+     src/rb4native/host/online_show.h
+     src/rb4native/host/vote_scene.cpp
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index b6282ae2..f3026a38 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -45,11 +45,13 @@
+ namespace rb4 {
+ 
+ void QuitPromptFilter(s32 handle, Libraries::Pad::OrbisPadData* data, s32 count);
++int MousePlayer();  // below
+ void OnlineShowFilter(s32 handle, Libraries::Pad::OrbisPadData* data);  // online_show.cpp
+ bool InMenus();  // quit_prompt.cpp: no song, or the song paused or over
+ bool TitleWaitsForPlayer();  // title_screen.cpp
+ bool IsTypingKey(SDL_Scancode key);  // search_typing.cpp: the song search takes it
+ u64 GameImageBase();  // runtime.cpp
++u32 MouseButtons();  // mouse_menus.cpp: what the mouse presses in the menus
+ 
+ namespace {
+ 
+@@ -418,11 +420,15 @@ const std::vector<KeyBinding>& KeyBindings(int player) {
+     return bindings;
+ }
+ 
++bool IsKeyboardPlayer(int player);
++u32 g_mouse = 0;  // of the sample being made (ReadController)
++
+ void ApplyKeyboard(int player, OrbisPadData& data) {
++    u32 buttons = static_cast<u32>(data.buttons) | g_mouse;
++    data.buttons = static_cast<Buttons>(buttons);
+     int count = 0;
+     const bool* keys = SDL_GetKeyboardState(&count);
+-    if (!keys) return;
+-    u32 buttons = static_cast<u32>(data.buttons);
++    if (!keys || !IsKeyboardPlayer(player)) return;
+     std::array<int, 4> axis{};
+     const auto down = [keys, count](SDL_Scancode a, SDL_Scancode b) {
+         return (a < count && keys[a]) || (b < count && keys[b]);
+@@ -805,7 +811,8 @@ void ReadController(int player, OrbisPadData& data) {
+         }
+         Report::EncodeDrums(hits, data);
+     }
+-    if (IsKeyboardPlayer(player)) {
++    g_mouse = player == MousePlayer() ? MouseButtons() : 0;
++    if (IsKeyboardPlayer(player) || g_mouse) {
+         if (Input::Instruments::GetDeviceClass(player) == OrbisPadDeviceClass::Guitar) {
+             ApplyKeyboardGuitar(player, data);
+         } else if (Input::Instruments::GetDeviceClass(player) == OrbisPadDeviceClass::Drum) {
+@@ -814,8 +821,10 @@ void ReadController(int player, OrbisPadData& data) {
+             ApplyKeyboard(player, data);
+             data.buttons = static_cast<Buttons>(static_cast<u32>(data.buttons) & ~kCymbalKeys);
+         }
+-        data.connected = true;  // the keyboard's player always has it
+-        data.connectedCount = 1;
++        if (IsKeyboardPlayer(player)) {
++            data.connected = true;  // the keyboard's player always has it
++            data.connectedCount = 1;
++        }
+         // What the game gets from the keyboard, each change logged (the first 300): its buttons and
+         // its instrument bytes (a drum kit's velocities), to see what a screen does not take.
+         static std::array<u32, 4> last_buttons{};
+@@ -1054,6 +1063,14 @@ SYSV s32 scePadSetFeatureReport(s32, const void*, s32) {
+ 
+ }  // namespace
+ 
++// The player whose pad the mouse presses on in the menus: the keyboard's, else the first.
++int MousePlayer() {
++    for (int player = 1; player <= 4; ++player) {
++        if (IsKeyboardPlayer(player)) return player;
++    }
++    return 1;
++}
++
+ void RegisterPad() {
+     RB4_REGISTER(libScePad, "hv1luiJrqQM", scePadInit);
+     RB4_REGISTER(libScePad, "xk0AcarP3V4", scePadOpen);
+diff --git a/src/rb4native/host/mouse_menus.cpp b/src/rb4native/host/mouse_menus.cpp
+new file mode 100644
+index 00000000..353a6abb
+--- /dev/null
++++ b/src/rb4native/host/mouse_menus.cpp
+@@ -0,0 +1,756 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The mouse in the menus: what the pointer is over is marked, the left button is green (Cross) on it, the right one red
++// (Circle), the wheel goes up and down, and a list's bar can be dragged. The buttons and the wheel are pressed on the pad of the keyboard's player
++// (lib_pad.cpp asks MouseButtons), so every menu takes them as it takes a controller's. Not while a song is played.
++//
++// What the pointer is over, from the game's own menus:
++//   1978118-40, 195ccb8  the _Poll of RBUIInputCom and UIInputCom (their vtables'), every frame, one for each scene with a
++//                        menu. It has the things that can be marked (its UIInputReceiverComs) at +0x50.
++//   89ef50  whether one of them can be marked by a pad (shown, not disabled, not another player's); 89d8e0 the one that
++//           is; 89d9f0 marks it. As its _Poll itself does (cb2180), it is called from there.
++//   3d8480, 3d9190  where a place in the scene is on the screen, as the game finds which thing is next to which
++//                   (89e040): 1600 x 900, from the bottom up.
++//   A UIListCom beside such a thing has rows: its items at +0x20 (and the enlarged marked one of a list that keeps it in
++//   the middle, +0x2a8, at +0x110), each with the number of its row and its entity; 8b80d0 marks a row.
++//   Its bar is the object +0x298 of its scene (its UIScrollbarCom), which 8b80d0 moves with the marked row.
++//   How large they are is what is drawn in their entity: each DrawNode's sphere, and the sizes of quads and texts.
++//
++// Every scene looks for itself in its own _Poll; the next frame, the one drawn last with something under the pointer has
++// it. A list that keeps its marked row in the middle would run from the pointer: there the first click marks.
++// Should any of it not be as expected, the mouse does nothing, and rb4recomp.log says so.
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <span>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <SDL3/SDL_events.h>
++#include <SDL3/SDL_video.h>
++#include <windows.h>
++
++#include "common/types.h"
++#include "rb4native/host/log.h"
++#include "rb4native/host/options.h"
++#include "rb4native/host/settings_page.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++
++u64 GameImageBase();  // runtime.cpp
++bool InMenus();       // quit_prompt.cpp
++
++namespace {
++
++constexpr u64 kPollSlots[] = {0x19780D8, 0x195CCB8};
++constexpr u64 kPolls[] = {0xCB2150, 0x89E870};
++constexpr u64 kCanMark = 0x89EF50, kMarked = 0x89D8E0, kMark = 0x89D9F0;
++constexpr u64 kFocusedRow = 0x8B7E40, kFocusRow = 0x8B80D0, kRowCount = 0x8C3BE0;
++constexpr u64 kCanBeMarked = 0x8C4420;  // a list's data, a row
++constexpr u64 kNoObject = 0x1AC9030;     // the id of none
++constexpr u64 kCameraOf = 0x408E20, kMakeView = 0x3D8480, kOnScreen = 0x3D9190;
++constexpr u64 kMakeSymbol = 0x256FD0;
++// The ids of components among an object's; the last two are of what they are, whichever class it is.
++constexpr u64 kTransId = 0x19E46E8, kDrawNodeId = 0x1AB05D8, kListId = 0x1AC9038, kSceneId = 0x1A722A8;
++constexpr u64 kReceiverId = 0x1AC8A58, kInstanceId = 0x19E3280;
++
++constexpr float kWidth = 1600.0f, kHeight = 900.0f;
++constexpr u32 kCross = 0x4000, kCircle = 0x2000, kUp = 0x10, kDown = 0x40;
++
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++
++// The game's memory is read here, and a crash in it closes the game: only what is there is read. Nothing where something
++// was expected counts as wrong (g_wrong), and with too much of that the mouse is off.
++bool g_wrong = false;
++u64 g_wrong_at = 0;  // the last of it, for the log
++
++bool Readable(const void* place, size_t size) {
++    const u64 begin = reinterpret_cast<u64>(place), end = begin + size;
++    if (begin < 0x10000) return false;
++#ifdef _WIN32
++    struct Region {
++        u64 begin, end;
++    };
++    static std::vector<Region> regions;  // known to be there; asked for again every second
++    static u64 asked = 0;
++    if (const u64 now = GetTickCount64(); now - asked > 1000) {
++        regions.clear();
++        asked = now;
++    }
++    for (const Region& region : regions) {
++        if (begin >= region.begin && end <= region.end) return true;
++    }
++    MEMORY_BASIC_INFORMATION info{};
++    constexpr DWORD kRead = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++    if (!VirtualQuery(place, &info, sizeof(info)) || info.State != MEM_COMMIT || !(info.Protect & kRead) ||
++        (info.Protect & PAGE_GUARD)) {
++        g_wrong = true;
++        g_wrong_at = begin;
++        return false;
++    }
++    const u64 region = reinterpret_cast<u64>(info.BaseAddress);
++    if (end > region + info.RegionSize) return Readable(info.BaseAddress ? static_cast<u8*>(info.BaseAddress) + info.RegionSize : nullptr, end - region - info.RegionSize);
++    regions.push_back({region, region + info.RegionSize});
++#endif
++    return end > begin;
++}
++
++template <typename T>
++T Read(const void* object, s64 at) {
++    T value{};
++    const u8* place = static_cast<const u8*>(object) + at;
++    if (object && Readable(place, sizeof(T))) std::memcpy(&value, place, sizeof(T));
++    return value;
++}
++
++// ---- The mouse ----
++
++struct Pointer {
++    float x = -1.0f, y = -1.0f;  // on the game's 1600 x 900, from the top
++};
++struct Press {
++    u32 button;
++    u64 from, until;
++};
++
++std::mutex g_mutex;          // all below
++Pointer g_pointer, g_hover;  // now, and where it last marked something
++bool g_moved = false;        // since then
++u64 g_active_until = 0;      // the menus look for what is under the pointer until then
++u64 g_clicked = 0;           // the left button, until a menu has it: when
++std::deque<Press> g_presses;
++bool g_held = false;         // the left button is down
++int g_pad = 0;               // the game's number of the pad that the mouse presses on
++bool g_broken = false;
++
++constexpr u64 kPressed = 30, kBetween = 30, kSettles = 60;  // ms
++
++void AddPress(u32 button, u64 from) {
++    if (!g_presses.empty()) from = std::max(from, g_presses.back().until + kBetween);
++    g_presses.push_back({button, from, from + kPressed});
++}
++
++void Point(SDL_WindowID id, float x, float y) {
++    int width = 0, height = 0;
++    SDL_Window* window = SDL_GetWindowFromID(id);
++    if (!window || !SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0) return;
++    // The picture is as large as fits, in the middle.
++    const float scale = std::min(float(width) / kWidth, float(height) / kHeight);
++    g_pointer = {(x - float(width) * 0.5f) / scale + kWidth * 0.5f, (y - float(height) * 0.5f) / scale + kHeight * 0.5f};
++}
++
++bool SDLCALL OnEvent(void*, SDL_Event* event) {
++    const u32 type = event->type;
++    if (type != SDL_EVENT_MOUSE_MOTION && type != SDL_EVENT_MOUSE_BUTTON_DOWN && type != SDL_EVENT_MOUSE_BUTTON_UP && type != SDL_EVENT_MOUSE_WHEEL) return true;
++    if (type == SDL_EVENT_MOUSE_BUTTON_UP) {
++        std::lock_guard lock(g_mutex);
++        if (event->button.button == SDL_BUTTON_LEFT) g_held = false;
++        return true;
++    }
++    if (!InMenus()) return true;
++    const u64 now = GetTickCount64();
++    std::lock_guard lock(g_mutex);
++    if (g_broken) return true;
++    if (type == SDL_EVENT_MOUSE_MOTION) {
++        if (g_clicked) return true;  // what was clicked is where it was clicked
++        Point(event->motion.windowID, event->motion.x, event->motion.y);
++        if (std::abs(g_pointer.x - g_hover.x) + std::abs(g_pointer.y - g_hover.y) < 2.0f) return true;
++        g_moved = true;
++    } else if (type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
++        if (event->button.button == SDL_BUTTON_LEFT && !g_clicked && g_presses.empty()) {
++            Point(event->button.windowID, event->button.x, event->button.y);
++            g_clicked = now;
++            g_held = true;
++        } else if (event->button.button == SDL_BUTTON_RIGHT && g_presses.size() < 2) {
++            AddPress(kCircle, now);
++        }
++    } else {
++        const float steps = event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event->wheel.y : event->wheel.y;
++        const int count = std::clamp(int(std::lround(std::abs(steps))), steps == 0.0f ? 0 : 1, 3);
++        const u32 button = steps > 0.0f ? kUp : kDown;
++        // The other way: what is still to come of the first is not wanted anymore.
++        while (g_presses.size() > 1 && g_presses.back().button != button) g_presses.pop_back();
++        for (int i = 0; i < count && g_presses.size() < 5; ++i) AddPress(button, now);
++        // The rows move under the pointer: it marks again when it is moved.
++        g_hover = g_pointer;
++        g_moved = false;
++    }
++    g_active_until = now + 400;
++    return true;
++}
++
++// ---- What is where in a menu ----
++
++struct Entry {
++    void* component;
++    const char* id;
++    const char* kind;
++};
++std::span<const Entry> EntriesOf(const void* object) {
++    const auto* entries = Read<const Entry*>(object, 0x38);
++    const u32 count = Read<u32>(object, 0x40);
++    if (count == 0 || count > 256 || !Readable(entries, count * sizeof(Entry))) return {};
++    return {entries, count};
++}
++const Entry* EntryOf(const void* object, u64 id_at, bool kind = false) {
++    const char* id = *Game<const char*>(id_at);
++    for (const Entry& entry : EntriesOf(object)) {
++        if ((kind ? entry.kind : entry.id) == id) return id ? &entry : nullptr;
++    }
++    return nullptr;
++}
++u8* ComponentOf(const void* object, u64 id_at, bool kind = false) {
++    const Entry* entry = object ? EntryOf(object, id_at, kind) : nullptr;
++    constexpr size_t kMostRead = 0x80;  // of one without Read
++    return entry && Readable(entry->component, kMostRead) ? static_cast<u8*>(entry->component) : nullptr;
++}
++
++const char* Symbol(const char* text) {
++    const char* symbol = nullptr;
++    Game<SYSV void(const char**, const char*)>(kMakeSymbol)(&symbol, text);
++    return symbol;
++}
++
++// An entity's objects are in layers: its own, and more. Each is a vector: how many there are is beside them.
++struct Layer {
++    u64 unk_00;
++    void** objects;
++    u32 count;
++    u8 unk_14[0x1C];
++};
++static_assert(sizeof(Layer) == 0x30);
++
++void* RootOf(const void* entity) {
++    const auto* layers = entity ? Read<const Layer*>(entity, 0xB0) : nullptr;
++    return layers ? Read<void*>(Read<void*>(layers, 8), 0) : nullptr;
++}
++
++template <typename F>
++void EachObject(const void* entity, F&& each) {
++    const auto* layers = Read<const Layer*>(entity, 0xB0);
++    const u32 count = std::min(Read<u32>(entity, 0xB8), 16u);
++    for (u32 i = 0; i < count; ++i) {
++        const Layer layer = Read<Layer>(layers, s64(i * sizeof(Layer)));
++        for (u32 k = 0; k < std::min(layer.count, 0x1000u); ++k) {
++            if (void* object = Read<void*>(layer.objects, s64(k * 8))) each(object);
++        }
++    }
++}
++
++struct Rect {
++    float left = 1e9f, top = 1e9f, right = -1e9f, bottom = -1e9f;
++    bool Any() const { return right >= left && bottom >= top; }
++    void Add(Pointer p) {
++        left = std::min(left, p.x), right = std::max(right, p.x);
++        top = std::min(top, p.y), bottom = std::max(bottom, p.y);
++    }
++    void Add(const Rect& r) {
++        if (!r.Any()) return;
++        Add(Pointer{r.left, r.top});
++        Add(Pointer{r.right, r.bottom});
++    }
++    float Area() const { return (right - left) * (bottom - top); }
++    float MiddleY() const { return (top + bottom) * 0.5f; }
++    bool Has(Pointer p, float more) const {
++        return p.x >= left - more && p.x <= right + more && p.y >= top - more && p.y <= bottom + more;
++    }
++};
++
++alignas(64) u8 g_view[0x3000];  // the game's own (less than 0x2460 there), made again for each scene
++
++Pointer OnScreen(const float* place) {
++    // Two floats in one register: read as one double, whichever way the compiler returns a struct.
++    const double packed = Game<SYSV double(void*, const float*, u32, float*)>(kOnScreen)(g_view, place, 0, nullptr);
++    float xy[2];
++    std::memcpy(xy, &packed, 8);
++    return {xy[0], kHeight - xy[1]};
++}
++
++bool Hidden(const void* object) {
++    const u8* node = ComponentOf(object, kDrawNodeId);
++    return node && (node[0x7C] & 1);
++}
++
++// What an object draws, on the screen. Quads and texts have a width and a height; of anything else, its sphere.
++Rect DrawnBy(const void* object) {
++    static const char* const quad = Symbol("TexturedQuad");
++    static const char* const framed = Symbol("Scale9Quad");
++    static const char* const text = Symbol("Text");
++    const u8* node = ComponentOf(object, kDrawNodeId);
++    const u8* trans = ComponentOf(object, kTransId);
++    Rect rect;
++    if (!node || !trans || (node[0x7C] & 1)) return rect;
++    float sphere[4], to_world[9];
++    std::memcpy(sphere, node + 0x6C, 16);
++    std::memcpy(to_world, trans + 0x50, 36);
++    const float radius = sphere[3];
++    if (!(radius > 0.0f && radius < 1e5f)) return rect;
++    float across = radius, up = radius;
++    const float *x = to_world, *z = to_world + 6;
++    const float scale_x = std::hypot(x[0], x[1], x[2]), scale_z = std::hypot(z[0], z[1], z[2]);
++    bool drawn = false;
++    for (const auto& [c, id, kind] : EntriesOf(object)) {
++        if (!c) continue;
++        if (id == quad) {
++            across = Read<float>(c, 0xD0) * scale_x * 0.5f, up = Read<float>(c, 0xD4) * scale_z * 0.5f;
++        } else if (id == framed) {
++            across = (Read<float>(c, 0xD4) + Read<float>(c, 0xDC) + Read<float>(c, 0xE0)) * scale_x * 0.5f;
++            up = (Read<float>(c, 0xD8) + Read<float>(c, 0xE4) + Read<float>(c, 0xE8)) * scale_z * 0.5f;
++        } else if (id == text) {
++            up = Read<float>(c, 0xFC) * scale_z * 0.75f;  // a line's; its height is that of the room it has
++        }
++        drawn |= id != *Game<const char*>(kDrawNodeId) && id != *Game<const char*>(kTransId);
++    }
++    if (!drawn || !(scale_x > 0.0f) || !(scale_z > 0.0f)) return rect;
++    across = std::clamp(across, 0.0f, radius), up = std::clamp(up, 0.0f, radius);
++    for (int corner = 0; corner < 4; ++corner) {
++        const float a = (corner & 1 ? across : -across) / scale_x, b = (corner & 2 ? up : -up) / scale_z;
++        const float place[3] = {sphere[0] + x[0] * a + z[0] * b, sphere[1] + x[1] * a + z[1] * b, sphere[2] + x[2] * a + z[2] * b};
++        rect.Add(OnScreen(place));
++    }
++    // What is behind a whole menu is not the menu.
++    const float width = rect.right - rect.left, height = rect.bottom - rect.top;
++    if (!(width < 1300.0f) || !(height < 1000.0f) || (height >= 700.0f && width > 200.0f)) return {};
++    return rect;
++}
++
++void AddDrawn(std::vector<Rect>& drawn, const void* entity, int depth, int& left) {
++    if (!entity || Hidden(RootOf(entity))) return;
++    EachObject(entity, [&](void* object) {
++        if (left <= 0 || Hidden(object)) return;
++        --left;
++        if (ComponentOf(object, kListId)) return;  // its rows are not this one's
++        if (const Rect rect = DrawnBy(object); rect.Any()) drawn.push_back(rect);
++        const u8* instance = depth > 0 ? ComponentOf(object, kInstanceId, true) : nullptr;
++        if (instance) AddDrawn(drawn, Read<const void*>(instance, 0x50), depth - 1, left);
++    });
++}
++
++Rect RectOf(const void* object) {
++    Rect rect;
++    const void* entity = Read<const void*>(object, 0);
++    if (RootOf(entity) == object) {
++        int left = 200;
++        std::vector<Rect> drawn;
++        AddDrawn(drawn, entity, 3, left);
++        for (const Rect& r : drawn) rect.Add(r);
++    } else {
++        rect = DrawnBy(object);
++    }
++    if (rect.Any()) return rect;
++    const u8* trans = ComponentOf(object, kTransId);
++    if (!trans) return rect;
++    float place[3];
++    std::memcpy(place, trans + 0x74, 12);
++    const Pointer p = OnScreen(place);
++    rect.Add(Pointer{p.x - 100.0f, p.y - 16.0f});
++    rect.Add(Pointer{p.x + 100.0f, p.y + 16.0f});
++    return rect;
++}
++
++struct Target {
++    void* receiver = nullptr;
++    void* list = nullptr;
++    s64 row = -1;
++    bool still = false;   // a list that does not move by itself: nothing to mark
++    bool middle = false;  // one that keeps the marked row in its place
++    Rect rect;
++};
++
++using Receivers = std::vector<Target>;
++
++void AddRows(const Target& of, u64 items, s64 count, Receivers& out) {
++    u8* const list = static_cast<u8*>(of.list);
++    u8* const end = list + items;
++    int left = 64;
++    for (u8* node = Read<u8*>(end, 0); node && node != end && left-- > 0; node = Read<u8*>(node, 0)) {
++        const s32 row = Read<s32>(node, -8);
++        const void* entity = Read<const void*>(node, -16);
++        void* root = RootOf(entity);
++        if (row < 0 || row >= count || !root || Hidden(root)) continue;
++        const u8* receiver = ComponentOf(root, kReceiverId, true);
++        constexpr s32 kDisabled = 2;
++        if (receiver && Read<s32>(receiver, 0x18) == kDisabled) continue;
++        const SettingsRow kind = SettingsRowOf(list, row);
++        if (kind == SettingsRow::Header) continue;
++        Target target = of;
++        target.row = row;
++        target.still |= kind == SettingsRow::Still;
++        target.rect = RectOf(root);
++        out.push_back(target);
++    }
++}
++
++// All that a scene has to mark, on the screen now.
++Receivers TargetsOf(u8* input) {
++    Receivers out;
++    const void* entity = Read<const void*>(Read<const void*>(input, 8), 0);
++    void* scene = ComponentOf(RootOf(entity), kSceneId);
++    void* camera = scene ? Game<SYSV void*(void*, s32)>(kCameraOf)(scene, 0) : nullptr;
++    if (!camera) return out;
++    const float size[2] = {kWidth, kHeight};
++    Game<SYSV void*(void*, void*, const float*)>(kMakeView)(g_view, camera, size);
++    const u64 first = Read<u64>(input, 0x50), last = Read<u64>(input, 0x58);
++    for (u64 at = first; at + 16 <= last && at - first < 16 * 256; at += 16) {
++        u8* receiver = Read<u8*>(reinterpret_cast<const void*>(at), 0);
++        if (!receiver) continue;
++        const s32 own_pad = Read<s32>(receiver, 0x50);
++        if (!Game<SYSV bool(void*, void*, s32)>(kCanMark)(input, receiver, own_pad >= 0 ? own_pad : g_pad)) continue;
++        Target target{.receiver = receiver};
++        const void* object = Read<const void*>(receiver, 8);
++        u8* list = object ? ComponentOf(object, kListId) : nullptr;
++        if (!object || (own_pad >= 0 && own_pad != g_pad)) continue;
++        const void* data = list ? Read<const void*>(list, 0x78) : nullptr;
++        if (!list) {
++            target.rect = RectOf(object);
++            out.push_back(target);
++        } else if (data) {
++            const s64 count = s64(Game<SYSV u64(const void*)>(kRowCount)(data));
++            target.list = list;
++            target.still = Read<u8>(list, 0x18) != 0;
++            target.middle = Read<u8>(list, 0x2A8) != 0;
++            AddRows(target, 0x20, count, out);
++            if (target.middle) AddRows(target, 0x110, count, out);
++        }
++    }
++    std::erase_if(out, [](const Target& t) {
++        return !t.rect.Any() || t.rect.right < 0 || t.rect.left > kWidth || t.rect.bottom < 0 || t.rect.top > kHeight;
++    });
++    return out;
++}
++
++// The smallest that the pointer is in; else the nearest one it is just beside (rows have room between them).
++const Target* Under(const Receivers& targets, Pointer p) {
++    const Target* best = nullptr;
++    for (const float more : {0.0f, 10.0f}) {
++        for (const Target& t : targets) {
++            if (!t.rect.Has(p, more)) continue;
++            const float nearer = best ? std::abs(t.rect.MiddleY() - p.y) - std::abs(best->rect.MiddleY() - p.y) : 0.0f;
++            const bool alike = best && std::abs(t.rect.Area() - best->rect.Area()) < 0.35f * best->rect.Area();
++            if (!best || (alike || more > 0.0f ? nearer < 0.0f : t.rect.Area() < best->rect.Area())) best = &t;
++        }
++        if (best) return best;
++    }
++    return nullptr;
++}
++
++// ---- A list's bar ----
++
++struct Bar {
++    Target target;  // of its list; the row is where it is dragged to
++    Rect track;
++    float thumb = 0.0f;  // how high what moves in it is
++    float middle = 0.0f; // and where
++};
++
++void* ObjectOf(const void* entity, u32 id) {
++    const auto* layers = entity ? Read<const Layer*>(entity, 0xB0) : nullptr;
++    const u32 layer = id >> 12 & 0xF, index = id & 0xFFF;
++    if (!layers || layer >= Read<u32>(entity, 0xB8)) return nullptr;
++    const Layer objects = Read<Layer>(layers, s64(layer * sizeof(Layer)));
++    return index < objects.count ? Read<void*>(objects.objects, s64(index * 8)) : nullptr;
++}
++
++const void* EntityIn(const void* object) {
++    const u8* instance = ComponentOf(object, kInstanceId, true);
++    return instance ? Read<const void*>(instance, 0x50) : nullptr;
++}
++
++// The bar of a scene's list with the pointer on it, or beside it: it is thin.
++bool BarUnder(const u8* input, const Receivers& targets, Pointer p, Bar& bar) {
++    static const char* const kBar = Symbol("UIScrollbar");
++    const void* list = nullptr;
++    for (const Target& target : targets) {
++        if (!target.list || target.list == list || target.still) continue;
++        list = target.list;
++        const void* entity = Read<const void*>(Read<const void*>(list, 8), 0);
++        const u32 id = Read<u32>(list, 0x298);
++        const void* drawn_by = id != *Game<const u32>(kNoObject) ? EntityIn(ObjectOf(entity, id)) : nullptr;
++        if (!drawn_by) {  // the scene's, moved by something else
++            EachObject(Read<const void*>(Read<const void*>(input, 8), 0), [&](void* object) {
++                const void* inside = drawn_by || Hidden(object) ? nullptr : EntityIn(object);
++                const void* root = inside ? RootOf(inside) : nullptr;
++                if (root && std::ranges::any_of(EntriesOf(root), [](const Entry& e) { return e.id == kBar; })) drawn_by = inside;
++            });
++        }
++        std::vector<Rect> drawn;
++        int left = 100;
++        AddDrawn(drawn, drawn_by, 2, left);
++        bar = {.target = target};
++        for (const Rect& r : drawn) bar.track.Add(r);
++        if (!bar.track.Any()) continue;
++        const float height = bar.track.bottom - bar.track.top;
++        if (const float middle = (bar.track.left + bar.track.right) * 0.5f; bar.track.right - bar.track.left > 40.0f) {
++            bar.track.left = middle - 10.0f, bar.track.right = middle + 10.0f;  // only how long it is was known
++        }
++        for (const Rect& r : drawn) {
++            const float h = r.bottom - r.top;
++            if (h > 4.0f && h < height * 0.6f && (bar.thumb == 0.0f || h > bar.thumb)) bar.thumb = h, bar.middle = r.MiddleY();
++        }
++        if (g_clicked) {
++            Log("mouse: a bar: %.0f, %.0f to %.0f, %.0f, its part %.0f high at %.0f", bar.track.left, bar.track.top,
++                bar.track.right, bar.track.bottom, bar.thumb, bar.middle);
++        }
++        if (height > 100.0f && p.x >= bar.track.left - 16.0f && p.x <= bar.track.right + 16.0f && p.y >= bar.track.top - 8.0f &&
++            p.y <= bar.track.bottom + 8.0f) {
++            return true;
++        }
++    }
++    return false;
++}
++
++struct Drag {
++    void* input = nullptr;  // none: nothing is dragged
++    Bar bar;
++    float held_at = 0.0f;  // how far below the middle of what moves
++    u64 seen = 0;          // when its scene last looked
++} g_drag;
++
++// The row for where the bar is held now; the nearest one that can be marked.
++s64 DraggedTo() {
++    const Bar& bar = g_drag.bar;
++    const s64 count = s64(Game<SYSV u64(const void*)>(kRowCount)(Read<const void*>(bar.target.list, 0x78)));
++    const float room = bar.track.bottom - bar.track.top - bar.thumb;
++    if (count <= 0 || room <= 0.0f) return -1;
++    const float part = std::clamp((g_pointer.y - g_drag.held_at - bar.track.top - bar.thumb * 0.5f) / room, 0.0f, 1.0f);
++    const s64 row = std::lround(double(part) * double(count - 1));
++    const auto can = [&](s64 r) {
++        return r >= 0 && r < count && Game<SYSV bool(const void*, u64)>(kCanBeMarked)(Read<const void*>(bar.target.list, 0x78), u64(r));
++    };
++    for (s64 away = 0; away < 50; ++away) {
++        if (can(row + away)) return row + away;
++        if (can(row - away)) return row - away;
++    }
++    return -1;
++}
++
++// ---- Which scene has the pointer ----
++
++struct Found {
++    void* input;
++    size_t targets;
++    bool under;
++};
++struct Frame {
++    u64 began = 0;
++    std::vector<Found> scenes;  // in the order they are gone through, which is the one they are drawn in
++} g_frame, g_last_frame;
++
++std::string NameOf(const void* input) {
++    const void* entity = Read<const void*>(Read<const void*>(input, 8), 0);
++    const void* resource = entity ? Read<const void*>(entity, 0x120) : nullptr;
++    const char* path = resource ? Read<const char*>(resource, 8) : nullptr;
++    return path && Readable(path, 64) ? std::string(path, strnlen(path, 63)) : "?";
++}
++
++void LogClick(const u8* input, const Receivers& targets, const Target* target) {
++    static int logged = 0;
++    if (++logged > 60) return;
++    Log("mouse: click at %.0f, %.0f in %s (%d things, pad %d, by pads %d)", g_pointer.x, g_pointer.y, NameOf(input).c_str(),
++        int(targets.size()), g_pad, int(input[0x178]));
++    for (const Target& t : targets) {
++        Log("mouse:  %s %s row %d%s%s: %.0f, %.0f to %.0f, %.0f", &t == target ? "*" : " ", t.list ? "list" : "thing", int(t.row),
++            t.still ? " (still)" : "", t.middle ? " (middle)" : "", t.rect.left, t.rect.top, t.rect.right, t.rect.bottom);
++    }
++}
++
++// Marks it. Whether it was marked already.
++bool Mark(u8* input, const Target& target, s32 pad) {
++    void* marked = Game<SYSV void*(void*, s32)>(kMarked)(input, input[0x178] ? pad : 0);
++    bool already = marked == target.receiver;
++    if (!already && input[0xA4] == 0) {
++        Game<SYSV void(void*, void*, s32, u32)>(kMark)(input, target.receiver, pad, 1);
++    }
++    if (target.list && !target.still) {
++        const s64 row = Game<SYSV s64(void*, bool)>(kFocusedRow)(target.list, true);
++        if (row != target.row) {
++            already = false;
++            Game<SYSV bool(void*, u64)>(kFocusRow)(target.list, u64(target.row));
++        }
++    }
++    return already;
++}
++
++// Each menu's first time, for the log: whether anything in it can be marked.
++void LogScene(const void* input, size_t targets) {
++    static std::vector<std::pair<const void*, bool>> known;
++    const auto it = std::ranges::find(known, input, &std::pair<const void*, bool>::first);
++    if (it != known.end() && (it->second || targets == 0)) return;
++    if (it == known.end()) {
++        if (known.size() >= 150) return;
++        known.emplace_back(input, targets > 0);
++    } else {
++        it->second = true;
++    }
++    const u64 bytes = Read<u64>(input, 0x58) - Read<u64>(input, 0x50);
++    Log("mouse: %s: %d things, %d to mark now%s", NameOf(input).c_str(), int(bytes / 16), int(targets), g_wrong ? ", not all as expected" : "");
++}
++
++// What is to be marked by the scene that looked, once g_mutex is free: the game's code goes on from there.
++struct Task {
++    Target target;
++    s32 pad = 0;
++    bool wanted = false, clicked = false;
++};
++
++void Look(u8* input, Task& task) {
++    const u64 now = GetTickCount64();
++    // A scene again: the next frame.
++    if (std::ranges::any_of(g_frame.scenes, [&](const Found& f) { return f.input == input; })) {
++        g_last_frame = std::move(g_frame);
++        g_frame = {.began = now};
++    }
++    const Receivers targets = TargetsOf(input);
++    LogScene(input, targets.size());
++    if (g_drag.input) {
++        if (g_drag.input != input) return;
++        g_drag.seen = now;
++        const bool there = std::ranges::any_of(targets, [](const Target& t) { return t.list == g_drag.bar.target.list; });
++        const s64 row = there ? DraggedTo() : -1;
++        if (row >= 0 && row != Game<SYSV s64(void*, bool)>(kFocusedRow)(g_drag.bar.target.list, true)) {
++            task = {.target = g_drag.bar.target, .pad = g_pad, .wanted = true};
++            task.target.row = row;
++        }
++        if (!g_held || !there) {
++            g_drag = {};
++            g_hover = g_pointer;
++            g_moved = false;
++        }
++        return;
++    }
++    const Target* target = Under(targets, g_pointer);
++    Bar bar;
++    const bool on_bar = g_clicked && !target && BarUnder(input, targets, g_pointer, bar);
++    if (g_frame.scenes.empty()) g_frame.began = now;
++    g_frame.scenes.push_back({input, targets.size(), target || on_bar});
++
++    if ((!target && !on_bar) || now - g_last_frame.began > 250) return;
++    const auto top = std::find_if(g_last_frame.scenes.rbegin(), g_last_frame.scenes.rend(), [](const Found& f) { return f.under; });
++    if (top == g_last_frame.scenes.rend() || top->input != input) return;
++    if (g_clicked) {
++        if (g_last_frame.began < g_clicked) return;  // looked before the click
++        if (on_bar) {
++            // Held where it is; beside what moves, that comes to the pointer.
++            const float away = g_pointer.y - bar.middle;
++            g_drag = {.input = input, .bar = bar, .held_at = std::abs(away) <= bar.thumb * 0.5f ? away : 0.0f, .seen = now};
++            g_clicked = 0;
++            return;
++        }
++        LogClick(input, targets, target);
++        task = {.target = *target, .pad = g_pad, .wanted = true, .clicked = true};
++        g_clicked = 0;
++        g_hover = g_pointer;
++        g_moved = false;
++    } else if (g_moved) {
++        g_hover = g_pointer;
++        g_moved = false;
++        const bool sliding = target->list && Read<s32>(target->list, 0xC0) != 0;
++        if (!target->middle && !target->still && !sliding && g_presses.empty()) {
++            task = {.target = *target, .pad = g_pad, .wanted = true};
++        }
++    }
++}
++
++template <size_t N>
++SYSV void Poll(u8* input);
++using PollFunction = SYSV void(u8*);
++PollFunction* g_game_polls[2] = {};
++
++template <size_t N>
++SYSV void Poll(u8* input) {
++    g_game_polls[N](input);
++    Task task;
++    {
++        std::lock_guard lock(g_mutex);
++        if (g_broken || (GetTickCount64() > g_active_until && !g_drag.input)) return;
++        static int wrong = 0;
++        g_wrong = false;
++        Look(input, task);
++        if (g_wrong && wrong < 5) Log("mouse: something in %s is not as expected (%#llx)", NameOf(input).c_str(), (unsigned long long)g_wrong_at);
++        wrong = g_wrong ? wrong + 1 : std::max(wrong - 1, 0);
++        if (wrong >= 2000) {
++            g_broken = true;
++            g_clicked = 0;
++            Log("mouse: the menus are not as this knows them; the mouse is off until the next start");
++            return;
++        }
++    }
++    if (!task.wanted) return;
++    const bool already = Mark(input, task.target, task.pad);
++    if (!task.clicked || (!already && task.target.middle)) return;
++    std::lock_guard lock(g_mutex);
++    AddPress(kCross, GetTickCount64() + (already ? 0 : kSettles));
++}
++
++}  // namespace
++
++// The buttons that the mouse holds down on its player's pad now (lib_pad.cpp, every 4 ms).
++u32 MouseButtons() {
++    static u32 last = 0;
++    const bool menus = InMenus();
++    std::unique_lock lock(g_mutex, std::try_to_lock);  // never waits: the pads' lock is held here
++    if (!lock) return last;
++    last = 0;
++    const u64 now = GetTickCount64();
++    if (g_drag.input && (!menus || now - g_drag.seen > 500)) g_drag = {};  // its menu has gone
++    if (g_presses.empty() && !g_clicked) return 0;
++    if (!menus) {
++        g_presses.clear();
++        g_clicked = 0;
++        return 0;
++    }
++    // Nothing to mark anywhere ("press green to go on"): a click is green. Beside all there is, it is nothing.
++    if (g_clicked && now - g_clicked > 150) {
++        const auto empty = [now](const Frame& frame) {
++            return now - frame.began > 400 || std::ranges::none_of(frame.scenes, [](const Found& f) { return f.targets > 0; });
++        };
++        const bool nothing = empty(g_last_frame) && empty(g_frame);
++        Log("mouse: click at %.0f, %.0f: %s", g_pointer.x, g_pointer.y, nothing ? "a screen with nothing to mark" : "nothing there");
++        if (nothing) AddPress(kCross, now);
++        g_clicked = 0;
++    }
++    while (!g_presses.empty() && now >= g_presses.front().until + kBetween) g_presses.pop_front();
++    if (g_presses.empty()) return 0;
++    const Press& press = g_presses.front();
++    return last = now >= press.from && now < press.until ? press.button : 0;
++}
++
++// A menu got a button from that pad of the game's (settings_page.cpp): the mouse's, when it is pressing one.
++void SawButtonOf(s32 pad) {
++    std::lock_guard lock(g_mutex);
++    if (g_presses.empty() || pad < 0 || pad > 7 || pad == g_pad || GetTickCount64() < g_presses.front().from) return;
++    Log("mouse: its pad is %d in the game", pad);
++    g_pad = pad;
++}
++
++void PatchMouseMenus(int player) {
++    if (Option("rb4_mouse_menus") == "false") return;
++    g_pad = player - 1;
++    const u64 base = GameImageBase();
++    if (*reinterpret_cast<const u64*>(base + kPollSlots[1]) != base + kPolls[1]) {
++        Log("mouse: not where version 2.21 has it (%#llx); left out", (unsigned long long)kPollSlots[1]);
++        return;
++    }
++    // The first can be settings_page.cpp's by now, which calls the game's.
++    PollFunction* const ours[] = {&Poll<0>, &Poll<1>};
++    for (size_t i = 0; i < 2; ++i) {
++        auto* slot = reinterpret_cast<u64*>(base + kPollSlots[i]);
++        g_game_polls[i] = reinterpret_cast<PollFunction*>(*slot);
++        *slot = reinterpret_cast<u64>(ours[i]);
++    }
++    SDL_AddEventWatch(&OnEvent, nullptr);
++    Log("mouse: in the menus, for player %d", player);
++}
++
++}  // namespace rb4
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 5c14a914..dab17793 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -92,6 +92,8 @@ void PatchLyrics();       // lyrics.cpp
+ void PatchVisuals();      // visuals.cpp
+ void PatchTitleScreen();  // title_screen.cpp
+ void PatchSearchTyping();  // search_typing.cpp
++void PatchMouseMenus(int player);  // mouse_menus.cpp
++int MousePlayer();  // lib_pad.cpp
+ void InstallDrumTiming(u64 base);  // drum_timing.cpp
+ void InstallExpertPlus(u64 base);  // expert_plus_menu.cpp
+ u8* GameNearMemory(size_t size, uintptr_t near_address);  // song_sources.cpp: executable, a rel32 from the game
+@@ -776,6 +778,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchVisuals();
+     PatchTitleScreen();
+     PatchSearchTyping();
++    PatchMouseMenus(MousePlayer());
+     InstallDrumTiming(g_image.base);
+     InstallExpertPlus(g_image.base);
+     g_prepared = true;
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index 63c36822..108c5414 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <cstdio>
+ #include <cstring>
+ #include <functional>
+@@ -40,6 +41,9 @@
+ #include "rb4native/host/visuals.h"
+ 
+ namespace rb4 {
++
++void SawButtonOf(s32 pad);  // mouse_menus.cpp
++
+ namespace {
+ 
+ constexpr u64 kEnterSlot = 0x1973900, kEnter = 0xC41BA0;
+@@ -58,10 +62,14 @@ constexpr u64 kSetData = 0x8B7450;     // UIListCom's
+ constexpr u64 kFocusedRow = 0x8B7E40;  // UIListCom's
+ constexpr u64 kFocusRow = 0x8B80D0;    // UIListCom's: to the row with this number
+ constexpr u64 kMoveFocus = 0x8BE230;   // UIListCom's, for up and down: a row on, the list with it
+-constexpr u64 kFillList = 0x8B7920;    // UIListCom's: its rows where they are when it does not scroll
++constexpr u64 kSlide = 0x8BABF0;       // UIListCom's: the list's slide, as far as it is by now
++constexpr u64 kSlideCalls[] = {0x8BAB42, 0x8BE5F2, 0x8BECD9, 0x8BED4B};
++constexpr u64 kAddItem = 0x8BBAD0;     // UIListCom's: a row more, at its end (true) or above the first
++constexpr u64 kAddItemCalls[] = {0x8B7988, 0x8BE4BA, 0x8BE58B, 0x8BEC84, 0x8BECFC};
+ constexpr u64 kGoto = 0xBB5D40;        // RBMetaState's: layout, whether to say so
+ constexpr u64 kMetaState = 0x1AFF588;  // +0x18 the layout shown, +0x1c the one being gone to
+ constexpr u64 kListClass = 0x1AC9038;  // UIListCom's id
++constexpr u64 kTransClass = 0x19E46E8; // Trans's: +0x30 where it is, +0x50 its size and turn
+ constexpr u64 kLocale = 0x19FDE08;     // the number of tokens, them in the order of their addresses, their texts
+ constexpr u64 kPlaySound = 0x7C70, kSounds = 0x19C5638;
+ 
+@@ -354,6 +362,90 @@ void AddTitle() {
+     locale->count = s32(count + 1);
+ }
+ 
++// How far the rows have slid the game reads from where the first and the last are, and forgets that a list can be drawn
++// larger than it is, as ours is: up, the rows went the wrong way and then jumped into their place. While it reads them,
++// they are as far from the list's start as they would be in a list of the usual size.
++class UsualSize {
++public:
++    explicit UsualSize(u8* list) {
++        const u8* trans = *reinterpret_cast<u8* const*>(list + 0x60);
++        if (list != g_page.list || !trans || *reinterpret_cast<const s32*>(list + 0x26C) == 0) return;
++        const float* start = reinterpret_cast<const float*>(list + 0xA8);
++        float size[3];
++        for (int i = 0; i < 3; ++i) {
++            const float* axis = reinterpret_cast<const float*>(trans + 0x50) + i * 3;
++            size[i] = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
++            if (!(size[i] > 0.01f)) return;
++        }
++        u8* const end = list + 0x20;
++        u8* const items[] = {*reinterpret_cast<u8**>(end), *reinterpret_cast<u8**>(end + 8)};
++        for (u8* item : items) {
++            float* place = item != end ? PlaceOf(item) : nullptr;
++            if (!place || (m_count && m_rows[0].place == place)) continue;
++            Saved& row = m_rows[m_count++];
++            row.place = place;
++            for (int i = 0; i < 3; ++i) {
++                row.was[i] = place[i];
++                place[i] = start[i] + (place[i] - start[i]) / size[i];
++            }
++        }
++    }
++    void PutBack() const {
++        for (int i = 0; i < m_count; ++i) std::copy_n(m_rows[i].was, 3, m_rows[i].place);
++    }
++
++private:
++    struct Saved {
++        float* place;
++        float was[3];
++    };
++    static float* PlaceOf(const u8* item) {  // its entity's first object's Trans
++        struct Entry {
++            u8* component;
++            const char* id;
++            u64 unk_10;
++        };
++        const u8* entity = *reinterpret_cast<u8* const*>(item - 0x10);
++        if (!entity) return nullptr;
++        const u8* layer = *reinterpret_cast<u8* const*>(entity + 0xB0);
++        const u8* object = **reinterpret_cast<u8* const* const*>(layer + 8);
++        const auto* entries = *reinterpret_cast<const Entry* const*>(object + 0x38);
++        const u32 count = *reinterpret_cast<const u32*>(object + 0x40);
++        const char* trans = *Game<const char*>(kTransClass);
++        for (u32 i = 0; i < count; ++i) {
++            if (entries[i].id == trans) return reinterpret_cast<float*>(entries[i].component + 0x30);
++        }
++        return nullptr;
++    }
++
++    Saved m_rows[2];
++    int m_count = 0;
++};
++
++SYSV void Slide(u8* list) {
++    s32& sliding = *reinterpret_cast<s32*>(list + 0xC0);
++    const auto slide = [list, &sliding] {
++        if (sliding != 0) UsualSize{list};  // it places every row again
++        Game<SYSV void(void*)>(kSlide)(list);
++    };
++    constexpr s32 kGoingUp = 2;
++    if (list != g_page.list || sliding != kGoingUp) return slide();
++    // For the same reason it takes the last row away too early: with room for one more it stays, and goes at the end.
++    s32& shown = *reinterpret_cast<s32*>(list + 0x230);
++    ++shown;
++    slide();
++    --shown;
++    if (sliding != 0) return;
++    sliding = kGoingUp;
++    slide();
++}
++
++SYSV void AddItem(u8* list, bool at_end) {
++    const UsualSize size(list);
++    Game<SYSV void(void*, bool)>(kAddItem)(list, at_end);
++    size.PutBack();
++}
++
+ void* ListOf(void* provider) {  // the UIListCom beside it, among its object's components
+     struct Entry {
+         void* component;
+@@ -381,6 +473,8 @@ SYSV void Enter(void* provider) {
+     g_sliding = false;
+     *reinterpret_cast<void**>(self + 0x18) = g_page.list;
+     if (!g_page.list) return;
++    // Over before the mouse's wheel comes to the next row (mouse_menus.cpp): its scroll_time.
++    *reinterpret_cast<float*>(static_cast<u8*>(g_page.list) + 0x270) = 0.05f;
+     AtStart();
+     AddTitle();
+     Game<SYSV void(void*)>(kClearRows)(g_page.data);
+@@ -455,14 +549,12 @@ void Focus(s64 row) {
+     Game<SYSV bool(void*, u64)>(kFocusRow)(g_page.list, u64(row));
+ }
+ 
+-// As the list's own code does where it has to stand still.
++// The slide goes to its end at once, as its last frame does: with no time left.
+ void EndSlide() {
+     u8* list = static_cast<u8*>(g_page.list);
+-    s32& sliding = *reinterpret_cast<s32*>(list + 0xC0);
+-    if (sliding == 0) return;
+-    sliding = 0;
+-    *reinterpret_cast<s32*>(list + 0x50) = 0; // the rows it is away from its place
+-    Game<SYSV void(void*)>(kFillList)(list);
++    if (*reinterpret_cast<const s32*>(list + 0xC0) == 0) return;
++    *reinterpret_cast<float*>(list + 0xC8) = 0.0f;
++    Slide(list);
+ }
+ 
+ // Whether a scene's input is that of our page, and it is on the screen: not the Start menu's, over the page.
+@@ -472,13 +564,15 @@ bool OnPage(void* input) {
+            EntityOf(input) == EntityOf(g_page.provider);
+ }
+ 
+-// The message's nodes: 2 whose, 3 the button (12 to 15: up, right, down, left), 4 what it does (1 confirms, 2 goes back).
++// The message's nodes: 2 whose, 3 the button (12 to 15: up, right, down, left), 4 what it does (1 confirms, 2 goes back),
++// 5 its pad.
+ SYSV Node* ButtonDown(Node* result, void* input, void* message) {
+     const auto pass = [&] {
+         return Game<SYSV Node*(Node*, void*, void*)>(kButton)(result, input, message);
+     };
+-    if (!OnPage(input)) return pass();
+     const Node* nodes = (*reinterpret_cast<Message**>(static_cast<u8*>(message) + 8))->nodes;
++    if (nodes[5].type == kInt) SawButtonOf(nodes[5].integer);
++    if (!OnPage(input)) return pass();
+     const s32 button = nodes[3].integer, action = nodes[4].integer;
+     const s64 at = Focused();
+     if (at < 0) return pass();
+@@ -596,6 +690,11 @@ void ChangePauseRow(u32 page, size_t at, int step) {
+     if (at < rows.size()) Change(*rows[at].row, step, rows[at].row->kind != Row::Slider);
+ }
+ 
++SettingsRow SettingsRowOf(const void* list, s64 row) {
++    if (!list || list != g_page.list || !Ours(Layout()) || row < 0 || row >= s64(Rows())) return SettingsRow::None;
++    return g_sliding ? SettingsRow::Still : IsHeader(row) ? SettingsRow::Header : SettingsRow::None;
++}
++
+ bool InSettingsMenus() {
+     const s32 layout = Layout();
+     return layout == kMainMenu || Ours(layout);
+@@ -621,6 +720,10 @@ void PatchSettingsPage() {
+     for (const auto& s : slots) *reinterpret_cast<void**>(base + s.slot) = s.host;
+     const GameCall stage[] = {{kHasStageCall, kHasStage, reinterpret_cast<void*>(&HasStage), 0xE9}};
+     RedirectCalls("settings: the stage behind the pages", stage);
++    std::vector<GameCall> rows;
++    for (const u64 at : kSlideCalls) rows.push_back({at, kSlide, reinterpret_cast<void*>(&Slide)});
++    for (const u64 at : kAddItemCalls) rows.push_back({at, kAddItem, reinterpret_cast<void*>(&AddItem)});
++    RedirectCalls("settings: the rows' slide", rows);
+     Log("settings: RB4PC Settings is in the main menu's Settings");
+ }
+ 
+diff --git a/src/rb4native/host/settings_page.h b/src/rb4native/host/settings_page.h
+index ddca883b..b4e7a8a8 100644
+--- a/src/rb4native/host/settings_page.h
++++ b/src/rb4native/host/settings_page.h
+@@ -14,6 +14,10 @@ namespace rb4 {
+ bool InSettingsMenus();  // the main menu or one of our pages is on the screen
+ void PatchSettingsPage();
+ 
++// For the mouse (mouse_menus.cpp): what a row of a list is when it is our page's. Still: a slider is being moved.
++enum class SettingsRow { None, Header, Still };
++SettingsRow SettingsRowOf(const void* list, s64 row);
++
+ // The Start menu's pages of "Graphics" (start_menu.cpp): 0 the picture, 1 its quality, 2 the ray tracing, which has no
+ // rows when it is off. Only what is changed without a restart, at once and in rb4_options.toml.
+ constexpr u32 kPausePages = 3;
+-- 
+2.43.0
+

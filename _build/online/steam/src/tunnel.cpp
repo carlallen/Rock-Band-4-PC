@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 namespace {
@@ -45,9 +46,34 @@ void Say(const std::string& text) {
     std::fflush(stdout);
 }
 
+static std::mutex g_answer_mutex;
+static std::optional<uint64_t> g_input_answer;
+
+void AskLauncher(const std::string& question, const std::vector<std::pair<uint64_t, std::string>>& choices) {
+    std::string line = "ASK\t" + question;
+    for (const auto& [number, name] : choices) {
+        line += "\t" + std::to_string(number) + "\t" + name;
+    }
+    TakeAnswer(); // to an earlier question
+    Say(line);
+}
+
+std::optional<uint64_t> TakeAnswer() {
+    std::lock_guard lock(g_answer_mutex);
+    return std::exchange(g_input_answer, std::nullopt);
+}
+
 void QuitWithInput() {
     std::thread([] {
-        while (std::getchar() != EOF) {
+        std::string line;
+        for (int c; (c = std::getchar()) != EOF;) {
+            if (c != '\n') {
+                line += static_cast<char>(c);
+                continue;
+            }
+            std::lock_guard lock(g_answer_mutex);
+            g_input_answer = std::strtoull(line.c_str(), nullptr, 10);
+            line.clear();
         }
         g_quit = true;
     }).detach();

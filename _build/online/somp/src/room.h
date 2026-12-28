@@ -71,6 +71,7 @@ private:
         std::optional<uint32_t> show_songs; // their game can vote; how long the shows they lead are
         std::vector<ShowSongs::Known> show_known; // of the songs asked about; empty until answered
         std::optional<size_t> show_vote;
+        std::optional<bool> two_guitars; // their switch; empty: a game that does not know the band's
     };
 
     // Someone who started the song, also after they left.
@@ -192,6 +193,8 @@ private:
     void OnDifficulty(uint32_t difficulty, MemberEntry& member);
 
     // Play a Show: show.cpp.
+    bool OnTwoGuitars(RakNet::BitStream& data, MemberEntry& member);
+    bool band_two_guitars = false;
     bool OnShowMessage(std::string_view name, RakNet::BitStream& data, MemberEntry& member);
     void SendNumbers(const char* name, const ShowNumbers& numbers);
     void StartShow();

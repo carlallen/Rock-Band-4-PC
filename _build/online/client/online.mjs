@@ -2,7 +2,7 @@
 // has the server: this PC joins them. With nobody, this PC has the server, and friends who go online later join it.
 // The launcher starts the game itself (Play), with the folder that userdata\online\ready names, while that is there.
 import { spawn } from 'node:child_process';
-import { rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLAYERS, ensurePlayer, hostId } from './player.mjs';
@@ -20,6 +20,10 @@ const AGAIN_SECONDS = 60; // before the friend who could not be joined is tried 
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const READY = join(ONLINE_DATA, 'ready');
+// A question of Steam's programs for the launcher (a line for it, then two for each choice), and its answer: a choice's
+// number, or 0.
+const ASK = join(ONLINE_DATA, 'ask');
+const ANSWER = join(ONLINE_DATA, 'answer');
 const config = loadConfig();
 
 let last = '';
@@ -31,17 +35,37 @@ function say(line) {
   }
 }
 
+function noQuestion() {
+  rmSync(ASK, { force: true });
+  rmSync(ANSWER, { force: true });
+}
+
 // One of Steam's two programs, which ends when its input closes, so with this one too. Its exit code.
 function program(name, args, onLine) {
   return new Promise((resolve) => {
     const child = spawn(join(STEAM_FOLDER, name), [...args, '--until-input-closes'],
       { cwd: STEAM_FOLDER, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
     child.stdin.on('error', () => {});
+    const answers = setInterval(() => {
+      if (existsSync(ANSWER)) {
+        child.stdin.write(`${readFileSync(ANSWER, 'utf8').trim()}\n`);
+        noQuestion();
+      }
+    }, 300);
     let rest = '';
     child.stdout.setEncoding('utf8').on('data', (data) => {
       const lines = (rest + data).split('\n');
       rest = lines.pop();
       lines.forEach((line) => {
+        const question = /^\S+ {2}ASK\t(.*?)\r?$/.exec(line)?.[1];
+        if (question !== undefined) {
+          noQuestion();
+          if (question) {
+            writeFileSync(`${ASK}.new`, question.split('\t').join('\n'));
+            renameSync(`${ASK}.new`, ASK); // whole when it is there
+          }
+          return;
+        }
         say(line);
         onLine(line, child);
       });
@@ -50,7 +74,11 @@ function program(name, args, onLine) {
       say(`${name} did not start: ${error.message}`);
       resolve(FAILED);
     });
-    child.once('close', (code) => resolve(code ?? FAILED));
+    child.once('close', (code) => {
+      clearInterval(answers);
+      noQuestion();
+      resolve(code ?? FAILED);
+    });
   });
 }
 
@@ -128,7 +156,11 @@ async function host(player, folder, mayJoin) {
 }
 
 notReady();
-process.on('exit', notReady);
+noQuestion();
+process.on('exit', () => {
+  notReady();
+  noQuestion();
+});
 if (process.env.RB4_LAUNCHER_PID) {
   endWithLauncher(0, 'Online is off.');
 }

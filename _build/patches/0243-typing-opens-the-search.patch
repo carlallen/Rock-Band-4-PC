@@ -1,0 +1,370 @@
+From c3897270c1a20e34267db7ea66d5795b1322789d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 14:01:00 -0500
+Subject: [PATCH] rb4native: typed letters keep their case, and typing in the
+ song library opens its search (PR 41, Xyberlix); not during an online show's
+ vote
+
+---
+ src/rb4native/host/lib_pad.cpp       |  14 ++
+ src/rb4native/host/search_typing.cpp | 209 ++++++++++++++++++++++++---
+ src/rb4native/host/vote_scene.cpp    |   4 +
+ src/rb4native/host/vote_scene.h      |   3 +
+ 4 files changed, 210 insertions(+), 20 deletions(-)
+
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index 931f986b..e8410d9a 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -667,6 +667,20 @@ bool IsKeyboardPlayer(int player) {
+     return player >= 1 && player <= 4 && players[size_t(player - 1)];
+ }
+ 
++} // namespace
++
++// Whether a key is a button of whoever plays with the keyboard (search_typing.cpp).
++bool IsKeyboardButton(SDL_Scancode key) {
++    for (int player = 1; player <= 4; ++player) {
++        if (!IsKeyboardPlayer(player)) continue;
++        const auto& keys = KeyBindings(player);
++        if (std::any_of(keys.begin(), keys.end(), [key](const KeyBinding& b) { return b.key == key; })) return true;
++    }
++    return false;
++}
++
++namespace {
++
+ // The players of the keyboard and of a MIDI drum kit logged in (their PS4 users), as a controller's
+ // is when it connects (input/controller.cpp): the game opens only logged-in users' pads, and says to
+ // connect a controller to the others. Player 1 is logged in at the start without a controller already.
+diff --git a/src/rb4native/host/search_typing.cpp b/src/rb4native/host/search_typing.cpp
+index 1f8cb198..11c8fb1d 100644
+--- a/src/rb4native/host/search_typing.cpp
++++ b/src/rb4native/host/search_typing.cpp
+@@ -8,8 +8,22 @@
+ //   +0x49    set: done, as its list's last entry (cc8888)
+ //   +0x4c    2 while letters are chosen, 1 while the list of songs has the pads
+ //   cc85a0   takes the last character away
++//   +0x38    its SearchProviderCom, the letters to choose from: +0xb8 the sets of them that this screen has (+0xc0 how
++//            many). A band's name can have small letters, the searches only capitals: a letter is typed as it is where
++//            the screen has both, else in the case it has.
+ // While letters are chosen, the keys that type are no controller's buttons (lib_pad.cpp asks IsTypingKey).
++//
++// In the song library a letter opens the search and is its first one; with the songs found on the pads, it goes back to
++// the letters. Not a key that is a button of the keyboard's player.
++//   1976af0  the library's poll in its vtable (c939c0)
++//   c9f550   what a button does there, if anything may be done now: 1 chooses the row with the focus, 11 goes from the
++//            letters to the songs and back
++//   c9b697   there, which row that is: the search's, wherever the focus is
++//   +0x70    its list's data (+0x110): 8c43f0 a cell, column 3 what a row is (2: no song), 1c which of those (1: the
++//            search)
++//   +0x4a8   2 on the search's screen; +0x4ac 1 while the songs have the pads there
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <bitset>
+ #include <cstring>
+@@ -22,12 +36,14 @@
+ 
+ #include "common/types.h"
+ #include "rb4native/host/log.h"
++#include "rb4native/host/redirect.h"
+ #include "rb4native/host/sysv.h"
++#include "rb4native/host/vote_scene.h"
+ 
+ namespace rb4 {
+ 
+-u64 GameImageBase();  // runtime.cpp
+-bool InSong();        // quit_prompt.cpp
++bool InSong();                         // quit_prompt.cpp
++bool IsKeyboardButton(SDL_Scancode key);  // lib_pad.cpp: one of the keyboard's player's
+ 
+ namespace {
+ 
+@@ -35,25 +51,87 @@ constexpr u64 kPollSlot = 0x1978FD8, kPoll = 0xCC8410;
+ constexpr u64 kMakeSymbol = 0x256FD0, kTakeLast = 0xCC85A0, kLength = 0x1185160;
+ constexpr s32 kChoosingLetters = 2;
+ constexpr u32 kMostLetters = 25;  // the game's own limit (cc88e1)
++constexpr u64 kLibraryPollSlot = 0x1976AF0, kLibraryPoll = 0xC939C0;
++constexpr u64 kDo = 0xC9F550, kChosenRowCall = 0xC9B697, kFocusedRow = 0x8B7E40;
++constexpr u64 kRowCount = 0x8C3BE0, kCell = 0x8C43F0, kPlayers = 0x1B094D8;
++constexpr s32 kChooseRow = 1, kLettersOrSongs = 11;
++constexpr u64 kOpens = 3000;  // ms: longer than the search's screen takes to come
+ 
+ std::atomic<u64> g_choosing_at{0};  // GetTickCount64 of the last frame letters were chosen in
+ std::mutex g_mutex;
+-std::string g_typed;  // since the last frame; '\b' and '\n' too
++std::u32string g_typed;  // since the last frame; '\b' and '\n' too
++std::atomic<u64> g_library_at{0};  // of the last frame the library took buttons in
++std::atomic<u64> g_opened_at{0};   // when a letter opened the search: what is typed until it is there is for it
++bool g_letters_up = false;         // the search it opened is there
++s64 g_row = -1;                    // the row to choose in place of the one with the focus
+ std::bitset<SDL_SCANCODE_COUNT> g_ours;  // keys pressed while typing: not a button until they are up
+ 
+ bool Typing() {
+     return GetTickCount64() - g_choosing_at < 250 && !InSong();
+ }
+ 
+-// What a key writes: a character, '\b' or '\n'; else 0. The letters are capitals, as the game's list has them.
+-char CharacterOf(SDL_Scancode key, SDL_Keymod modifiers) {
++bool Opening() {
++    return GetTickCount64() - g_opened_at < kOpens;
++}
++
++// A letter now opens the search.
++bool InLibrary() {
++    return GetTickCount64() - g_library_at < 250 && !InSong() && !VoteOpen();
++}
++
++// What a key writes: a character, '\b' or '\n'; else 0. Shift and Caps Lock are in it.
++char32_t CharacterOf(SDL_Scancode key, SDL_Keymod modifiers) {
+     if (key == SDL_SCANCODE_BACKSPACE) return '\b';
+     if (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER) return '\n';
+-    if (key >= SDL_SCANCODE_KP_1 && key <= SDL_SCANCODE_KP_9) return char('1' + (key - SDL_SCANCODE_KP_1));
++    if (key >= SDL_SCANCODE_KP_1 && key <= SDL_SCANCODE_KP_9) return U'1' + (key - SDL_SCANCODE_KP_1);
+     if (key == SDL_SCANCODE_KP_0) return '0';
+     const SDL_Keycode code = SDL_GetKeyFromScancode(key, modifiers, false);
+-    if (code < 0x20 || code > 0x7E) return 0;
+-    return code >= 'a' && code <= 'z' ? char(code - 'a' + 'A') : char(code);
++    return (code >= 0x20 && code <= 0x7E) || (code >= 0xC0 && code <= 0xFF) ? char32_t(code) : 0;
++}
++
++// Capitals and small letters, those of ASCII and the accented ones (0xc0 to 0xff), are 0x20 apart.
++bool IsAccented(char32_t c) {
++    return c >= 0xC0 && c <= 0xFF && c != 0xD7 && c != 0xF7;
++}
++
++bool IsLetter(char32_t c) {
++    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || IsAccented(c);
++}
++
++// The character as this screen has it, or 0: capitals where it has no small letters, and the accented ones only where it
++// has those.
++char32_t AsTheScreenHasIt(char32_t c, const u8* search) {
++    const u8* provider = nullptr;
++    std::memcpy(&provider, search + 0x38, 8);
++    bool capitals = false, small = false, accented_capitals = false, accented_small = false;
++    if (provider) {
++        const s32* sets = nullptr;
++        u32 count = 0;
++        std::memcpy(&sets, provider + 0xB8, 8);
++        std::memcpy(&count, provider + 0xC0, 4);
++        for (u32 i = 0; sets && i < std::min(count, 16u); ++i) {
++            switch (sets[i]) {
++            case 0: case 3: capitals = true; break;
++            case 2: small = true; break;
++            case 4: accented_capitals = true; break;
++            case 5: accented_small = true; break;
++            }
++        }
++    }
++    if (c >= 0x80 && !IsAccented(c)) return 0;
++    if (!IsLetter(c)) return c;
++    const bool accented = IsAccented(c);
++    const bool has_capitals = accented ? accented_capitals : capitals || !small;
++    const bool has_small = accented ? accented_small : small;
++    if (!has_capitals && !has_small) return 0;
++    // (Neither the German sharp s nor the y with two dots has a capital among them.)
++    if (c == 0xDF || c == 0xFF) return c == 0xDF ? (has_capitals ? c : 0) : (has_small ? c : 0);
++    return !has_small ? c & ~char32_t(0x20) : !has_capitals ? c | 0x20 : c;
++}
++
++std::string Utf8(char32_t c) {
++    if (c < 0x80) return std::string(1, char(c));
++    return {char(0xC0 | (c >> 6)), char(0x80 | (c & 0x3F))};
+ }
+ 
+ bool SDLCALL OnEvent(void*, SDL_Event* event) {
+@@ -65,10 +143,19 @@ bool SDLCALL OnEvent(void*, SDL_Event* event) {
+         g_ours.reset(size_t(key));
+         return true;
+     }
+-    if (!Typing() || (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) return true;
++    const SDL_Keymod held = event->key.mod;
++    if (held & (SDL_KMOD_ALT | SDL_KMOD_GUI)) return true;
++    if ((held & SDL_KMOD_CTRL) && !(held & SDL_KMOD_MODE)) return true;  // AltGr, which writes characters, has both
++    if (!Typing() && !Opening()) {
++        // In the library: a letter or a digit that is not a button opens the search.
++        const char32_t c = InLibrary() && !event->key.repeat && !IsKeyboardButton(key) ? CharacterOf(key, held) : 0;
++        if (!IsLetter(c) && !(c >= '0' && c <= '9')) return true;
++        g_typed.clear();
++        g_opened_at = GetTickCount64();
++    }
+     // A key already down when the letters came up is still the button it was.
+     if (event->key.repeat && (!g_ours.test(size_t(key)) || key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER)) return true;
+-    if (const char c = CharacterOf(key, event->key.mod)) {
++    if (const char32_t c = CharacterOf(key, held)) {
+         g_ours.set(size_t(key));
+         if (g_typed.size() < 64) g_typed += c;
+     }
+@@ -81,34 +168,108 @@ SYSV void Poll(u8* search) {
+     if (mode == kChoosingLetters) {
+         const u64 now_ms = GetTickCount64();
+         const bool goes_on = now_ms - g_choosing_at.exchange(now_ms) < 250;
+-        std::string typed;
+-        {
++        std::u32string typed;
++        // Opened by what is typed: it waits for the library's screen, which has a text of its own from the search
++        // before, and takes that one's place.
++        const bool opening = Opening();
++        const bool waits = opening && !g_letters_up, opened = opening && !waits;
++        if (opened) g_opened_at = 0;
++        if (!waits) {
+             std::lock_guard lock(g_mutex);
+             typed.swap(g_typed);
+         }
+-        if (!goes_on) typed.clear();  // left from the search before
++        if (!goes_on && !opened) typed.clear();  // left from the search before
+         const u64 base = GameImageBase();
+-        for (const char c : typed) {
++        const auto show = [&](const std::string& text) {
++            const char* symbol = nullptr;
++            reinterpret_cast<SYSV void (*)(const char**, const char*)>(base + kMakeSymbol)(&symbol, text.c_str());
++            std::memcpy(search + 0x58, &symbol, 8);
++            search[0x48] = 1;
++        };
++        if (opened && !typed.empty()) show("");
++        for (const char32_t c : typed) {
+             if (c == '\b') {
+                 reinterpret_cast<SYSV void (*)(u8*)>(base + kTakeLast)(search);
+             } else if (c == '\n') {
+                 search[0x49] = 1;
+                 break;
+             } else {
++                const char32_t written = AsTheScreenHasIt(c, search);
++                if (!written) continue;
+                 const char* now = nullptr;
+                 std::memcpy(&now, search + 0x58, 8);
+-                const std::string text = std::string(now ? now : "") + c;
+-                if (reinterpret_cast<SYSV u32 (*)(const char*)>(base + kLength)(text.c_str()) > kMostLetters) continue;
+-                const char* symbol = nullptr;
+-                reinterpret_cast<SYSV void (*)(const char**, const char*)>(base + kMakeSymbol)(&symbol, text.c_str());
+-                std::memcpy(search + 0x58, &symbol, 8);
+-                search[0x48] = 1;
++                const std::string text = std::string(now ? now : "") + Utf8(written);
++                if (reinterpret_cast<SYSV u32 (*)(const char*)>(base + kLength)(text.c_str()) <= kMostLetters) show(text);
+             }
+         }
+     }
+     reinterpret_cast<SYSV void (*)(u8*)>(GameImageBase() + kPoll)(search);
+ }
+ 
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++
++template <typename T>
++T At(const u8* object, size_t offset) {
++    T value;
++    std::memcpy(&value, object + offset, sizeof(value));
++    return value;
++}
++
++// c9f550's own conditions: the library is up, and nothing over it.
++bool TakesButtons(const u8* library) {
++    return At<s32>(library, 0x60) == 1 && !library[0x65] && !library[0x66] && !library[0x67] && !library[0x4EC] &&
++           At<s32>(library, 0x58C) <= 0;
++}
++
++// The search's row, one of the first; -1 where there is none.
++s64 SearchRow(const u8* library) {
++    u8* data = At<u8*>(library, 0x70);
++    if (!data) return -1;
++    data += 0x110;
++    auto* const cell = Game<SYSV const s32*(void*, s64, s32)>(kCell);
++    const s64 rows = std::min<s64>(Game<SYSV s64(void*)>(kRowCount)(data), 32);
++    for (s64 row = 0; row < rows; ++row) {
++        if (*cell(data, row, 3) == 2 && *cell(data, row, 0x1C) == 1) return row;
++    }
++    return -1;
++}
++
++SYSV s64 ChosenRow(void* list, bool there) {
++    return g_row >= 0 ? g_row : Game<SYSV s64(void*, bool)>(kFocusedRow)(list, there);
++}
++
++void Do(u8* library, s32 action) {
++    struct {
++        u64 value;
++        u64 type;
++    } result{};
++    // The player whose button it was, as the last one was.
++    const u8* players = *Game<const u8*>(kPlayers);
++    void* player = players ? At<void*>(players, 0xC0) : nullptr;
++    Game<SYSV void*(void*, u8*, s32, void*, void*, float)>(kDo)(&result, library, action, player, nullptr, 0.0f);
++}
++
++SYSV void LibraryPoll(u8* library) {
++    if (TakesButtons(library)) {
++        const bool searching = At<s32>(library, 0x4A8) == 2;
++        const bool letters = searching && At<s32>(library, 0x4AC) == 0;
++        if (!Opening()) {
++            if (!letters && (searching || SearchRow(library) >= 0)) g_library_at = GetTickCount64();
++        } else if (searching) {
++            if (!letters) Do(library, kLettersOrSongs);
++            g_letters_up = letters;
++        } else if ((g_row = SearchRow(library)) >= 0) {
++            g_letters_up = false;
++            Do(library, kChooseRow);
++            g_row = -1;
++        }
++    }
++    Game<SYSV void(u8*)>(kLibraryPoll)(library);
++}
++
+ }  // namespace
+ 
+ // Whether a key held down is the search's, not a controller's button.
+@@ -126,6 +287,14 @@ void PatchSearchTyping() {
+     }
+     *slot = reinterpret_cast<u64>(&Poll);
+     SDL_AddEventWatch(&OnEvent, nullptr);
++    auto* library = reinterpret_cast<u64*>(GameImageBase() + kLibraryPollSlot);
++    const GameCall calls[] = {{kChosenRowCall, kFocusedRow, reinterpret_cast<void*>(&ChosenRow)}};
++    if (*library != GameImageBase() + kLibraryPoll) {
++        Log("search: the library's poll is not where version 2.21 has it; not opened by typing");
++    } else if (RedirectCalls("search", calls)) {
++        *library = reinterpret_cast<u64>(&LibraryPoll);
++        Log("search: typing in the song library opens it");
++    }
+ }
+ 
+ }  // namespace rb4
+diff --git a/src/rb4native/host/vote_scene.cpp b/src/rb4native/host/vote_scene.cpp
+index c0126760..ee4c6b16 100644
+--- a/src/rb4native/host/vote_scene.cpp
++++ b/src/rb4native/host/vote_scene.cpp
+@@ -248,11 +248,15 @@ RB4_REPLACE_ONLINE(0x97e7d0, "RBGigVote::Poll", Poll, &original_poll);
+ 
+ // ---- The library's prompts, which do nothing during a vote
+ 
++} // namespace
++
+ bool VoteOpen() {
+     std::lock_guard lock(g_mutex);
+     return g_vote.open;
+ }
+ 
++namespace {
++
+ void(PS4_SYSV_ABI* original_make_prompts)(u8* helpbar);
+ 
+ void PS4_SYSV_ABI MakePrompts(u8* helpbar) {
+diff --git a/src/rb4native/host/vote_scene.h b/src/rb4native/host/vote_scene.h
+index 3042452d..bdc3717f 100644
+--- a/src/rb4native/host/vote_scene.h
++++ b/src/rb4native/host/vote_scene.h
+@@ -29,6 +29,9 @@ struct SceneVote {
+ /// Each frame, on the game's thread: opens the screen over the song library, or closes it. Whether the library is there.
+ bool UpdateVoteScene(const SceneVote& vote);
+ 
++/// Whether an online show's vote is over the library.
++bool VoteOpen();
++
+ /// Whether the game shows this vote itself.
+ bool VoteSceneShown(u32 number);
+ 
+-- 
+2.43.0
+

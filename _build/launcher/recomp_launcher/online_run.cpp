@@ -96,6 +96,30 @@ bool OnlineRun::Running() {
   return false;
 }
 
+const OnlineRun::Question& OnlineRun::Asked() {
+  const auto now = std::chrono::steady_clock::now();
+  if (now - asked_at_ < std::chrono::milliseconds(500)) return question_;
+  asked_at_ = now;
+  question_ = {};
+  if (!Running()) return question_;
+  std::ifstream file(stop_file_.parent_path() / L"ask", std::ios::binary);
+  std::string number, name;
+  if (!std::getline(file, question_.text)) return question_;
+  while (std::getline(file, number) && std::getline(file, name)) question_.choices.emplace_back(number, name);
+  return question_;
+}
+
+void OnlineRun::Answer(const std::string& number) {
+  question_ = {};
+  asked_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);  // not the same one again before it is taken
+  const std::filesystem::path answer = stop_file_.parent_path() / L"answer";
+  std::filesystem::path part = answer;
+  part += L".new";
+  std::ofstream(part, std::ios::binary) << number;
+  std::error_code ec;
+  std::filesystem::rename(part, answer, ec);
+}
+
 std::filesystem::path OnlineRun::Ready() {
   if (!Running()) return {};
   std::ifstream file(ready_file_, std::ios::binary);

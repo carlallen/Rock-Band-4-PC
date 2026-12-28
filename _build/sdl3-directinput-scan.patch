@@ -1,5 +1,89 @@
+diff --git a/src/joystick/gdk/SDL_gameinputjoystick.cpp b/src/joystick/gdk/SDL_gameinputjoystick.cpp
+index 0c04592ac..12b85b137 100644
+--- a/src/joystick/gdk/SDL_gameinputjoystick.cpp
++++ b/src/joystick/gdk/SDL_gameinputjoystick.cpp
+@@ -128,6 +128,16 @@ static Uint8 GAMEINPUT_GetDeviceRawType(const GameInputDeviceInfo *info)
+                         break;
+                 }
+                 break;
++            case USB_VENDOR_RED_OCTANE_GAMES:
++                switch (info->productId) {
++                    case USB_PRODUCT_RED_OCTANE_XB1_STAGE_TOUR_GUITAR:
++                        return SDL_GAMEINPUT_RAWTYPE_ROCK_BAND_GUITAR;
++                    case USB_PRODUCT_RED_OCTANE_XB1_STAGE_TOUR_DRUMS:
++                        return SDL_GAMEINPUT_RAWTYPE_ROCK_BAND_DRUM_KIT;
++                    default:
++                        break;
++                }
++                break;
+         }
+     }
+ #endif // GAMEINPUT_API_VERSION >= 3
+@@ -208,6 +218,11 @@ static bool GAMEINPUT_InternalAddOrFind(IGameInputDevice *pDevice)
+     subtype = GAMEINPUT_GetDeviceSubtype(info);
+     raw_type = GAMEINPUT_GetDeviceRawType(info);
+ 
++    // Raw reports alone are for the instruments: what else has them stays with the driver that had it.
++    if (raw_type == SDL_GAMEINPUT_RAWTYPE_NONE && !SDL_GetHintBoolean(SDL_HINT_JOYSTICK_GAMEINPUT, SDL_GAMEINPUT_DEFAULT)) {
++        return true;
++    }
++
+ #if GAMEINPUT_API_VERSION >= 1
+     if (info->displayName) {
+         product_string = info->displayName;
+@@ -735,12 +750,15 @@ static void GAMEINPUT_GuitarUpdate(SDL_Joystick *joystick, IGameInputReading *re
+             SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHTX, (rawData[3] * 257) - 32768);
+             // PS3 RB guitars had tilt on right shoulder
+             SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, rawData[2] >= 0xD0);
++            // The tilt itself, 0 to 255: the button above is only its end
++            SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, (rawData[2] * 257) - 32768);
+             // PS3 RB guitars send L2 when using solo buttons
+             SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, (rawData[6]) ? 32767 : -32768);
+             // Align pickup selector mappings with PS3 instruments
+             static const Sint16 effects_mappings[] = {-26880, -13568, -1792, 11008, 24576};
+-            SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHTY, effects_mappings[rawData[4] >> 4]);
++            SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHTY, effects_mappings[SDL_min(rawData[4] >> 4, 4)]);
+         }
++        rawState->Release();
+     }
+ #endif // GAMEINPUT_API_VERSION >= 3
+ }
+diff --git a/src/joystick/hidapi/SDL_hidapijoystick.c b/src/joystick/hidapi/SDL_hidapijoystick.c
+index 81587b0a3..8f002af67 100644
+--- a/src/joystick/hidapi/SDL_hidapijoystick.c
++++ b/src/joystick/hidapi/SDL_hidapijoystick.c
+@@ -216,6 +216,8 @@ bool HIDAPI_SupportsPlaystationDetection(Uint16 vendor, Uint16 product)
+          *            https://github.com/libsdl-org/SDL/issues/6799
+          */
+         return false;
++    case USB_VENDOR_RED_OCTANE_GAMES:
++        return true;
+     case USB_VENDOR_SHANWAN:
+         return true;
+     case USB_VENDOR_SHANWAN_ALT:
+diff --git a/src/joystick/usb_ids.h b/src/joystick/usb_ids.h
+index 6095f1eb6..d3a941fcb 100644
+--- a/src/joystick/usb_ids.h
++++ b/src/joystick/usb_ids.h
+@@ -54,6 +54,7 @@
+ #define USB_VENDOR_QANBA        0x2c22
+ #define USB_VENDOR_RAZER        0x1532
+ #define USB_VENDOR_RED_OCTANE   0x1430
++#define USB_VENDOR_RED_OCTANE_GAMES   0x3958
+ #define USB_VENDOR_SAITEK       0x06a3
+ #define USB_VENDOR_SCEA         0x12ba
+ #define USB_VENDOR_SHANWAN      0x2563
+@@ -154,6 +155,8 @@
+ #define USB_PRODUCT_RAZER_WOLVERINE_V2_PRO_XBOX_WIRELESS  0x1011
+ #define USB_PRODUCT_RAZER_WOLVERINE_V3_PRO                0x0a3f
+ #define USB_PRODUCT_RED_OCTANE_XB1_GUITAR_HERO_LIVE_GUITAR 0x0170
++#define USB_PRODUCT_RED_OCTANE_XB1_STAGE_TOUR_GUITAR      0x4161
++#define USB_PRODUCT_RED_OCTANE_XB1_STAGE_TOUR_DRUMS       0xD300
+ #define USB_PRODUCT_SAITEK_CYBORG_V3                      0xf622
+ #define USB_PRODUCT_SCEA_PS3_GH_GUITAR                    0x0100
+ #define USB_PRODUCT_SCEA_PS3_GH_DRUMS                     0x0120
 diff --git a/src/joystick/windows/SDL_dinputjoystick.c b/src/joystick/windows/SDL_dinputjoystick.c
-index b720288..d0a8ace 100644
+index b720288ef..d0a8ace1e 100644
 --- a/src/joystick/windows/SDL_dinputjoystick.c
 +++ b/src/joystick/windows/SDL_dinputjoystick.c
 @@ -45,7 +45,8 @@ extern HWND SDL_HelperWindow;
@@ -519,7 +603,7 @@ index b720288..d0a8ace 100644
  {
  }
 diff --git a/src/joystick/windows/SDL_dinputjoystick_c.h b/src/joystick/windows/SDL_dinputjoystick_c.h
-index 6f89f72..44d6bf0 100644
+index 6f89f72b0..44d6bf061 100644
 --- a/src/joystick/windows/SDL_dinputjoystick_c.h
 +++ b/src/joystick/windows/SDL_dinputjoystick_c.h
 @@ -26,6 +26,9 @@ extern "C" {
@@ -533,7 +617,7 @@ index 6f89f72..44d6bf0 100644
  extern bool SDL_DINPUT_JoystickPresent(Uint16 vendor, Uint16 product, Uint16 version);
  extern bool SDL_DINPUT_JoystickOpen(SDL_Joystick *joystick, JoyStick_DeviceData *joystickdevice);
 diff --git a/src/joystick/windows/SDL_windowsjoystick.c b/src/joystick/windows/SDL_windowsjoystick.c
-index a7ed293..1b401b8 100644
+index a7ed293a9..1b401b836 100644
 --- a/src/joystick/windows/SDL_windowsjoystick.c
 +++ b/src/joystick/windows/SDL_windowsjoystick.c
 @@ -367,6 +367,10 @@ static bool WINDOWS_JoystickInit(void)
@@ -580,48 +664,3 @@ index a7ed293..1b401b8 100644
      SDL_DINPUT_JoystickDetect(&pCurList);
  
      // Look for XInput devices. Do this last, so they're first in the final list.
-diff --git a/src/joystick/gdk/SDL_gameinputjoystick.cpp b/src/joystick/gdk/SDL_gameinputjoystick.cpp
-index 0c04592ac..5ad5f8161 100644
---- a/src/joystick/gdk/SDL_gameinputjoystick.cpp
-+++ b/src/joystick/gdk/SDL_gameinputjoystick.cpp
-@@ -120,6 +120,11 @@ static Uint8 GAMEINPUT_GetDeviceRawType(const GameInputDeviceInfo *info)
-                         break;
-                 }
-                 break;
-+            case 0x3958: // RedOctane Games
-+                if (info->productId == 0x4161) { // the Stage Tour guitar
-+                    return SDL_GAMEINPUT_RAWTYPE_ROCK_BAND_GUITAR;
-+                }
-+                break;
-             case USB_VENDOR_RED_OCTANE:
-                 switch (info->productId) {
-                     case USB_PRODUCT_RED_OCTANE_XB1_GUITAR_HERO_LIVE_GUITAR:
-@@ -208,6 +213,11 @@ static bool GAMEINPUT_InternalAddOrFind(IGameInputDevice *pDevice)
-     subtype = GAMEINPUT_GetDeviceSubtype(info);
-     raw_type = GAMEINPUT_GetDeviceRawType(info);
- 
-+    // Raw reports alone are for the instruments: what else has them stays with the driver that had it.
-+    if (raw_type == SDL_GAMEINPUT_RAWTYPE_NONE && !SDL_GetHintBoolean(SDL_HINT_JOYSTICK_GAMEINPUT, SDL_GAMEINPUT_DEFAULT)) {
-+        return true;
-+    }
-+
- #if GAMEINPUT_API_VERSION >= 1
-     if (info->displayName) {
-         product_string = info->displayName;
-@@ -735,12 +745,15 @@ static void GAMEINPUT_GuitarUpdate(SDL_Joystick *joystick, IGameInputReading *re
-             SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHTX, (rawData[3] * 257) - 32768);
-             // PS3 RB guitars had tilt on right shoulder
-             SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, rawData[2] >= 0xD0);
-+            // The tilt itself, 0 to 255: the button above is only its end
-+            SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, (rawData[2] * 257) - 32768);
-             // PS3 RB guitars send L2 when using solo buttons
-             SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, (rawData[6]) ? 32767 : -32768);
-             // Align pickup selector mappings with PS3 instruments
-             static const Sint16 effects_mappings[] = {-26880, -13568, -1792, 11008, 24576};
--            SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHTY, effects_mappings[rawData[4] >> 4]);
-+            SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHTY, effects_mappings[SDL_min(rawData[4] >> 4, 4)]);
-         }
-+        rawState->Release();
-     }
- #endif // GAMEINPUT_API_VERSION >= 3
- }

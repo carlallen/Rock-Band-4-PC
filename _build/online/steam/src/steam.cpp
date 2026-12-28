@@ -29,6 +29,7 @@ struct Steam::Functions {
     uint64_t (*FriendByIndex)(void*, int, int);
     bool (*HasFriend)(void*, uint64_t, int);
     const char* (*FriendName)(void*, uint64_t);
+    int (*MyState)(void*);
     bool (*FriendGame)(void*, uint64_t, SteamFriendGame*);
     bool (*SetPresence)(void*, const char*, const char*);
     void (*ClearPresence)(void*);
@@ -93,6 +94,7 @@ std::unique_ptr<Steam> Steam::Start(std::string& why) {
     api.Find(api.FriendByIndex, "SteamAPI_ISteamFriends_GetFriendByIndex");
     api.Find(api.HasFriend, "SteamAPI_ISteamFriends_HasFriend");
     api.Find(api.FriendName, "SteamAPI_ISteamFriends_GetFriendPersonaName");
+    api.Find(api.MyState, "SteamAPI_ISteamFriends_GetPersonaState");
     api.Find(api.FriendGame, "SteamAPI_ISteamFriends_GetFriendGamePlayed");
     api.Find(api.SetPresence, "SteamAPI_ISteamFriends_SetRichPresence");
     api.Find(api.ClearPresence, "SteamAPI_ISteamFriends_ClearRichPresence");
@@ -172,6 +174,12 @@ std::vector<uint64_t> Steam::Friends() const {
 
 bool Steam::IsFriend(uint64_t id) const {
     return api->HasFriend(friends, id, kFriendsImmediate);
+}
+
+bool Steam::Invisible() const {
+    constexpr int kOffline = 0, kInvisible = 7; // EPersonaState
+    const int state = api->MyState(friends);
+    return state == kOffline || state == kInvisible;
 }
 
 bool Steam::Announce(const char* key, const char* value) const {

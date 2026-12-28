@@ -1,0 +1,445 @@
+From 9be5028dab6a73e27de06068e67e650d7770936b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 14:00:25 -0500
+Subject: [PATCH] rb4: the volume of a song's guitar, bass, drums and vocals,
+ each by itself (PR 40, Xyberlix)
+
+---
+ CMakeLists.txt                            |   2 +
+ src/rb4native/host/instrument_volumes.cpp | 175 ++++++++++++++++++++++
+ src/rb4native/host/instrument_volumes.h   |  24 +++
+ src/rb4native/host/runtime.cpp            |   2 +
+ src/rb4native/host/settings_page.cpp      |  41 ++++-
+ src/rb4native/host/settings_page.h        |   2 +-
+ src/rb4native/host/start_menu.cpp         |  11 +-
+ src/rb4native/host/visuals.cpp            |   4 +
+ 8 files changed, 251 insertions(+), 10 deletions(-)
+ create mode 100644 src/rb4native/host/instrument_volumes.cpp
+ create mode 100644 src/rb4native/host/instrument_volumes.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9669f129..0b4b573f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1210,6 +1210,8 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/expert_plus.cpp
+     src/rb4native/host/expert_plus.h
+     src/rb4native/host/expert_plus_menu.cpp
++    src/rb4native/host/instrument_volumes.cpp
++    src/rb4native/host/instrument_volumes.h
+     src/rb4native/host/song_sources.cpp
+     src/rb4native/host/start_menu.cpp
+     src/rb4native/host/errors.h
+diff --git a/src/rb4native/host/instrument_volumes.cpp b/src/rb4native/host/instrument_volumes.cpp
+new file mode 100644
+index 00000000..a410c475
+--- /dev/null
++++ b/src/rb4native/host/instrument_volumes.cpp
+@@ -0,0 +1,175 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The volume of a song's guitar, bass, drums and vocals, each by itself.
++//
++// A song's sound is one file of many channels, and the song says which of them are which instrument's: its tracks,
++// each with what it is (0 drum, 1 guitar, 2 bass, 3 vocals, 4 keys, 5 crowd, 6 fake: the rest of the song) and its
++// channels. The game sets every channel's volume while the song is played: down where the notes are missed, up again
++// where they are hit. Ours is added to that, so all of the game's stays as it is. A song with nothing but the whole
++// mix has it in the last kind, which is left alone.
++//
++//   120d848           RBGameAudio's, as a song is loaded, before any volume is set: the song (+0x80 its tracks).
++//   120dc01 ...       its nine calls of the clip's SetChannelVolume(channel, dB, seconds), virtual function 0x298.
++//   1adf7d0, 8f3060   the song that is on, and its clip.
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <istream>
++#include <ostream>
++#include <string>
++
++#include "rb4native/host/instrument_volumes.h"
++#include "rb4native/host/log.h"
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++namespace {
++
++constexpr u64 kCrowdChannelsCall = 0x120D848, kCrowdChannels = 0xF21760;
++constexpr u64 kVolumeCalls[] = {0x120DC01, 0x120E0E1, 0x120E381, 0x1210542, 0x12109E5,
++                                0x1210A65, 0x1210B15, 0x1210BC5, 0x1210C75};
++constexpr u8 kVolumeCall[] = {0xFF, 0x90, 0x98, 0x02, 0x00, 0x00};  // call [rax+0x298]
++constexpr u64 kSong = 0x1ADF7D0, kClipOf = 0x8F3060;
++
++constexpr float kSilent = -96.0f;  // dB, the game's own
++constexpr const char* kNames[] = {"drums", "guitar", "bass", "vocals"};
++static_assert(std::size(kNames) == size_t(Instrument::Count));
++
++std::array<u32, size_t(Instrument::Count)> g_percent = {100, 100, 100, 100};
++
++struct Channel {
++    s32 instrument = -1;  // none of ours
++    bool set = false;
++    float game = 0.0f;    // the volume the game wants, in dB
++};
++std::array<Channel, 64> g_channels;
++void* g_clip = nullptr;  // whose they are
++
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++
++// Half is half as loud to the ear, 10 dB less.
++float Decibels(u32 percent) {
++    return percent == 0 ? kSilent : 33.22f * std::log10(float(percent) / 100.0f);
++}
++
++float With(const Channel& channel) {
++    if (channel.instrument < 0) return channel.game;
++    const u32 percent = g_percent[size_t(channel.instrument)];
++    return percent == 100 ? channel.game : std::max(kSilent, channel.game + Decibels(percent));
++}
++
++void Pass(void* clip, s32 channel, float volume, float seconds) {
++    using SetChannelVolume = SYSV void(void*, s32, float, float);
++    (*reinterpret_cast<SetChannelVolume***>(clip))[0x298 / 8](clip, channel, volume, seconds);
++}
++
++SYSV void SetChannelVolume(void* clip, s32 channel, float volume, float seconds) {
++    if (channel >= 0 && size_t(channel) < g_channels.size()) {
++        Channel& c = g_channels[size_t(channel)];
++        g_clip = clip;
++        c.set = true;
++        c.game = volume;
++        volume = With(c);
++    }
++    Pass(clip, channel, volume, seconds);
++}
++
++SYSV const void* CrowdChannels(const u8* song) {
++    struct Track {
++        s32 kind, unk_4;
++        const s32 *first, *last;
++        u64 unk_18[2];
++    };
++    static_assert(sizeof(Track) == 0x28);
++    g_channels = {};
++    g_clip = nullptr;
++    std::string words;
++    const auto* track = *reinterpret_cast<const Track* const*>(song + 0x80);
++    const auto* const end = *reinterpret_cast<const Track* const*>(song + 0x88);
++    for (; track != end; ++track) {
++        const bool ours = track->kind >= 0 && track->kind < s32(Instrument::Count);
++        char text[48];
++        std::snprintf(text, sizeof(text), "%s%s", words.empty() ? "" : ", ", ours ? kNames[track->kind] : "other");
++        words += text;
++        for (const s32* channel = track->first; channel != track->last; ++channel) {
++            words += ' ' + std::to_string(*channel);
++            if (ours && *channel >= 0 && size_t(*channel) < g_channels.size()) {
++                g_channels[size_t(*channel)].instrument = track->kind;
++            }
++        }
++    }
++    Log("instrument volumes: guitar %u%%, bass %u%%, drums %u%%, vocals %u%%; the song's channels: %s",
++        VolumeOf(Instrument::Guitar), VolumeOf(Instrument::Bass), VolumeOf(Instrument::Drums),
++        VolumeOf(Instrument::Vocals), words.empty() ? "none" : words.c_str());
++    return Game<SYSV const void*(const void*)>(kCrowdChannels)(song);
++}
++
++} // namespace
++
++u32 VolumeOf(Instrument instrument) {
++    return g_percent[size_t(instrument)];
++}
++
++void SetVolumeOf(Instrument instrument, u32 percent) {
++    g_percent[size_t(instrument)] = std::min(percent, 100u);
++    void* song = *Game<void*>(kSong);
++    void* clip = song ? Game<SYSV void*(void*)>(kClipOf)(song) : nullptr;
++    if (!clip || clip != g_clip) return;
++    for (size_t i = 0; i < g_channels.size(); ++i) {
++        const Channel& c = g_channels[i];
++        if (c.set && c.instrument == s32(instrument)) Pass(clip, s32(i), With(c), 0.1f);
++    }
++}
++
++void LoadInstrumentVolume(std::istream& file) {
++    std::string name;
++    u32 percent = 100;
++    if (!(file >> name >> percent)) return;
++    for (size_t i = 0; i < std::size(kNames); ++i) {
++        if (name == kNames[i]) g_percent[i] = std::min(percent, 100u);
++    }
++}
++
++void SaveInstrumentVolumes(std::ostream& file) {
++    for (size_t i = 0; i < std::size(kNames); ++i) file << "instrument_volume " << kNames[i] << ' ' << g_percent[i] << '\n';
++}
++
++void PatchInstrumentVolumes() {
++    const u64 base = GameImageBase();
++    for (const u64 at : kVolumeCalls) {
++        if (std::memcmp(reinterpret_cast<const void*>(base + at), kVolumeCall, sizeof(kVolumeCall)) != 0) {
++            Log("instrument volumes: not where version 2.21 has them (%#llx); left out", (unsigned long long)at);
++            return;
++        }
++    }
++    u8* stub = GameNearMemory(16, uintptr_t(base + kVolumeCalls[0]));
++    if (!stub) {
++        Log("instrument volumes: no memory near the game's code; left out");
++        return;
++    }
++    const GameCall calls[] = {{kCrowdChannelsCall, kCrowdChannels, reinterpret_cast<void*>(&CrowdChannels)}};
++    if (!RedirectCalls("instrument volumes", calls)) return;
++    const u64 host = reinterpret_cast<u64>(&SetChannelVolume);
++    stub[0] = 0x48, stub[1] = 0xB8;  // mov rax, host; jmp rax
++    std::memcpy(stub + 2, &host, 8);
++    stub[10] = 0xFF, stub[11] = 0xE0;
++    for (const u64 at : kVolumeCalls) {
++        u8* code = reinterpret_cast<u8*>(base + at);  // call stub; nop
++        const s32 rel = s32(s64(reinterpret_cast<u64>(stub)) - s64(base + at + 5));
++        code[0] = 0xE8;
++        std::memcpy(code + 1, &rel, 4);
++        code[5] = 0x90;
++    }
++    FlushInstructionCache(GetCurrentProcess(), stub, 16);
++    Log("instrument volumes: in the Start menu's RB4PC Settings, Sound");
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/instrument_volumes.h b/src/rb4native/host/instrument_volumes.h
+new file mode 100644
+index 00000000..6ecc363a
+--- /dev/null
++++ b/src/rb4native/host/instrument_volumes.h
+@@ -0,0 +1,24 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// How loud each instrument of a song is (instrument_volumes.cpp). Kept in the player's visuals.txt.
++
++#pragma once
++
++#include <iosfwd>
++
++#include "common/types.h"
++
++namespace rb4 {
++
++// In the order of the game's own numbers for a song's tracks; the ones after them (keys, crowd, the rest of the song)
++// are left alone.
++enum class Instrument : u32 { Drums, Guitar, Bass, Vocals, Count };
++
++u32 VolumeOf(Instrument instrument);                  // in percent
++void SetVolumeOf(Instrument instrument, u32 percent);  // at once, in the song too; kept by SaveVisuals
++void LoadInstrumentVolume(std::istream& file);
++void SaveInstrumentVolumes(std::ostream& file);
++void PatchInstrumentVolumes();
++
++} // namespace rb4
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 69aafe53..2a73a9d8 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -86,6 +86,7 @@ std::vector<LoadedModule>& Modules() {
+ 
+ void PatchSongSources();  // song_sources.cpp
+ void PatchStartMenu();    // start_menu.cpp
++void PatchInstrumentVolumes();  // instrument_volumes.cpp
+ void PatchSettingsPage();  // settings_page.cpp
+ void PatchQuitItem();  // quit_prompt.cpp
+ void PatchLyrics();       // lyrics.cpp
+@@ -798,6 +799,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchDrumNavigation();
+     PatchTrackSpeed();
+     PatchStartMenu();
++    PatchInstrumentVolumes();
+     PatchSettingsPage();
+     PatchQuitItem();
+     PatchPlayOptions();
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index c19309af..3b53c226 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -17,7 +17,8 @@
+ //   19780d8           its _Poll: the cursor begins on the first row that is not a header.
+ //   bc4c9a            whether a page has the menu's stage behind it (META_BACKGROUND_LAYOUTS): ours do too.
+ //
+-// The rows of "Graphics" that need no restart are in the Start menu too, while a song is played (PauseRows).
++// The rows of "Graphics" that need no restart are in the Start menu too, while a song is played (PauseRows), and those of
++// "Sound".
+ //
+ // None of the game's own settings are touched: its checkboxes and sliders that write into its save are not on the
+ // pages. Ours are kept in rb4_options.toml, as the launcher's, which reads them from it when the game ends.
+@@ -33,6 +34,7 @@
+ #include <vector>
+ 
+ #include "rb4/launcher_mode.h"
++#include "rb4native/host/instrument_volumes.h"
+ #include "rb4native/host/options.h"
+ #include "rb4native/host/redirect.h"
+ #include "rb4native/host/settings_page.h"
+@@ -131,6 +133,9 @@ struct Row {
+     // For what is not in that file: the value now, another one (1 the next, -1 the one before, 0 the default).
+     std::function<std::string()> now = nullptr;
+     std::function<void(int)> change = nullptr;
++    // The same for one with values: which it is, and another.
++    std::function<size_t()> chosen = nullptr;
++    std::function<void(size_t)> choose = nullptr;
+ };
+ 
+ struct Category {
+@@ -145,6 +150,7 @@ std::string Stored(const Row& row) {
+ }
+ 
+ size_t Chosen(const Row& row) {
++    if (row.chosen) return row.chosen();
+     const std::string stored = Stored(row);
+     size_t standard = 0;
+     for (size_t i = 0; i < row.values.size(); ++i) {
+@@ -161,6 +167,16 @@ bool Enabled(const Row& row) {
+ const std::vector<Value> kOffOn = {{"off", "Off"}, {"on", "On"}};
+ const std::vector<Value> kFalseTrue = {{"false", "Off"}, {"true", "On"}};
+ 
++// An instrument's volume in a song, in steps of 10% (instrument_volumes.h).
++Row VolumeRow(const char* label, const char* key, Instrument instrument) {
++    static const std::vector<Value> kPercents = {{"0", "0%"},   {"10", "10%"}, {"20", "20%"}, {"30", "30%"},
++                                                 {"40", "40%"}, {"50", "50%"}, {"60", "60%"}, {"70", "70%"},
++                                                 {"80", "80%"}, {"90", "90%"}, {"100", "100%"}};
++    return {Row::Slider, label, key, kPercents, "100",
++            .chosen = [instrument] { return size_t(VolumeOf(instrument) / 10); },
++            .choose = [instrument](size_t value) { SetVolumeOf(instrument, u32(value * 10)); }};
++}
++
+ // The parts of the ray tracing, once it runs.
+ const auto kRays = [] { return Rb4::LauncherPicture().ray_tracing; };
+ 
+@@ -217,6 +233,16 @@ const std::vector<Category>& Categories() {
+                  {Row::Reset, "Reset to Default"},
+              },
+              [] { Rb4::ReloadLauncherPicture(); }});
++        all.push_back({"Sound",
++                       {
++                           {Row::Header, "Instruments in a Song"},
++                           VolumeRow("Guitar", "volume_guitar", Instrument::Guitar),
++                           VolumeRow("Bass", "volume_bass", Instrument::Bass),
++                           VolumeRow("Drums", "volume_drums", Instrument::Drums),
++                           VolumeRow("Vocals", "volume_vocals", Instrument::Vocals),
++                           {Row::Reset, "Reset to Default"},
++                       },
++                       [] { SaveVisuals(); }});
+         return all;
+     }();
+     return categories;
+@@ -317,7 +343,11 @@ void Sound(const char* event) {
+ 
+ void Set(const Row& row, size_t value) {
+     if (value == Chosen(row)) return;
+-    if (!SetOption(row.key, row.values[value].stored)) Log("settings: rb4_options.toml could not be written");
++    if (row.choose) {
++        row.choose(value);
++    } else if (!SetOption(row.key, row.values[value].stored)) {
++        Log("settings: rb4_options.toml could not be written");
++    }
+     Log("settings: %s: %s", row.label, row.values[value].shown);
+     for (const Category& category : Categories()) {
+         const Row* const rows = category.rows.data();
+@@ -638,6 +668,7 @@ const std::vector<PauseRow> kPauseRows[] = {
+      {"rb4_rt_occlusion", "RT Ambient Occlusion"},
+      {"rb4_rt_bounce", "RT Global Illumination"},
+      {"rb4_rt_reflections", "RT Reflections"}},
++    {{"volume_guitar", "Guitar"}, {"volume_bass", "Bass"}, {"volume_drums", "Drums"}, {"volume_vocals", "Vocals"}},
+ };
+ constexpr u32 kRayRows = 2;
+ 
+@@ -653,8 +684,10 @@ const std::vector<PauseChoice>& PausePage(u32 page) {
+         for (u32 i = 0; i < all.size(); ++i) {
+             if (i == kRayRows && !kRays()) continue;
+             for (const PauseRow& wanted : kPauseRows[i]) {
+-                for (const Row& row : Categories()[0].rows) {
+-                    if (!row.restart && std::strcmp(row.key, wanted.key) == 0) all[i].push_back({&row, wanted.label});
++                for (const Category& category : Categories()) {
++                    for (const Row& row : category.rows) {
++                        if (!row.restart && std::strcmp(row.key, wanted.key) == 0) all[i].push_back({&row, wanted.label});
++                    }
+                 }
+             }
+         }
+diff --git a/src/rb4native/host/settings_page.h b/src/rb4native/host/settings_page.h
+index b4e7a8a8..e36a85ab 100644
+--- a/src/rb4native/host/settings_page.h
++++ b/src/rb4native/host/settings_page.h
+@@ -20,7 +20,7 @@ SettingsRow SettingsRowOf(const void* list, s64 row);
+ 
+ // The Start menu's pages of "Graphics" (start_menu.cpp): 0 the picture, 1 its quality, 2 the ray tracing, which has no
+ // rows when it is off. Only what is changed without a restart, at once and in rb4_options.toml.
+-constexpr u32 kPausePages = 3;
++constexpr u32 kPausePages = 4;  // the last is the instruments' volumes, the page of "Sound"
+ size_t PauseRows(u32 page);
+ std::string PauseRowWords(u32 page, size_t row, bool changing = false);
+ bool PauseRowHasChoices(u32 page, size_t row);  // more than on and off
+diff --git a/src/rb4native/host/start_menu.cpp b/src/rb4native/host/start_menu.cpp
+index fbd5e22c..efaca180 100644
+--- a/src/rb4native/host/start_menu.cpp
++++ b/src/rb4native/host/start_menu.cpp
+@@ -415,10 +415,11 @@ SYSV Node* StageMove(Node* result, Array* command) {
+ }
+ 
+ // ---- The Graphics pages ----
+-// The main menu's settings that need no restart (settings_page.h), page 0 to 2. {rb4pc_graphics_has 0 4}: whether that
+-// page has a row 4. {rb4pc_graphics 0 4}: its words. {rb4pc_graphics_new}, {rb4pc_graphics_open words list 0} and
+-// {rb4pc_graphics_move 1 list}: as the stage's above, but one that is only on or off is changed as it is chosen.
+-constexpr s32 kGraphicsState = 98;  // the first page's
++// The main menu's settings that need no restart (settings_page.h), page 0 to 2, and the instruments' volumes, page 3.
++// {rb4pc_graphics_has 0 4}: whether that page has a row 4. {rb4pc_graphics 0 4}: its words. {rb4pc_graphics_new},
++// {rb4pc_graphics_open words list 0} and {rb4pc_graphics_move 1 list}: as the stage's above, but one that is only on or
++// off is changed as it is chosen.
++constexpr s32 kGraphicsStates[kPausePages] = {98, 99, 100, 102};  // the pages'
+ u32 g_graphics_page = 0;
+ size_t g_graphics_row = 0;
+ bool g_new_graphics = true;
+@@ -472,7 +473,7 @@ SYSV Node* GraphicsMove(Node* result, Array* command) {
+         ChangePauseRow(g_graphics_page, g_graphics_row, step);
+     }
+     ShowGraphics(command, step != 0);
+-    *result = {.integer = kGraphicsState + s32(g_graphics_page), .type = kInt};
++    *result = {.integer = kGraphicsStates[g_graphics_page], .type = kInt};
+     return result;
+ }
+ 
+diff --git a/src/rb4native/host/visuals.cpp b/src/rb4native/host/visuals.cpp
+index 38f9ca9d..7ae77808 100644
+--- a/src/rb4native/host/visuals.cpp
++++ b/src/rb4native/host/visuals.cpp
+@@ -46,6 +46,7 @@
+ 
+ #include "imgui/imgui_layer.h"
+ #include "rb4/renderer/look.h"
++#include "rb4native/host/instrument_volumes.h"
+ #include "rb4native/host/options.h"
+ #include "rb4native/host/play_options.h"
+ #include "rb4native/host/redirect.h"
+@@ -539,6 +540,8 @@ void LoadVisuals() {
+         } else if (what == "lyrics_color") {
+             std::string name;
+             if (file >> name) UseLyricsColor(name);
++        } else if (what == "instrument_volume") {
++            LoadInstrumentVolume(file);
+         } else {
+             LoadStage(what, file);
+         }
+@@ -622,6 +625,7 @@ void SaveVisuals() {
+     file << "menu_logo " << g_menu_logo << '\n';
+     file << "lyrics_color " << LyricsColorName() << '\n';
+     SaveStage(file);
++    SaveInstrumentVolumes(file);
+ }
+ 
+ void ApplyVisualSwitches() {
+-- 
+2.43.0
+

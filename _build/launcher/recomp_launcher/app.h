@@ -216,10 +216,14 @@ class App {
     // Optional: a third button between them, and what it does.
     std::string other;
     std::function<void()> other_accept;
+    // Optional: a list to choose from, above the buttons; `accept` is then the button for none of them.
+    std::vector<std::string> choices;
+    std::function<void(size_t)> choose;
     // The buttons: 2 (Cancel and the action), 1 (the action only; B and Escape do nothing) or 0 (none: a step that
     // runs, which its owner closes). `busy`: a turning ring in place of the icon.
     int buttons = 2;
     bool busy = false;
+    bool close = false;  // its owner takes the question back
   };
   void AskConfirm(std::string title, std::string text, std::string action, std::function<void()> accept,
                   ui::Icon icon = ui::Icon::kAlert);
@@ -662,6 +666,8 @@ class App {
   std::optional<UpdateCheck> updates_;
   Update update_;
   OnlineRun online_;           // the Online tab's switch (Options::online_play)
+  void PollOnlineQuestion();   // which friend to join, asked over whatever page is open
+  std::string online_asked_;   // the question the dialog is for; empty: none
   bool play_offline_ = false;  // this Play, asked while not online yet
   // Launcher next (GHWoRRecomp 2026-12-17): another version than the newer one, chosen in Settings > Updates' list. The
   // version being installed (the card's title), and the install itself: the saves backed up first when it is older.
@@ -669,7 +675,7 @@ class App {
   void InstallRelease(const Release& release);
   // Settings > Updates' list of versions: the ones offered (stable ones, betas too with Options::beta_updates).
   std::vector<const Release*> OfferedReleases() const;
-  std::string versions_chosen_;  // the list's chosen version (its tag): the panel shows its notes
+  std::string versions_chosen_;  // the list's chosen version (its page on GitHub): the panel shows its notes
 
   // Settings > Saves (page_saves.cpp, save_backups.h): the saves' backups of the profile the game runs with.
   void SavesBoard(const ImRect& window, const ImRect& list, const ImRect& panel);

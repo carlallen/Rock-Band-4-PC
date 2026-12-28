@@ -983,7 +983,7 @@ struct Texts {
   // The DLC tab of a PlayStation 4 game: add-on packages (.pkg) installed into the game's addcont folder.
   const char* dlc_pkg_install;        // the button
   const char* dlc_pkg_reading;        // while the packages are read
-  const char* dlc_pkg_installing;     // %d of %d, the add-on's name, its percent
+  const char* dlc_pkg_installing;     // %d of %d, its percent, the add-on's name (cut where there is no room)
   const char* dlc_pkg_installed;      // %d add-ons installed
   const char* dlc_pkg_failed;         // followed by an add-on's name
   const char* dlc_pkg_none;           // none of the packages is one of this game's add-ons

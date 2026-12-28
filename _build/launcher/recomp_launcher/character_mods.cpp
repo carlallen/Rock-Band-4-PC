@@ -2295,7 +2295,7 @@ constexpr const char* kSoundPage = R"(
   (view {$this get_auto_list_view})
   (enter
     {$this setup_confirm_actions 'Sound'
-      ({rb4pc_option 5} {rb4pc_option 6} {rb4pc_option 7} {rb4pc_option 8}
+      ({rb4pc_option 5} {rb4pc_option 6} {rb4pc_option 7} {rb4pc_option 8} Instruments
        overshell_return)})
   (SELECT_MSG
     {local $list_data {($objId UIListCom) get_data_in_column token}}
@@ -2304,6 +2304,7 @@ constexpr const char* kSoundPage = R"(
       (('Overstrum Sound: On' 'Overstrum Sound: Off') {rb4pc_option 6 {$this get_ui_list} 1})
       (('Whammy Bend: On' 'Whammy Bend: Off') {rb4pc_option 7 {$this get_ui_list} 2})
       (('Menu Crowd: On' 'Menu Crowd: Off') {rb4pc_option 8 {$this get_ui_list} 3})
+      (Instruments {$this show_state 102})
       (overshell_return {$this show_state 84})}
     {$this trigger_select_effects})
   (on_cancel {$this show_state 84} {$this trigger_cancel_effects})
@@ -2480,7 +2481,9 @@ constexpr const char* kGraphicsChoicePage = R"(
       (kAction_Down {rb4pc_graphics_move 1 {$this get_ui_list}} {$this trigger_widget_scroll_effects})
       (kAction_Confirm {$this show_state {rb4pc_graphics_move 0 {$this get_ui_list}}} {$this trigger_select_effects})
       (kAction_Cancel {$this show_state {rb4pc_graphics_move 0 {$this get_ui_list}}} {$this trigger_select_effects})})))";
-std::string GraphicsPage(int page, const std::string& title) {
+// `state` is the page's own, `back` the one it was opened from. The instruments' volumes, a page of Sound, are made and
+// changed the same way.
+std::string GraphicsPage(int page, const std::string& title, int state, int back) {
   // As many rows as RB4.exe has for it, up to the 6 there is room for above Return.
   const std::string number = std::to_string(page);
   std::string rows, enter;
@@ -2490,16 +2493,17 @@ std::string GraphicsPage(int page, const std::string& title) {
     const std::string list = "{$this setup_confirm_actions '" + title + "' (" + rows + "overshell_return)}";
     enter = row == 0 ? list : "{if_else {rb4pc_graphics_has " + at + " " + list + " " + enter + "}";
   }
-  return "(" + std::to_string(98 + page) + R"(
+  const std::string from = std::to_string(back);
+  return "(" + std::to_string(state) + R"(
   (view {$this get_auto_list_view})
   (enter {if {rb4pc_graphics_new} )" + enter + R"(})
   (SELECT_MSG
     {local $list_data {($objId UIListCom) get_data_in_column token}}
     {switch $list_data
-      (overshell_return {$this show_state 97})
+      (overshell_return {$this show_state )" + from + R"(})
       {if {rb4pc_graphics_open $list_data {$this get_ui_list} )" + number + R"(} {$this show_state 101}}}
     {$this trigger_select_effects})
-  (on_cancel {$this show_state 97} {$this trigger_cancel_effects})
+  (on_cancel {$this show_state )" + from + R"(} {$this trigger_cancel_effects})
   (on_start ($user) {$this leave_options} {$this trigger_start_effects})))";
 }
 // The way to it from the Start menu's list and a paused song's: the row asked for before the game makes its list, and
@@ -2539,9 +2543,10 @@ bool AddStartMenuPage(Bytes& file) {
   for (const char* page : {kStartMenuPage, kSongSpeedPage, kGameplayPage, kMoreGameplayPage, kSoundPage, kHudPage, kHudPiecePage, kHudMovePage,
                            kTrackPage, kNoteColorsPage, kVisualsPage, kStagePage, kStageChoicePage, kGraphicsPage, kGraphicsChoicePage})
     root.nodes.push_back(ParseScript(page)[0]);
-  const char* const titles[] = {"Picture", "Quality", "Ray Tracing"};
-  for (int i = 0; i < 3; ++i) {
-    const std::string page = GraphicsPage(i, titles[i]);
+  const struct { const char* title; int state, back; } pages[] = {
+      {"Picture", 98, 97}, {"Quality", 99, 97}, {"Ray Tracing", 100, 97}, {"Instruments", 102, 87}};
+  for (int i = 0; i < int(std::size(pages)); ++i) {
+    const std::string page = GraphicsPage(i, pages[i].title, pages[i].state, pages[i].back);
     const char* text = page.c_str();
     root.nodes.push_back(ParseScript(text)[0]);
   }
@@ -2933,7 +2938,7 @@ void ReadState(const fs::path& folder, Character& c) {
 
 // What the built files hold beyond the characters (ScreenFixes): a new one rebuilds them once.
 constexpr const char* kStampFile = "rb4_mods.txt";
-constexpr const char* kFilesVersion = "screen fixes 20, graphics while playing";
+constexpr const char* kFilesVersion = "screen fixes 21, instruments while playing";
 std::string FilesStamp(bool song_title, ButtonArt buttons) {
   return std::string(kFilesVersion) + (song_title ? ", song title" : "") +
          (buttons == ButtonArt::kColours ? ", buttons without letters" : buttons == ButtonArt::kSteamDeck ? ", Steam Deck buttons" : buttons == ButtonArt::kSwitch ? ", Switch buttons" : "");

@@ -433,6 +433,7 @@ struct ShowVote {
 using ShowNumbers = std::vector<uint32_t>;
 inline constexpr const char* kOwnMessages[] = {
     "RB4PC_Show",
+    "RB4PC_TwoGuitars", // read as a ShowLength: one number, 1 when on
     "RB4PC_ShowSongs",
     "RB4PC_ShowVote",
     "RB4PC_PlayerState",

@@ -1,0 +1,261 @@
+From ec935165cf69d30ebcfab8a2a46401b951314450 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 02:54:39 -0500
+Subject: [PATCH] rb4native: online, autoplay plays for its own player and a
+ friend's bass no longer spoils the score; Two Guitars is the whole band's; a
+ roll on the green pad holds green in the menus
+
+---
+ src/rb4native/host/lib_pad.cpp      | 21 +++++++++++++++
+ src/rb4native/host/online_show.cpp  | 18 ++++++++++++-
+ src/rb4native/host/play_options.cpp | 16 ++++++++++--
+ src/rb4native/host/play_options.h   |  3 +++
+ src/rb4native/host/runtime.cpp      | 40 +++++++++++++++++++++--------
+ 5 files changed, 85 insertions(+), 13 deletions(-)
+
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index f3026a38..931f986b 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -747,6 +747,26 @@ void ApplyGreenStart(int player, OrbisPadData& data) {
+     }
+ }
+ 
++// In the menus the green pad is held a little longer than its hit, as a kit's own green button: hit again and again it
++// is held down, which readying up online and "(Hold) Finish" ask for and a pad cannot do.
++void ApplyGreenRoll(int player, OrbisPadData& data) {
++    constexpr auto kHeld = std::chrono::milliseconds(300);
++    static std::array<std::chrono::steady_clock::time_point, 4> until{};
++    if (Input::Instruments::GetDeviceClass(player) != OrbisPadDeviceClass::Drum) return;
++    auto& held = until[size_t(player - 1)];
++    const auto now = std::chrono::steady_clock::now();
++    const u32 b = static_cast<u32>(data.buttons);
++    constexpr u32 kPad = 0x4 | 0x800, kGreen = 0x4000;
++    if (!InMenus()) {
++        held = {};
++        return;
++    }
++    if ((b & kPad) && (b & kGreen) && !TitleWaitsForPlayer()) held = now + kHeld;
++    if (now >= held || ((b & kPad) && !(b & kGreen))) return;
++    data.buttons = static_cast<Buttons>((b & ~kPad) | kGreen);
++    std::fill(std::begin(data.deviceUniqueData), std::end(data.deviceUniqueData), u8(0));
++}
++
+ void ReadController(int player, OrbisPadData& data) {
+     data = {};
+     data.leftStick = data.rightStick = {128, 128};
+@@ -843,6 +863,7 @@ void ReadController(int player, OrbisPadData& data) {
+         ApplyAutoStrum(player, data);
+     }
+     ApplyGreenStart(player, data);
++    ApplyGreenRoll(player, data);
+ }
+ 
+ bool Connected(int player) {
+diff --git a/src/rb4native/host/online_show.cpp b/src/rb4native/host/online_show.cpp
+index 4568ca3f..a363c121 100644
+--- a/src/rb4native/host/online_show.cpp
++++ b/src/rb4native/host/online_show.cpp
+@@ -31,6 +31,7 @@
+ #include "rb4/replacements/online_message.h"
+ #include "rb4native/host/log.h"
+ #include "rb4native/host/online_show.h"
++#include "rb4native/host/play_options.h"
+ #include "rb4native/host/sysv.h"
+ #include "rb4native/host/vote_scene.h"
+ 
+@@ -73,7 +74,7 @@ std::mutex g_mutex;
+ Vote g_vote;
+ std::vector<u32> g_asked;  // the vote's number, then the songs our server asks about
+ bool g_vote_to_send = false;
+-std::string g_note;  // that the show is over
++std::string g_note;  // that the show is over, or that Two Guitars is on
+ Clock::time_point g_note_until{};
+ 
+ bool Open(Clock::time_point now) {  // g_mutex held
+@@ -149,6 +150,18 @@ SYSV void OnOver(void* stream, void*) {
+     Log("online show: %s", g_note.c_str());
+ }
+ 
++// One player's switch is the whole band's: the notes must be the same on every PC.
++SYSV void OnTwoGuitars(void* stream, void*) {
++    const std::vector<u32> numbers = ReadNumbers(stream);
++    if (numbers.size() != 1) return;
++    static bool on = false;
++    SetBandTwoGuitars(numbers[0] != 0);
++    if (std::exchange(on, numbers[0] != 0) || !on) return;
++    std::lock_guard lock(g_mutex);
++    g_note = "Two Guitars: whoever plays bass has the guitar's notes";
++    g_note_until = Clock::now() + seconds(10);
++}
++
+ void(PS4_SYSV_ABI* original_register)(u8* client);
+ 
+ void PS4_SYSV_ABI RegisterMessages(u8* client) {
+@@ -160,6 +173,7 @@ void PS4_SYSV_ABI RegisterMessages(u8* client) {
+     add("RB4PC_ShowVoting", &OnVoting);
+     add("RB4PC_ShowVoters", &OnVoters);
+     add("RB4PC_ShowOver", &OnOver);
++    add("RB4PC_BandTwoGuitars", &OnTwoGuitars);
+ }
+ RB4_REPLACE_ONLINE(0x9879a0, "OnlineShow::RegisterMessages", RegisterMessages, &original_register);
+ 
+@@ -216,6 +230,7 @@ void PS4_SYSV_ABI Poll(u8* session) {
+     u8* client = Load<u8*>(session, kSessionClient);
+     if (!client || !Load<bool>(session, kInSession)) {
+         told = kNone;
++        SetBandTwoGuitars(-1);
+         {
+             std::lock_guard lock(g_mutex);
+             g_vote.until = {};
+@@ -231,6 +246,7 @@ void PS4_SYSV_ABI Poll(u8* session) {
+         told = kLengths[g_length];
+         told_at = now;
+         Message{}.Number(told).Send(client, "RB4PC_Show", Message::kReliable);
++        Message{}.Number(IsOn(PlayOption::TwoGuitars)).Send(client, "RB4PC_TwoGuitars", Message::kReliable);
+     }
+     std::vector<u32> asked;
+     u32 number = 0;
+diff --git a/src/rb4native/host/play_options.cpp b/src/rb4native/host/play_options.cpp
+index 064c8f29..fe7bfbd2 100644
+--- a/src/rb4native/host/play_options.cpp
++++ b/src/rb4native/host/play_options.cpp
+@@ -19,6 +19,7 @@
+ // Those that change how a song is played are the game's own way in an online session: everyone plays by the same rules.
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstring>
+ #include <fstream>
+ #include <unordered_map>
+@@ -146,6 +147,17 @@ bool IsOn(PlayOption option) {
+     return (Switches() & Bit(option)) != 0;
+ }
+ 
++std::atomic<int> g_band_two_guitars{-1};
++
++bool TwoGuitars() {
++    const int band = g_band_two_guitars;
++    return band < 0 ? IsOn(PlayOption::TwoGuitars) : band != 0;
++}
++
++void SetBandTwoGuitars(int on) {
++    if (g_band_two_guitars.exchange(on) != on && on >= 0) Log("Two Guitars: %s for the band", on ? "on" : "off");
++}
++
+ void Switch(PlayOption option) {
+     Switches() ^= Bit(option);
+     std::ofstream(File()) << u32(PlayOption::Count) << ' ' << Switches() << '\n';
+@@ -254,7 +266,7 @@ SYSV void OneRockudramaSong(u64** songs, u8* rules) {
+ // ---- Two Guitars ----
+ // 1221600 makes a track's notes to be played (+0x1C0 and +0x1E0, by the track's number) from the song's of all
+ // difficulties (+0x220 and +0x240), when a song starts: the bass's from the guitar's. Everything else, online too, goes
+-// on as the bass, so it takes this switch on every PC: what a friend hit is told by the note's number.
++// on as the bass. What a friend hit is told by the note's number, so online every PC must do the same: the server says.
+ constexpr u64 kMakeTrack = 0x1221600, kTrackType = 0x1221370;
+ constexpr s32 kGuitar = 1, kBass = 2;
+ 
+@@ -265,7 +277,7 @@ SYSV void MakeTrack(u8* song, s32 track, s32 unk_1) {
+     const s32 tracks = s32(std::min(all[0][1] - all[0][0], all[1][1] - all[1][0]));
+     s32 guitar = 0;
+     while (guitar < tracks && type(song, guitar) != kGuitar) ++guitar;
+-    if (!IsOn(PlayOption::TwoGuitars) || track >= tracks || guitar == tracks || type(song, track) != kBass) {
++    if (!TwoGuitars() || track >= tracks || guitar == tracks || type(song, track) != kBass) {
+         return make(song, track, unk_1);
+     }
+     u64 bass[2];
+diff --git a/src/rb4native/host/play_options.h b/src/rb4native/host/play_options.h
+index 32e1c13c..faeabd1c 100644
+--- a/src/rb4native/host/play_options.h
++++ b/src/rb4native/host/play_options.h
+@@ -33,6 +33,9 @@ enum class PlayOption : u32 {
+ };
+ 
+ bool IsOn(PlayOption option);
++/// Two Guitars, as the notes are made: online the band's (one player's switch is everybody's), else this PC's.
++bool TwoGuitars();
++void SetBandTwoGuitars(int on); // -1: no band, or a server that does not say
+ void Switch(PlayOption option);  // takes effect at once; kept for the next start
+ 
+ void PatchPlayOptions();
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index dab17793..0db23291 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -293,15 +293,35 @@ bool InOnlineSession() {
+     return *reinterpret_cast<const u8*>(g_image.base + 0x1B156A0 + 0x8990) != 0;  // as start_menu.cpp
+ }
+ 
+-// Poll's first call (0x122F2D5: 0x1231340, its tick). Online the flag is not ours: it plays the other
+-// players' notes as they played them (rb4/replacements/online_song.cpp, PlayNotes), so all of this
+-// leaves the game's autoplay as it is there.
++// Whether online another player's (Player: its user +0x508, local or not at 0xC0 of its table, its beatmatcher through
++// +0x6A0) `matcher` is this one. Their flag is not ours: it plays their notes as they played them
++// (rb4/replacements/online_song.cpp, PlayNotes), so all of this leaves the game's autoplay as it is there.
++bool IsLocalPlayer(const u8* player) {
++    auto* user = *reinterpret_cast<u8* const*>(player + 0x508);
++    return !user || (*reinterpret_cast<SYSV bool (*const*)(u8*)>(*reinterpret_cast<const u64*>(user) + 0xC0))(user);
++}
++
++bool IsAnothers(const u8* matcher) {
++    u8* song = InOnlineSession() ? *reinterpret_cast<u8**>(g_image.base + 0x1AEF770) : nullptr;
++    if (!song) return false;
++    u8* const* const* players = reinterpret_cast<SYSV u8* const* const* (*)(u8*)>(g_image.base + 0xA45F40)(song);
++    for (u8* const* at = players[0]; at != players[1]; ++at) {
++        const u8* notes = *reinterpret_cast<const u8* const*>(*at + 0x6A0);
++        const u8* const* holder = notes ? *reinterpret_cast<const u8* const* const*>(notes + 0x80) : nullptr;
++        if (holder && *holder == matcher) return !IsLocalPlayer(*at);
++    }
++    return true;  // nobody's yet
++}
++
++// Poll's first call (0x122F2D5: 0x1231340, its tick).
+ SYSV void BotPoll(u8* self, s32 tick) {
+     const s32 type = BotTrackType(self);
+     ApplyToBeatmatcher(self);
+-    // With Two Guitars the bass's notes are not the song's: a bass played here, not a friend's shown here, has no score.
+-    if (type == 2 && IsOn(PlayOption::TwoGuitars) && !(InOnlineSession() && self[0xE4])) g_bot_played = true;
+-    if (!InOnlineSession()) self[0xE4] = type >= 0 && type < 32 && ((g_bot_types >> type) & 1) != 0;
++    if (!IsAnothers(self)) {
++        // With Two Guitars the bass's notes are not the song's: a bass played here, not a friend's shown here, has no score.
++        if (type == 2 && TwoGuitars()) g_bot_played = true;
++        self[0xE4] = type >= 0 && type < 32 && ((g_bot_types >> type) & 1) != 0;
++    }
+     reinterpret_cast<SYSV void (*)(u8*, s32)>(g_image.base + 0x1231340)(self, tick);
+ }
+ 
+@@ -313,7 +333,7 @@ SYSV void BotFillSwing(u8* self, s32 tick) {
+     using Swing = SYSV void (*)(u8*, s32, s32);
+     const u64 vtable = *reinterpret_cast<const u64*>(self);
+     const Swing swing = *reinterpret_cast<const Swing*>(vtable + 0x108);
+-    const s32 slots = vtable == g_image.base + 0x19A7698 + 0x10 && !InOnlineSession() ? 5 : 1;
++    const s32 slots = vtable == g_image.base + 0x19A7698 + 0x10 && !IsAnothers(self) ? 5 : 1;
+     for (s32 slot = 0; slot < slots; ++slot) swing(self, tick, slot);
+     static std::atomic<int> logged{0};
+     if (slots > 1 && logged.fetch_add(1) < 5) {
+@@ -331,7 +351,7 @@ SYSV void BotFillSwing(u8* self, s32 tick) {
+ SYSV void BotHit(u8* self, u8* node, u32 lanes, u32 flags, float ms) {
+     using Hit = SYSV void (*)(u8*, u8*, u32, u32, float);
+     const u64 vtable = *reinterpret_cast<const u64*>(self);
+-    const bool ours = self[0xE4] && !InOnlineSession();
++    const bool ours = self[0xE4] && !IsAnothers(self);
+     if (ours) g_bot_played = true;  // else a hit Poll makes for the player
+     if (ours && vtable == g_image.base + 0x19A7698 + 0x10 && (lanes & 0x10)) {
+         using FillEnd = SYSV bool (*)(u8*, s32, s32*, float);
+@@ -366,11 +386,11 @@ SYSV void BotHit(u8* self, u8* node, u32 lanes, u32 flags, float ms) {
+ 
+ // A singer's frame (0xA62B2D: 0xA6B020: its song time, a value, two pitches), before it reads the microphone. The vocals'
+ // autoplay is a switch of their player's (its 0x238, 0xA65680, kept at +0x5C9): each singer then sings the notes of its
+-// part and needs no microphone. Online it is left as it is, as the others' above.
++// part and needs no microphone. Another player's is left as it is, as above.
+ SYSV void SingerPoll(u8* singer, const void* unk_1, float unk_2, float unk_3, float unk_4) {
+     u8* player = *reinterpret_cast<u8* const*>(singer + 0x08);
+     const bool on = ((g_bot_types >> 3) & 1) != 0;
+-    if (!InOnlineSession()) {
++    if (!InOnlineSession() || IsLocalPlayer(player)) {
+         if ((player[0x5C9] != 0) != on) {
+             reinterpret_cast<SYSV void (*)(u8*, bool)>(g_image.base + 0xA65680)(player, on);
+             Log("autoplay: vocals %s", on ? "on" : "off");
+-- 
+2.43.0
+

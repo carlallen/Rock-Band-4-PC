@@ -1,0 +1,280 @@
+From 5c3d4a93c1a3b9c73b1c87cb96f8f2b5b4379c76 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 14:58:20 -0500
+Subject: [PATCH] input: RedOctane's Stage Tour drums and guitar in their PS5
+ and PS4 modes, and any instrument made for those; a roll on the green pad
+ holds green on real kits
+
+---
+ src/input/hid_instrument.cpp   | 78 +++++++++++++++++++++++++++++-----
+ src/input/hid_instrument.h     |  4 +-
+ src/input/instruments.cpp      |  2 +-
+ src/input/instruments.h        |  3 ++
+ src/rb4native/host/lib_pad.cpp | 19 ++++++---
+ 5 files changed, 88 insertions(+), 18 deletions(-)
+
+diff --git a/src/input/hid_instrument.cpp b/src/input/hid_instrument.cpp
+index 008d45c8..afe77000 100644
+--- a/src/input/hid_instrument.cpp
++++ b/src/input/hid_instrument.cpp
+@@ -29,6 +29,7 @@ enum class Format {
+     Ps4Guitar,
+     Ps4Drums,
+     Ps5Guitar,
++    Ps5Drums,
+     Ps3RockBandGuitar,
+     Ps3RockBandDrums,
+     Ps3GuitarHeroGuitar,
+@@ -178,7 +179,7 @@ static void ReadReports(std::stop_token stop, Device* device) {
+ 
+ // A device that fails to open is still returned, without a handle, so that it isn't retried on
+ // every read.
+-static std::unique_ptr<Device> OpenDevice(const std::string& path) {
++static std::unique_ptr<Device> OpenDevice(const std::string& path, std::optional<Format> known) {
+     auto device = std::make_unique<Device>();
+     if (SDL_hid_init() != 0) {
+         LOG_ERROR(Input, "Failed to initialize HID: {}", SDL_GetError());
+@@ -190,8 +191,8 @@ static std::unique_ptr<Device> OpenDevice(const std::string& path) {
+         return device;
+     }
+     const SDL_hid_device_info* info = SDL_hid_get_device_info(handle);
+-    const auto format = info ? FindFormat(*info) : std::nullopt;
+-    if (!format) {
++    const auto format = known ? known : info ? FindFormat(*info) : std::nullopt;
++    if (!info || !format) {
+         LOG_ERROR(Input, "HID device {} is not a supported instrument", path);
+         SDL_hid_close(handle);
+         return device;
+@@ -261,6 +262,21 @@ static void DecodePs5Guitar(const Report& r, OrbisPadData& data) {
+         data);
+ }
+ 
++// The PS4's seven velocities, in the place of a PS5 controller's report for what a device has of its own (byte 40, as
++// SDL's rgucDeviceSpecific), and the PS4's buttons.
++static DrumState Ps5DrumsOf(const Report& r) {
++    DrumState state{.kick1 = Bit(r, 9, 0x01), .kick2 = Bit(r, 9, 0x02)};
++    std::copy_n(r.begin() + 40, NumDrumLanes, state.velocities.begin());
++    return state;
++}
++
++static void DecodePs5Drums(const Report& r, OrbisPadData& data) {
++    EncodeDrums(Ps5DrumsOf(r), data);
++    EncodeNavigation(
++        {.hat = static_cast<u8>(r[8] & 0x0F), .start = Bit(r, 9, 0x20), .select = Bit(r, 9, 0x10)},
++        data);
++}
++
+ // PS3 and Wii instruments use the PS3 controller report, which has no report ID.
+ enum Ps3Buttons : u8 {
+     Ps3Square = 0x01,
+@@ -475,6 +491,8 @@ static void Decode(Device& device, const Report& r, OrbisPadData& data) {
+         return DecodePs4Drums(r, data);
+     case Format::Ps5Guitar:
+         return DecodePs5Guitar(r, data);
++    case Format::Ps5Drums:
++        return DecodePs5Drums(r, data);
+     case Format::Ps3RockBandGuitar:
+         return DecodePs3RockBandGuitar(device, r, data);
+     case Format::Ps3RockBandDrums:
+@@ -503,11 +521,11 @@ static void Decode(Device& device, const Report& r, OrbisPadData& data) {
+     }
+ }
+ 
+-static Device* DeviceAt(const std::string& path) {
++static Device* DeviceAt(const std::string& path, std::optional<Format> known = std::nullopt) {
+     std::scoped_lock lock{devices_mutex};
+     auto& entry = devices[path];
+     if (!entry) {
+-        entry = OpenDevice(path);
++        entry = OpenDevice(path, known);
+     }
+     return entry.get();
+ }
+@@ -521,7 +539,7 @@ void Apply(const std::string& path, OrbisPadData& data) {
+ }
+ 
+ static bool IsDrums(Format format) {
+-    return format == Format::Ps4Drums || format == Format::Ps3RockBandDrums || format == Format::Ps3GuitarHeroDrums ||
++    return format == Format::Ps4Drums || format == Format::Ps5Drums || format == Format::Ps3RockBandDrums || format == Format::Ps3GuitarHeroDrums ||
+            format == Format::SantrollerRockBandDrums || format == Format::SantrollerGuitarHeroDrums;
+ }
+ 
+@@ -530,6 +548,27 @@ static bool IsPs3Guitar(Format format) {
+     return format == Format::Ps3RockBandGuitar || format == Format::Ps3GuitarHeroGuitar;
+ }
+ 
++// Any other instrument made for the PS4 or PS5, such as RedOctane's Stage Tour drums and guitar: it says itself which of
++// them it is, SDL's drivers ask it, and all of a kind have the same report.
++static std::optional<Format> PlayStationFormatOf(SDL_JoystickID id) {
++    if (SDL_GetJoystickGUIDForID(id).data[14] != 'h') { // not read by SDL's own drivers, which would have asked
++        return std::nullopt;
++    }
++    const SDL_GamepadType type = SDL_GetGamepadTypeForID(id);
++    const bool ps5 = type == SDL_GAMEPAD_TYPE_PS5;
++    if (!ps5 && type != SDL_GAMEPAD_TYPE_PS4) {
++        return std::nullopt;
++    }
++    switch (SDL_GetJoystickTypeForID(id)) {
++    case SDL_JOYSTICK_TYPE_GUITAR:
++        return ps5 ? Format::Ps5Guitar : Format::Ps4Guitar;
++    case SDL_JOYSTICK_TYPE_DRUM_KIT:
++        return ps5 ? Format::Ps5Drums : Format::Ps4Drums;
++    default:
++        return std::nullopt;
++    }
++}
++
+ // The instruments whose own report is read beside SDL's gamepad.
+ static std::optional<Format> FormatOf(SDL_JoystickID id) {
+     const u16 vendor = SDL_GetJoystickVendorForID(id), product = SDL_GetJoystickProductForID(id);
+@@ -543,7 +582,7 @@ static std::optional<Format> FormatOf(SDL_JoystickID id) {
+         }
+     }
+     if (!by_release) {
+-        return std::nullopt;
++        return PlayStationFormatOf(id);
+     }
+     // Santroller: the release says which instrument, and SDL does not always know it. Asked for once.
+     static std::mutex mutex;
+@@ -615,7 +654,7 @@ static Device* DeviceOf(SDL_Gamepad* gamepad) {
+         }
+         path = entry->second;
+     }
+-    return path.empty() ? nullptr : DeviceAt(path);
++    return path.empty() ? nullptr : DeviceAt(path, FormatOf(id));
+ }
+ 
+ std::optional<OwnGuitar> ReadGuitar(SDL_Gamepad* gamepad) {
+@@ -661,6 +700,26 @@ std::optional<OwnGuitar> ReadGuitar(SDL_Gamepad* gamepad) {
+     }
+ }
+ 
++// Whether its last report says anything of the pads. (A short Bluetooth one does not.)
++static bool HasDrums(const Device& device) {
++    const size_t least = device.format == Format::Ps4Drums ? 50 : device.format == Format::Ps5Drums ? 47 : 0;
++    return device.report_size != 0 && (least == 0 || (device.report_size >= least && device.report[0] == 0x01));
++}
++
++bool IsPadHit(SDL_Gamepad* gamepad) {
++    const auto format = FormatOf(SDL_GetGamepadID(gamepad));
++    if (format != Format::Ps4Drums && format != Format::Ps5Drums) {
++        return false;
++    }
++    Device* const device = DeviceOf(gamepad);
++    if (!device) {
++        return false;
++    }
++    std::scoped_lock lock{device->report_mutex};
++    const auto first = device->report.begin() + (*format == Format::Ps4Drums ? 43 : 40);
++    return HasDrums(*device) && std::any_of(first, first + NumDrumLanes, [](u8 velocity) { return velocity != 0; });
++}
++
+ bool ApplyDrums(SDL_Gamepad* gamepad, OrbisPadData& data) {
+     const auto format = FormatOf(SDL_GetGamepadID(gamepad));
+     if (!format || !IsDrums(*format)) {
+@@ -671,8 +730,7 @@ bool ApplyDrums(SDL_Gamepad* gamepad, OrbisPadData& data) {
+         return false;
+     }
+     std::scoped_lock lock{device->report_mutex};
+-    if (device->report_size == 0 ||
+-        (*format == Format::Ps4Drums && (device->report_size < 50 || device->report[0] != 0x01))) {
++    if (!HasDrums(*device)) {
+         return false;
+     }
+     ClearInstrumentButtons(data);
+diff --git a/src/input/hid_instrument.h b/src/input/hid_instrument.h
+index b24e34fb..ea1d8252 100644
+--- a/src/input/hid_instrument.h
++++ b/src/input/hid_instrument.h
+@@ -36,9 +36,11 @@ struct OwnGuitar {
+ // Its own report, which has what SDL leaves out: the solo frets' flag, the tilt, and the effects switch
+ // where SDL has it as a stick. None for another controller, or until its first report.
+ std::optional<OwnGuitar> ReadGuitar(SDL_Gamepad* gamepad);
+-// The same for a drum kit of the PS3, Wii or PS4, or a Santroller one: its hits and how hard they were go into `data`.
++// The same for a drum kit of the PS3, Wii, PS4 or PS5, or a Santroller one: its hits and how hard they were go into `data`.
+ // False for another controller, or until its first report.
+ bool ApplyDrums(SDL_Gamepad* gamepad, Libraries::Pad::OrbisPadData& data);
++// Whether a pad or a cymbal of a PS4 or PS5 kit is hit now: its buttons say the same of a hit and of its own buttons.
++bool IsPadHit(SDL_Gamepad* gamepad);
+ // A mapping for those SDL has none for, and the Guitar Hero ones' yellow and blue put right, in every
+ // instrument connected. Before the gamepads are listed: without a mapping it is not one.
+ void MapInstruments();
+diff --git a/src/input/instruments.cpp b/src/input/instruments.cpp
+index c7a26b34..b46237d2 100644
+--- a/src/input/instruments.cpp
++++ b/src/input/instruments.cpp
+@@ -241,7 +241,7 @@ static void ApplyControllerGuitar(const ControllerState& controller, OrbisPadDat
+ 
+ // What a drum kit sends, each change of it (the first 200), into RB4.log: its own buttons, whatever the player's layout
+ // makes of them, and what the game gets. For kits that report something else than theirs should.
+-static void LogKit(s32 player, SDL_Gamepad* gamepad, const char* how, const OrbisPadData& data) {
++void LogKit(s32 player, SDL_Gamepad* gamepad, const char* how, const OrbisPadData& data) {
+     const auto log = Rb4::Native::Get().log;
+     SDL_Joystick* const joystick = SDL_GetGamepadJoystick(gamepad);
+     if (!log || SDL_GetJoystickType(joystick) != SDL_JOYSTICK_TYPE_DRUM_KIT) {
+diff --git a/src/input/instruments.h b/src/input/instruments.h
+index 19fb767e..496ae121 100644
+--- a/src/input/instruments.h
++++ b/src/input/instruments.h
+@@ -28,6 +28,9 @@ void Apply(s32 player, Libraries::Pad::OrbisPadData& data);
+ // The same with the player's controller given (RB4Native's own pad library, which keeps its own).
+ void Apply(s32 player, SDL_Gamepad* gamepad, Libraries::Pad::OrbisPadData& data);
+ 
++// What a drum kit sends, into RB4.log, and what the game gets of it (`how` it was read).
++void LogKit(s32 player, SDL_Gamepad* gamepad, const char* how, const Libraries::Pad::OrbisPadData& data);
++
+ // The microphone device of a player. Games such as Rock Band 4 use the microphones of all users
+ // for their singers, so the logged in players get the configured microphones in player order,
+ // those without an instrument first, and a silent one when none is left.
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index e8410d9a..a844c1f5 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -504,9 +504,10 @@ bool ApplyMenuDrums(int player, SDL_Gamepad* pad, OrbisPadData& data) {
+     if (!pad || Input::Instruments::HasInstrumentDevice(player) || !InMenus()) return false;
+     const u32 b = static_cast<u32>(data.buttons);
+     const bool kit = SDL_GetJoystickType(SDL_GetGamepadJoystick(pad)) == SDL_JOYSTICK_TYPE_DRUM_KIT;
+-    if (kit && (b & (0x4 | 0x800))) return false;
++    if (kit && ((b & (0x4 | 0x800)) || Input::HidInstrument::IsPadHit(pad))) return false;
+     data.buttons = static_cast<Buttons>(b & kHubButtons);
+     Input::InstrumentReport::EncodeDrums({}, data);
++    Input::Instruments::LogKit(player, pad, "a controller, in the menus", data);
+     return true;
+ }
+ 
+@@ -763,21 +764,27 @@ void ApplyGreenStart(int player, OrbisPadData& data) {
+ 
+ // In the menus the green pad is held a little longer than its hit, as a kit's own green button: hit again and again it
+ // is held down, which readying up online and "(Hold) Finish" ask for and a pad cannot do.
++// (A pad's hit has how hard it was, a button does not. Not the MIDI kits, which have their own menu notes.)
+ void ApplyGreenRoll(int player, OrbisPadData& data) {
+     constexpr auto kHeld = std::chrono::milliseconds(300);
+     static std::array<std::chrono::steady_clock::time_point, 4> until{};
+-    if (Input::Instruments::GetDeviceClass(player) != OrbisPadDeviceClass::Drum) return;
++    if (Input::Instruments::GetDeviceClass(player) != OrbisPadDeviceClass::Drum ||
++        Input::Instruments::HasInstrumentDevice(player)) {
++        return;
++    }
+     auto& held = until[size_t(player - 1)];
+     const auto now = std::chrono::steady_clock::now();
+     const u32 b = static_cast<u32>(data.buttons);
+-    constexpr u32 kPad = 0x4 | 0x800, kGreen = 0x4000;
++    constexpr u32 kGreen = 0x4000;
++    const u8* const lanes = data.deviceUniqueData;
++    const bool hit = std::any_of(lanes, lanes + Input::InstrumentReport::NumDrumLanes, [](u8 v) { return v != 0; });
+     if (!InMenus()) {
+         held = {};
+         return;
+     }
+-    if ((b & kPad) && (b & kGreen) && !TitleWaitsForPlayer()) held = now + kHeld;
+-    if (now >= held || ((b & kPad) && !(b & kGreen))) return;
+-    data.buttons = static_cast<Buttons>((b & ~kPad) | kGreen);
++    if (hit && (b & kGreen) && !TitleWaitsForPlayer()) held = now + kHeld;
++    if (now >= held || (hit && !(b & kGreen))) return;
++    data.buttons = static_cast<Buttons>(b | kGreen);
+     std::fill(std::begin(data.deviceUniqueData), std::end(data.deviceUniqueData), u8(0));
+ }
+ 
+-- 
+2.43.0
+

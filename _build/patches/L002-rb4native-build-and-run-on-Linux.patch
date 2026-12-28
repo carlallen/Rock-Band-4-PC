@@ -5,40 +5,12 @@ Subject: [PATCH] rb4native: build and run on Linux
 
 The runtime's system calls go through platform.h (threads' ids and names, the executable's folder, pages, clocks, the player's error message) or have a Linux branch: POSIX threads (scePthreadExit returns to the thread's start by longjmp), semaphores, files (FreeBSD's errno numbers), the crash log through shadPS4's signal dispatch, and Discord's Unix socket. Windows keeps its own code.
 ---
- CMakeLists.txt                          |   2 +
- src/input/hid_instrument.cpp            |  10 +
- src/rb4native/host/audio_exclusive.cpp  |  31 ++-
- src/rb4native/host/discord_presence.cpp | 166 ++++++++++-
- src/rb4native/host/guitar_timing.cpp    |   5 +-
- src/rb4native/host/imports.cpp          |  11 +-
- src/rb4native/host/lib_audio.cpp        |  17 +-
- src/rb4native/host/lib_audioin.cpp      |   2 +-
- src/rb4native/host/lib_files.cpp        | 170 +++++++++++-
- src/rb4native/host/lib_kernel.cpp       |  12 +-
- src/rb4native/host/lib_pthread.cpp      | 209 ++++++++++++--
- src/rb4native/host/lib_services.cpp     |  45 ++-
- src/rb4native/host/lib_time.cpp         |  31 +--
- src/rb4native/host/lyrics.cpp           |  10 +-
- src/rb4native/host/options.cpp          |  38 ++-
- src/rb4native/host/options.h            |   2 +-
- src/rb4native/host/platform.cpp         | 354 ++++++++++++++++++++++++
- src/rb4native/host/platform.h           |  68 +++++
- src/rb4native/host/quit_prompt.cpp      |  15 +-
- src/rb4native/host/redirect.h           |   5 +-
- src/rb4native/host/runtime.cpp          | 141 +++++++---
- src/rb4native/host/search_typing.cpp    |   8 +-
- src/rb4native/host/song_sources.cpp     |  35 ++-
- src/rb4native/host/title_screen.cpp     |   9 +-
- src/rb4native/host/visuals.cpp          |  16 +-
- 25 files changed, 1200 insertions(+), 212 deletions(-)
- create mode 100644 src/rb4native/host/platform.cpp
- create mode 100644 src/rb4native/host/platform.h
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index ae1f55a0..82d816cb 100644
+index 0b4b573f..7dade43c 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1247,6 +1247,8 @@ set(RB4NATIVE_SOURCES
+@@ -1250,6 +1250,8 @@ set(RB4NATIVE_SOURCES
      src/rb4native/host/online_show.h
      src/rb4native/host/vote_scene.cpp
      src/rb4native/host/vote_scene.h
@@ -48,10 +20,10 @@ index ae1f55a0..82d816cb 100644
      src/rb4native/host/play_options.h
      src/rb4native/host/quit_prompt.cpp
 diff --git a/src/input/hid_instrument.cpp b/src/input/hid_instrument.cpp
-index 008d45c8..4057d0a8 100644
+index afe77000..45387536 100644
 --- a/src/input/hid_instrument.cpp
 +++ b/src/input/hid_instrument.cpp
-@@ -721,6 +721,16 @@ void MapInstruments() {
+@@ -779,6 +779,16 @@ void MapInstruments() {
          if (char* const current = SDL_GetGamepadMappingForID(ids[i])) {
              mapping = current;
              SDL_free(current);
@@ -484,6 +456,27 @@ index c9bdeced..df96bcac 100644
              Log("variable not implemented: %s %s (zeroed)", library.c_str(), nid.c_str());
          }
          return block;
+diff --git a/src/rb4native/host/instrument_volumes.cpp b/src/rb4native/host/instrument_volumes.cpp
+index a410c475..e63a8fdc 100644
+--- a/src/rb4native/host/instrument_volumes.cpp
++++ b/src/rb4native/host/instrument_volumes.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include "rb4native/host/instrument_volumes.h"
+ #include "rb4native/host/log.h"
++#include "rb4native/host/platform.h"
+ #include "rb4native/host/redirect.h"
+ #include "rb4native/host/sysv.h"
+ 
+@@ -168,7 +169,7 @@ void PatchInstrumentVolumes() {
+         std::memcpy(code + 1, &rel, 4);
+         code[5] = 0x90;
+     }
+-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
++    platform::FlushCode(stub, 16);
+     Log("instrument volumes: in the Start menu's RB4PC Settings, Sound");
+ }
+ 
 diff --git a/src/rb4native/host/lib_audio.cpp b/src/rb4native/host/lib_audio.cpp
 index 0b6e49de..127fa0b8 100644
 --- a/src/rb4native/host/lib_audio.cpp
@@ -1626,6 +1619,119 @@ index 815794b6..49910ba5 100644
      to = s32(s64(reinterpret_cast<u64>(stub)) - s64(reinterpret_cast<u64>(call) + 5));
      std::memcpy(call + 1, &to, 4);
      // An options file of 1.1.3 or before has the opposite, "no box", until the launcher writes it again.
+diff --git a/src/rb4native/host/mouse_menus.cpp b/src/rb4native/host/mouse_menus.cpp
+index 353a6abb..f189e148 100644
+--- a/src/rb4native/host/mouse_menus.cpp
++++ b/src/rb4native/host/mouse_menus.cpp
+@@ -35,11 +35,19 @@
+ 
+ #include <SDL3/SDL_events.h>
+ #include <SDL3/SDL_video.h>
++#ifdef _WIN32
+ #include <windows.h>
++#else
++#include <cerrno>
++#include <unordered_set>
++#include <sys/uio.h>
++#include <unistd.h>
++#endif
+ 
+ #include "common/types.h"
+ #include "rb4native/host/log.h"
+ #include "rb4native/host/options.h"
++#include "rb4native/host/platform.h"
+ #include "rb4native/host/settings_page.h"
+ #include "rb4native/host/sysv.h"
+ 
+@@ -84,7 +92,7 @@ bool Readable(const void* place, size_t size) {
+     };
+     static std::vector<Region> regions;  // known to be there; asked for again every second
+     static u64 asked = 0;
+-    if (const u64 now = GetTickCount64(); now - asked > 1000) {
++    if (const u64 now = platform::TickMs(); now - asked > 1000) {
+         regions.clear();
+         asked = now;
+     }
+@@ -102,6 +110,25 @@ bool Readable(const void* place, size_t size) {
+     const u64 region = reinterpret_cast<u64>(info.BaseAddress);
+     if (end > region + info.RegionSize) return Readable(info.BaseAddress ? static_cast<u8*>(info.BaseAddress) + info.RegionSize : nullptr, end - region - info.RegionSize);
+     regions.push_back({region, region + info.RegionSize});
++#else
++    constexpr u64 kPage = 0x1000;
++    static std::unordered_set<u64> pages;  // known to be there; asked for again every second
++    static u64 asked = 0;
++    if (const u64 now = platform::TickMs(); now - asked > 1000) {
++        pages.clear();
++        asked = now;
++    }
++    for (u64 page = begin & ~(kPage - 1); page < end; page += kPage) {
++        if (pages.contains(page)) continue;
++        u8 byte;  // the kernel reads it: an error, not a crash, where nothing is
++        const iovec to{&byte, 1}, from{reinterpret_cast<void*>(page), 1};
++        if (process_vm_readv(getpid(), &to, 1, &from, 1, 0) != 1 && errno == EFAULT) {
++            g_wrong = true;
++            g_wrong_at = begin;
++            return false;
++        }
++        pages.insert(page);
++    }
+ #endif
+     return end > begin;
+ }
+@@ -159,7 +186,7 @@ bool SDLCALL OnEvent(void*, SDL_Event* event) {
+         return true;
+     }
+     if (!InMenus()) return true;
+-    const u64 now = GetTickCount64();
++    const u64 now = platform::TickMs();
+     std::lock_guard lock(g_mutex);
+     if (g_broken) return true;
+     if (type == SDL_EVENT_MOUSE_MOTION) {
+@@ -605,7 +632,7 @@ struct Task {
+ };
+ 
+ void Look(u8* input, Task& task) {
+-    const u64 now = GetTickCount64();
++    const u64 now = platform::TickMs();
+     // A scene again: the next frame.
+     if (std::ranges::any_of(g_frame.scenes, [&](const Found& f) { return f.input == input; })) {
+         g_last_frame = std::move(g_frame);
+@@ -673,7 +700,7 @@ SYSV void Poll(u8* input) {
+     Task task;
+     {
+         std::lock_guard lock(g_mutex);
+-        if (g_broken || (GetTickCount64() > g_active_until && !g_drag.input)) return;
++        if (g_broken || (platform::TickMs() > g_active_until && !g_drag.input)) return;
+         static int wrong = 0;
+         g_wrong = false;
+         Look(input, task);
+@@ -690,7 +717,7 @@ SYSV void Poll(u8* input) {
+     const bool already = Mark(input, task.target, task.pad);
+     if (!task.clicked || (!already && task.target.middle)) return;
+     std::lock_guard lock(g_mutex);
+-    AddPress(kCross, GetTickCount64() + (already ? 0 : kSettles));
++    AddPress(kCross, platform::TickMs() + (already ? 0 : kSettles));
+ }
+ 
+ }  // namespace
+@@ -702,7 +729,7 @@ u32 MouseButtons() {
+     std::unique_lock lock(g_mutex, std::try_to_lock);  // never waits: the pads' lock is held here
+     if (!lock) return last;
+     last = 0;
+-    const u64 now = GetTickCount64();
++    const u64 now = platform::TickMs();
+     if (g_drag.input && (!menus || now - g_drag.seen > 500)) g_drag = {};  // its menu has gone
+     if (g_presses.empty() && !g_clicked) return 0;
+     if (!menus) {
+@@ -729,7 +756,7 @@ u32 MouseButtons() {
+ // A menu got a button from that pad of the game's (settings_page.cpp): the mouse's, when it is pressing one.
+ void SawButtonOf(s32 pad) {
+     std::lock_guard lock(g_mutex);
+-    if (g_presses.empty() || pad < 0 || pad > 7 || pad == g_pad || GetTickCount64() < g_presses.front().from) return;
++    if (g_presses.empty() || pad < 0 || pad > 7 || pad == g_pad || platform::TickMs() < g_presses.front().from) return;
+     Log("mouse: its pad is %d in the game", pad);
+     g_pad = pad;
+ }
 diff --git a/src/rb4native/host/options.cpp b/src/rb4native/host/options.cpp
 index 1007241e..4bfd5ebf 100644
 --- a/src/rb4native/host/options.cpp
@@ -2239,7 +2345,7 @@ index 68dafd7e..33190286 100644
  }
  
 diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
-index 5c14a914..e6342f33 100644
+index 2a73a9d8..c8d41cb0 100644
 --- a/src/rb4native/host/runtime.cpp
 +++ b/src/rb4native/host/runtime.cpp
 @@ -14,7 +14,14 @@
@@ -2265,7 +2371,7 @@ index 5c14a914..e6342f33 100644
  #include "rb4native/host/play_options.h"
  #include "rb4native/host/redirect.h"
  #include "rb4native/host/sockets.h"
-@@ -144,6 +152,7 @@ const std::set<std::string> kShadKernel = {
+@@ -147,6 +155,7 @@ const std::set<std::string> kShadKernel = {
      "rVjRvHJ0X6c", // sceKernelVirtualQuery
  };
  
@@ -2273,7 +2379,7 @@ index 5c14a914..e6342f33 100644
  std::string Where(u64 address) {
      char text[256];
      HMODULE self = GetModuleHandleW(nullptr);
-@@ -214,6 +223,68 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info) {
+@@ -217,6 +226,68 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info) {
      LogRecentCalls(GetCurrentThreadId(), 16);
      return EXCEPTION_CONTINUE_SEARCH;
  }
@@ -2342,7 +2448,7 @@ index 5c14a914..e6342f33 100644
  
  struct EntryParams {
      s32 argc;
-@@ -414,7 +485,7 @@ void PatchBot() {
+@@ -437,7 +508,7 @@ void PatchBot() {
      };
      redirect(poll, stub, &BotPoll);
      redirect(hit, stub + 16, &BotHit);
@@ -2351,16 +2457,16 @@ index 5c14a914..e6342f33 100644
      // The fill's swing: "mov rdi, r13; mov esi, r14d; mov rax, BotFillSwing; call rax" (18 bytes, the
      // call where the game's was, so the stack is aligned as it was).
      const u64 fill_swing = reinterpret_cast<u64>(&BotFillSwing);
-@@ -483,7 +554,7 @@ void PatchSounds() {
-     stub[0] = 0x48, stub[1] = 0xB8;
-     std::memcpy(stub + 2, &host, 8);
-     stub[10] = 0xFF, stub[11] = 0xE0;
+@@ -513,7 +584,7 @@ void PatchSounds() {
+         std::memcpy(at + 2, &hosts[i], 8);
+         at[10] = 0xFF, at[11] = 0xE0;
+     }
 -    FlushInstructionCache(GetCurrentProcess(), stub, 64);
 +    platform::FlushCode(stub, 64);
-     for (const u64 at : kCalls) {
-         const s32 to = s32(s64(reinterpret_cast<u64>(stub)) - s64(g_image.base + at + 5));
+     for (const auto& [at, target] : kCalls) {
+         const s32 to = s32(s64(reinterpret_cast<u64>(stub + (target == kFmodGetEvent ? 16 : 0))) - s64(g_image.base + at + 5));
          std::memcpy(reinterpret_cast<void*>(g_image.base + at + 1), &to, 4);
-@@ -652,10 +723,10 @@ void PatchDrumNavigation() {
+@@ -682,10 +753,10 @@ void PatchDrumNavigation() {
  
  SYSV void GameExit() {
      Log("the game called its exit function");
@@ -2373,7 +2479,7 @@ index 5c14a914..e6342f33 100644
      for (LoadedModule& m : Modules()) {
          if (m.is_executable || m.started) continue;
          if (m.name != "libc" && m.name != "libSceFios2") continue;
-@@ -679,7 +750,6 @@ DWORD WINAPI GameThread(void*) {
+@@ -709,7 +780,6 @@ DWORD WINAPI GameThread(void*) {
          reinterpret_cast<Entry>(m.entry)(&params, &GameExit);
          Log("the game's entry point returned");
      }
@@ -2381,7 +2487,7 @@ index 5c14a914..e6342f33 100644
  }
  
  // Where the game's modules are: RB4NATIVE_CODE, else the game folder itself (an eboot.bin
-@@ -697,15 +767,11 @@ fs::path CodeFolder(const fs::path& game_folder, const fs::path& exe_folder) {
+@@ -727,15 +797,11 @@ fs::path CodeFolder(const fs::path& game_folder, const fs::path& exe_folder) {
  }
  
  fs::path EbootFile(const fs::path& game_folder) {
@@ -2399,7 +2505,7 @@ index 5c14a914..e6342f33 100644
      const fs::path code = CodeFolder(game_folder, exe_folder);
      Log("game files (/app0): %s", game_folder.string().c_str());
      Log("game code: %s", code.string().c_str());
-@@ -719,13 +785,10 @@ void PrepareImage(const fs::path& game_folder) {
+@@ -749,13 +815,10 @@ void PrepareImage(const fs::path& game_folder) {
          auto m = ReadModule((code / relative).string(), error);
          if (!m) {
              Log("%s", error.c_str());
@@ -2417,7 +2523,7 @@ index 5c14a914..e6342f33 100644
          }
          read.push_back(std::move(*m));
      }
-@@ -734,12 +797,17 @@ void PrepareImage(const fs::path& game_folder) {
+@@ -764,12 +827,17 @@ void PrepareImage(const fs::path& game_folder) {
          "game's libc)",
          g_image.modules.size(), (unsigned long long)g_image.base, (unsigned long long)g_image.end,
          g_image.relocations_applied, g_image.imports.size(), g_image.bound_to_libc);
@@ -2438,7 +2544,7 @@ index 5c14a914..e6342f33 100644
      }
      std::memcpy(memory, g_image.memory.data(), g_image.memory.size());
      GrowGpuHeap();
-@@ -794,7 +862,7 @@ void InstallOnlineReplacements() {
+@@ -826,7 +894,7 @@ void InstallOnlineReplacements() {
              return;
          }
          const size_t installed = Rb4::Hooks::InstallOnline(p.base, p.module.path, {stubs, kStubsSize});
@@ -2447,7 +2553,7 @@ index 5c14a914..e6342f33 100644
          Log("replacements for online play: %zu", installed);
      }
  }
-@@ -803,9 +871,14 @@ void RunGame(Core::Loader::SymbolsResolver& hle, const std::vector<std::string>&
+@@ -835,9 +903,14 @@ void RunGame(Core::Loader::SymbolsResolver& hle, const std::vector<std::string>&
      g_args = args;
      if (!g_prepared) {
          Log("the game's code was not prepared");
@@ -2463,7 +2569,7 @@ index 5c14a914..e6342f33 100644
  
      // shadPS4's memory manager learns about the game's code (as for RB4Game.dll), then its
      // flexible memory size from the game's process parameters (as its linker does).
-@@ -917,27 +990,23 @@ void RunGame(Core::Loader::SymbolsResolver& hle, const std::vector<std::string>&
+@@ -949,27 +1022,23 @@ void RunGame(Core::Loader::SymbolsResolver& hle, const std::vector<std::string>&
          for (const Segment& s : p.module.segments) {
              if (s.type != 1) continue;  // RELRO stays writable
              const bool x = s.flags & 1, w = s.flags & 2;
@@ -2497,7 +2603,7 @@ index 5c14a914..e6342f33 100644
  }
  
  } // namespace
-@@ -964,10 +1033,8 @@ void ForgetAutoplay() {
+@@ -996,10 +1065,8 @@ void ForgetAutoplay() {
  namespace Rb4Native {
  
  void InstallHooks() {
@@ -2511,10 +2617,10 @@ index 5c14a914..e6342f33 100644
      fs::create_directories(logs, ec);
      fs::remove(logs / "RB4Native.log", ec);  // its name up to 1.2.6
 diff --git a/src/rb4native/host/search_typing.cpp b/src/rb4native/host/search_typing.cpp
-index 1f8cb198..51449c78 100644
+index 11c8fb1d..ef0928ab 100644
 --- a/src/rb4native/host/search_typing.cpp
 +++ b/src/rb4native/host/search_typing.cpp
-@@ -18,10 +18,10 @@
+@@ -32,10 +32,10 @@
  
  #include <SDL3/SDL_events.h>
  #include <SDL3/SDL_keyboard.h>
@@ -2523,17 +2629,19 @@ index 1f8cb198..51449c78 100644
  #include "common/types.h"
  #include "rb4native/host/log.h"
 +#include "rb4native/host/platform.h"
+ #include "rb4native/host/redirect.h"
  #include "rb4native/host/sysv.h"
- 
- namespace rb4 {
-@@ -36,13 +36,13 @@ constexpr u64 kMakeSymbol = 0x256FD0, kTakeLast = 0xCC85A0, kLength = 0x1185160;
- constexpr s32 kChoosingLetters = 2;
- constexpr u32 kMostLetters = 25;  // the game's own limit (cc88e1)
+ #include "rb4native/host/vote_scene.h"
+@@ -57,7 +57,7 @@ constexpr u64 kRowCount = 0x8C3BE0, kCell = 0x8C43F0, kPlayers = 0x1B094D8;
+ constexpr s32 kChooseRow = 1, kLettersOrSongs = 11;
+ constexpr u64 kOpens = 3000;  // ms: longer than the search's screen takes to come
  
 -std::atomic<u64> g_choosing_at{0};  // GetTickCount64 of the last frame letters were chosen in
 +std::atomic<u64> g_choosing_at{0};  // platform::TickMs of the last frame letters were chosen in
  std::mutex g_mutex;
- std::string g_typed;  // since the last frame; '\b' and '\n' too
+ std::u32string g_typed;  // since the last frame; '\b' and '\n' too
+ std::atomic<u64> g_library_at{0};  // of the last frame the library took buttons in
+@@ -67,16 +67,16 @@ s64 g_row = -1;                    // the row to choose in place of the one with
  std::bitset<SDL_SCANCODE_COUNT> g_ours;  // keys pressed while typing: not a button until they are up
  
  bool Typing() {
@@ -2541,16 +2649,45 @@ index 1f8cb198..51449c78 100644
 +    return platform::TickMs() - g_choosing_at < 250 && !InSong();
  }
  
- // What a key writes: a character, '\b' or '\n'; else 0. The letters are capitals, as the game's list has them.
-@@ -79,7 +79,7 @@ SYSV void Poll(u8* search) {
+ bool Opening() {
+-    return GetTickCount64() - g_opened_at < kOpens;
++    return platform::TickMs() - g_opened_at < kOpens;
+ }
+ 
+ // A letter now opens the search.
+ bool InLibrary() {
+-    return GetTickCount64() - g_library_at < 250 && !InSong() && !VoteOpen();
++    return platform::TickMs() - g_library_at < 250 && !InSong() && !VoteOpen();
+ }
+ 
+ // What a key writes: a character, '\b' or '\n'; else 0. Shift and Caps Lock are in it.
+@@ -151,7 +151,7 @@ bool SDLCALL OnEvent(void*, SDL_Event* event) {
+         const char32_t c = InLibrary() && !event->key.repeat && !IsKeyboardButton(key) ? CharacterOf(key, held) : 0;
+         if (!IsLetter(c) && !(c >= '0' && c <= '9')) return true;
+         g_typed.clear();
+-        g_opened_at = GetTickCount64();
++        g_opened_at = platform::TickMs();
+     }
+     // A key already down when the letters came up is still the button it was.
+     if (event->key.repeat && (!g_ours.test(size_t(key)) || key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER)) return true;
+@@ -166,7 +166,7 @@ SYSV void Poll(u8* search) {
      s32 mode = 0;
      std::memcpy(&mode, search + 0x4C, 4);
      if (mode == kChoosingLetters) {
 -        const u64 now_ms = GetTickCount64();
 +        const u64 now_ms = platform::TickMs();
          const bool goes_on = now_ms - g_choosing_at.exchange(now_ms) < 250;
-         std::string typed;
-         {
+         std::u32string typed;
+         // Opened by what is typed: it waits for the library's screen, which has a text of its own from the search
+@@ -257,7 +257,7 @@ SYSV void LibraryPoll(u8* library) {
+         const bool searching = At<s32>(library, 0x4A8) == 2;
+         const bool letters = searching && At<s32>(library, 0x4AC) == 0;
+         if (!Opening()) {
+-            if (!letters && (searching || SearchRow(library) >= 0)) g_library_at = GetTickCount64();
++            if (!letters && (searching || SearchRow(library) >= 0)) g_library_at = platform::TickMs();
+         } else if (searching) {
+             if (!letters) Do(library, kLettersOrSongs);
+             g_letters_up = letters;
 diff --git a/src/rb4native/host/song_sources.cpp b/src/rb4native/host/song_sources.cpp
 index 2717e484..eca1b90e 100644
 --- a/src/rb4native/host/song_sources.cpp
@@ -2674,10 +2811,10 @@ index d2731dfa..daf4325d 100644
  
  // Called as each scene starts: cheap, unless the texts were read since.
 diff --git a/src/rb4native/host/visuals.cpp b/src/rb4native/host/visuals.cpp
-index 38f9ca9d..7774c3a5 100644
+index 7ae77808..ae712f4b 100644
 --- a/src/rb4native/host/visuals.cpp
 +++ b/src/rb4native/host/visuals.cpp
-@@ -42,11 +42,11 @@
+@@ -42,12 +42,12 @@
  #include <vector>
  
  #include <imgui.h>
@@ -2685,12 +2822,13 @@ index 38f9ca9d..7774c3a5 100644
  
  #include "imgui/imgui_layer.h"
  #include "rb4/renderer/look.h"
+ #include "rb4native/host/instrument_volumes.h"
  #include "rb4native/host/options.h"
 +#include "rb4native/host/platform.h"
  #include "rb4native/host/play_options.h"
  #include "rb4native/host/redirect.h"
  #include "rb4native/host/stage.h"
-@@ -195,11 +195,11 @@ void MoveNode(u8* node, const HudPlace& place) {
+@@ -196,11 +196,11 @@ void MoveNode(u8* node, const HudPlace& place) {
  
  // ---- Where the game puts things past the screen's sides ----
  constexpr float kCrowdMeterAway = -1045.0f, kCrowdMeterInPlace = -890.0f, kStarAway = -1120.0f;
@@ -2704,7 +2842,7 @@ index 38f9ca9d..7774c3a5 100644
  }
  bool SongOver() {
      return g_was_in_place && HudAway();
-@@ -218,7 +218,7 @@ float OwnX(u8* node) {
+@@ -219,7 +219,7 @@ float OwnX(u8* node) {
  // ---- The full combo marker ----
  struct Badge {
      float x = 0.0f, z = 0.0f;  // above the track, in the HUD's units
@@ -2713,7 +2851,7 @@ index 38f9ca9d..7774c3a5 100644
  };
  constexpr size_t kMaxPlayers = 8;
  std::array<Badge, kMaxPlayers> g_badges;
-@@ -240,7 +240,7 @@ void FindBadge(u8* node) {
+@@ -241,7 +241,7 @@ void FindBadge(u8* node) {
      std::lock_guard lock(g_mutex);
      g_badges[size_t(player)] = {.x = At<float>(transform, 0x74) - At<float>(transform, 0x30),
                                  .z = At<float>(transform, 0x7C) - At<float>(transform, 0x38),
@@ -2722,7 +2860,7 @@ index 38f9ca9d..7774c3a5 100644
  }
  
  class BadgeLayer final : public ImGui::Layer {
-@@ -252,7 +252,7 @@ public:
+@@ -253,7 +253,7 @@ public:
              std::lock_guard lock(g_mutex);
              badges = g_badges;
          }
@@ -2731,7 +2869,7 @@ index 38f9ca9d..7774c3a5 100644
          const ImGuiViewport* viewport = ImGui::GetMainViewport();
          const float k = viewport->Size.y / 1080.0f;
          ImFont* font = LauncherFont();
-@@ -390,7 +390,7 @@ SYSV void Poll(u8* node) {
+@@ -391,7 +391,7 @@ SYSV void Poll(u8* node) {
      } else {
          if (kind == Kind(HudPiece::CrowdMeter)) {
              const float x = OwnX(node);
@@ -2740,7 +2878,7 @@ index 38f9ca9d..7774c3a5 100644
              if (x > kCrowdMeterInPlace) {
                  g_was_in_place = true;
                  g_away_at = 0;
-@@ -503,7 +503,7 @@ size_t g_menu_logo = 0;
+@@ -504,7 +504,7 @@ size_t g_menu_logo = 0;
  
  void ShowLogo(Rb4::Renderer::LogoPlace place, size_t logo) {
      if (!Rb4::Renderer::UseLogo(place, LauncherResource(kLogos[logo].resource))) {
@@ -2749,6 +2887,3 @@ index 38f9ca9d..7774c3a5 100644
      }
  }
  
--- 
-2.53.0
-

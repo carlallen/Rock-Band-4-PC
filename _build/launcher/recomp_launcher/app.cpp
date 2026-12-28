@@ -255,6 +255,24 @@ bool App::RefusePlayWithoutSetup() {
   return true;
 }
 
+void App::PollOnlineQuestion() {
+  const OnlineRun::Question& question = online_.Asked();
+  if (!online_asked_.empty() && question.text != online_asked_) {  // answered, or nobody left to choose
+    if (confirm_.open && confirm_.choose && confirm_.title == online_asked_) confirm_.close = true;
+    online_asked_.clear();
+  }
+  if (question.choices.empty() || !online_asked_.empty() || confirm_.open || game_running_) return;
+  online_asked_ = question.text;
+  AskConfirm(question.text, "", question.choices.size() > 1 ? "None of them" : "No", [this] { online_.Answer("0"); }, Icon::kGlobe);
+  confirm_.buttons = 1;
+  std::vector<std::string> numbers;
+  for (const auto& [number, name] : question.choices) {
+    numbers.push_back(number);
+    confirm_.choices.push_back(name);
+  }
+  confirm_.choose = [this, numbers](size_t i) { online_.Answer(numbers[i]); };
+}
+
 bool App::RefusePlayUntilOnline() {
   if (!settings_.o.online_play || play_offline_ || !online_.Ready().empty()) return false;
   result_ = Result::kNone;
@@ -857,6 +875,7 @@ void App::Frame(ImVec2 size) {
 }
 
 void App::FrameContents(ImVec2 size) {
+  PollOnlineQuestion();
   // The row being changed as the frame begins: drawn, a row that lost the focus to ImGui's own cancel (B, before the
   // launcher reads B below) stops being changed.
   editing_at_start_ = EditingRowId();

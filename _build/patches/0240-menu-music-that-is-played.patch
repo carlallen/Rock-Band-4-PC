@@ -1,0 +1,111 @@
+From c0d62b276c7544b31b71d66097fb3558363fb8ab Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 03:12:09 -0500
+Subject: [PATCH] rb4native: the menu music chosen in the launcher is what
+ plays, not only what is looked up
+
+---
+ src/rb4native/host/runtime.cpp | 49 +++++++++++++++++++---------------
+ 1 file changed, 28 insertions(+), 21 deletions(-)
+
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 0db23291..69aafe53 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -449,19 +449,22 @@ void PatchBot() {
+ // The launcher's Settings > General > Star sound, off. The screen of a song (ui/game/hud.scene) plays the
+ // sound itself, when its number of whole stars goes up. The game mode's play_star_sfx is read by
+ // nothing in 2.21. So the two sounds are not found when the game asks FMOD Studio for them by name
+-// (System::getEvent, at the game's two calls of it), as when their bank is not loaded: no sound then.
+-// The menus' music (menu_music.h) is asked for the same way.
+-constexpr u64 kFmodGetEvent = 0x1243D60;
++// (System::lookupID, before it plays one), as when their bank is not loaded: no sound then.
++// The menus' music (menu_music.h) is asked for the same way, and then again by its name to play it (0x26FC30:
++// System::getEvent): both have to say the same track.
++constexpr u64 kFmodLookupId = 0x1243D60, kFmodGetEvent = 0x12439B0;
+ bool g_no_star_sound = false;
++std::mutex g_music_mutex;
+ 
+ MenuMusic& Music() {
+     static MenuMusic music(Option("rb4_menu_music"));
+     return music;
+ }
+ 
+-SYSV s32 GetEventAsChosen(void* system, const char* path, void** event) {
+-    using GetEvent = SYSV s32 (*)(void*, const char*, void**);
+-    const auto get = reinterpret_cast<GetEvent>(g_image.base + kFmodGetEvent);
++// For either of the two: what they give goes to `result`.
++template <u64 kFunction>
++SYSV s32 FindAsChosen(void* system, const char* path, void* result) {
++    const auto find = reinterpret_cast<SYSV s32 (*)(void*, const char*, void*)>(g_image.base + kFunction);
+     const std::string_view name = path ? path : "";
+     if (g_no_star_sound && (name.ends_with("/star_ingame") || name.ends_with("/star_gold"))) {
+         static std::atomic<bool> logged{false};
+@@ -469,45 +472,49 @@ SYSV s32 GetEventAsChosen(void* system, const char* path, void** event) {
+         return 74;  // FMOD_ERR_EVENT_NOTFOUND
+     }
+     if (Music().Active()) {
+-        static std::mutex mutex;
+         std::string track;
+         {
+-            std::lock_guard lock(mutex);
++            std::lock_guard lock(g_music_mutex);
+             track = Music().For(name, std::chrono::steady_clock::now());
+         }
+-        if (track != name && get(system, track.c_str(), event) == 0) {
+-            Log("menu music: %s", track.c_str());
++        if (track != name && find(system, track.c_str(), result) == 0) {
++            if (kFunction == kFmodGetEvent) Log("menu music: %s", track.c_str());
+             return 0;
+         }
+     }
+-    return get(system, path, event);
++    return find(system, path, result);
+ }
+ 
+ void PatchSounds() {
+     g_no_star_sound = Option("rb4_star_sound") == "false";
+     if (!g_no_star_sound && !Music().Active()) return;
+-    constexpr u64 kCalls[] = {0x26ED6C, 0x270C87};
+-    for (const u64 at : kCalls) {
++    constexpr struct {
++        u64 at, to;
++    } kCalls[] = {{0x26ED6C, kFmodLookupId}, {0x270C87, kFmodLookupId}, {0x26FC89, kFmodGetEvent}};
++    for (const auto& [at, target] : kCalls) {
+         const auto* call = reinterpret_cast<const unsigned char*>(g_image.base + at);
+         s32 to = 0;
+         std::memcpy(&to, call + 1, 4);
+-        if (call[0] != 0xE8 || at + 5 + to != kFmodGetEvent) {
++        if (call[0] != 0xE8 || at + 5 + to != target) {
+             Log("sounds: not where version 2.21 has them (%#llx); the game's own", (unsigned long long)at);
+             return;
+         }
+     }
+-    unsigned char* stub = GameNearMemory(64, uintptr_t(g_image.base + kCalls[0]));
++    unsigned char* stub = GameNearMemory(64, uintptr_t(g_image.base + kCalls[0].at));
+     if (!stub) {
+         Log("sounds: no memory near the game's code; the game's own");
+         return;
+     }
+-    const u64 host = reinterpret_cast<u64>(&GetEventAsChosen);  // "mov rax, host; jmp rax"
+-    stub[0] = 0x48, stub[1] = 0xB8;
+-    std::memcpy(stub + 2, &host, 8);
+-    stub[10] = 0xFF, stub[11] = 0xE0;
++    const u64 hosts[] = {reinterpret_cast<u64>(&FindAsChosen<kFmodLookupId>), reinterpret_cast<u64>(&FindAsChosen<kFmodGetEvent>)};
++    for (size_t i = 0; i < 2; ++i) {  // "mov rax, host; jmp rax"
++        unsigned char* at = stub + i * 16;
++        at[0] = 0x48, at[1] = 0xB8;
++        std::memcpy(at + 2, &hosts[i], 8);
++        at[10] = 0xFF, at[11] = 0xE0;
++    }
+     FlushInstructionCache(GetCurrentProcess(), stub, 64);
+-    for (const u64 at : kCalls) {
+-        const s32 to = s32(s64(reinterpret_cast<u64>(stub)) - s64(g_image.base + at + 5));
++    for (const auto& [at, target] : kCalls) {
++        const s32 to = s32(s64(reinterpret_cast<u64>(stub + (target == kFmodGetEvent ? 16 : 0))) - s64(g_image.base + at + 5));
+         std::memcpy(reinterpret_cast<void*>(g_image.base + at + 1), &to, 4);
+     }
+     if (g_no_star_sound) Log("star sound: off");
+-- 
+2.43.0
+
