@@ -511,7 +511,10 @@ void App::InstallScreen(ImVec2 size) {
       const char* extracting_title = own.extracting_title ? own.extracting_title : t_.extracting_title;
       const char* extracting_text = own.extracting_text ? own.extracting_text : t_.extracting_text;
       const char* title = done ? t_.extracted_title : failed ? t_.extract_failed_title : extracting_title;
-      const char* text = done ? t_.extracted_text : failed ? t_.extract_failed_hint : extracting_text;
+      const char* text = done     ? t_.extracted_text
+                         : !failed ? extracting_text
+                         : progress.advice.empty() ? t_.extract_failed_hint
+                                                   : progress.advice.c_str();
       char kicker[48];
       std::snprintf(kicker, sizeof(kicker), t_.step_of, 3, 4);
       heading(kicker, title, text, failed ? Hex(0xFF8A84) : col::kText);

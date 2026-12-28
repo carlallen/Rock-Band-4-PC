@@ -68,6 +68,7 @@ class Extraction {
     uint64_t total = 0;
     std::string current;  // the file being written, relative, UTF-8
     std::string error;    // with kFailed: the system's message
+    std::string advice;   // what helps with it, in place of the page's own line; empty when that one fits
     std::string error_path;
   };
 

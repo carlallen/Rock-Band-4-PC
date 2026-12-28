@@ -1,0 +1,346 @@
+From b3da8004a3214a7536020aac9cb7eb295ffb470a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 12:12:09 -0500
+Subject: [PATCH] the game's texts name Steam instead of PlayStation; green
+ joins on the start screen; the charter on every chosen row of the song list
+
+---
+ CMakeLists.txt                      |  2 +
+ src/rb4native/host/lib_pad.cpp      | 28 ++++++++++
+ src/rb4native/host/runtime.cpp      |  2 +
+ src/rb4native/host/steam_words.h    | 44 +++++++++++++++
+ src/rb4native/host/title_screen.cpp | 86 +++++++++++++++++++++++++++++
+ src/rb4native/host/visuals.cpp      | 24 ++++++--
+ 6 files changed, 180 insertions(+), 6 deletions(-)
+ create mode 100644 src/rb4native/host/steam_words.h
+ create mode 100644 src/rb4native/host/title_screen.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 81c80156..e504b200 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1251,6 +1251,8 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/runtime.h
+     src/rb4native/host/sockets.h
+     src/rb4native/host/sysv.h
++    src/rb4native/host/steam_words.h
++    src/rb4native/host/title_screen.cpp
+     src/rb4native/host/visuals.cpp
+     src/rb4native/host/settings_page.cpp
+     src/rb4native/host/stage.cpp
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index f2e57909..b6282ae2 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -47,6 +47,7 @@ namespace rb4 {
+ void QuitPromptFilter(s32 handle, Libraries::Pad::OrbisPadData* data, s32 count);
+ void OnlineShowFilter(s32 handle, Libraries::Pad::OrbisPadData* data);  // online_show.cpp
+ bool InMenus();  // quit_prompt.cpp: no song, or the song paused or over
++bool TitleWaitsForPlayer();  // title_screen.cpp
+ bool IsTypingKey(SDL_Scancode key);  // search_typing.cpp: the song search takes it
+ u64 GameImageBase();  // runtime.cpp
+ 
+@@ -714,6 +715,32 @@ void ShowButtonsOf(SDL_Gamepad* pad) {
+     Log("input: the game shows %s buttons", platform == kPs4 ? "PlayStation" : "Xbox");
+ }
+ 
++// On the start screen, before anyone has joined, green (Cross, a guitar's green fret, a kit's own button) is Start until it
++// is let go: held on, it must not be the green that goes on from there.
++void ApplyGreenStart(int player, OrbisPadData& data) {
++    static std::array<bool, 4> held{};
++    bool& is_start = held[size_t(player - 1)];
++    namespace Report = Input::InstrumentReport;
++    const auto device = Input::Instruments::GetDeviceClass(player);
++    u32 b = static_cast<u32>(data.buttons);
++    Report::GuitarState guitar;
++    if (device == OrbisPadDeviceClass::Guitar) guitar = Report::ReadGuitar(data);
++    const bool hit = device == OrbisPadDeviceClass::Drum && (b & (0x4 | 0x800));  // a pad or a cymbal, no button
++    const bool green = !hit && ((b & 0x4000) || ((guitar.frets | guitar.solo_frets) & 1));
++    static std::array<bool, 4> was_green{};
++    const bool pressed = green && !std::exchange(was_green[size_t(player - 1)], green);
++    is_start = green && (is_start || (pressed && TitleWaitsForPlayer()));
++    if (!is_start) return;
++    data.buttons = static_cast<Buttons>((b & ~0x4000u) | 0x8);
++    if (device == OrbisPadDeviceClass::Guitar) {
++        guitar.frets &= ~1;
++        guitar.solo_frets &= ~1;
++        const u32 buttons = static_cast<u32>(data.buttons);
++        Report::EncodeGuitar(guitar, data);
++        data.buttons = static_cast<Buttons>(buttons);
++    }
++}
++
+ void ReadController(int player, OrbisPadData& data) {
+     data = {};
+     data.leftStick = data.rightStick = {128, 128};
+@@ -806,6 +833,7 @@ void ReadController(int player, OrbisPadData& data) {
+     if (Input::Instruments::GetDeviceClass(player) == OrbisPadDeviceClass::Guitar) {
+         ApplyAutoStrum(player, data);
+     }
++    ApplyGreenStart(player, data);
+ }
+ 
+ bool Connected(int player) {
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index cb576694..a44410b5 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -88,6 +88,7 @@ void PatchSettingsPage();  // settings_page.cpp
+ void PatchQuitItem();  // quit_prompt.cpp
+ void PatchLyrics();       // lyrics.cpp
+ void PatchVisuals();      // visuals.cpp
++void PatchTitleScreen();  // title_screen.cpp
+ void PatchSearchTyping();  // search_typing.cpp
+ void InstallDrumTiming(u64 base);  // drum_timing.cpp
+ void InstallExpertPlus(u64 base);  // expert_plus_menu.cpp
+@@ -748,6 +749,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchPlayOptions();
+     PatchLyrics();
+     PatchVisuals();
++    PatchTitleScreen();
+     PatchSearchTyping();
+     InstallDrumTiming(g_image.base);
+     InstallExpertPlus(g_image.base);
+diff --git a/src/rb4native/host/steam_words.h b/src/rb4native/host/steam_words.h
+new file mode 100644
+index 00000000..bd07fc83
+--- /dev/null
++++ b/src/rb4native/host/steam_words.h
+@@ -0,0 +1,44 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The game's own texts on a PC: Steam where they name PlayStation (title_screen.cpp).
++
++#pragma once
++
++#include <string>
++#include <string_view>
++#include <utility>
++
++namespace rb4 {
++
++// The longest first: each is what the ones before it left. In UTF-8, as the game's texts, in every language of them.
++inline constexpr std::pair<std::string_view, std::string_view> kSteamWords[] = {
++    {"PlayStation<style=superscript>TM</style>Network", "Steam Friends Network"},
++    {"Playstation<style=superscript>TM</style>Network", "Steam Friends Network"},
++    {"PlayStation\u2122Network", "Steam Friends Network"},
++    {"PlayStation\u00AENetwork", "Steam Friends Network"},
++    {"Sony Entertainment Network", "Steam Friends Network"},
++    {"PSN<style=superscript>SM</style>", "Steam"},
++    {"PlayStation\u00AEStore", "Steam Store"},
++    {"PlayStation\u00AEPlus", "Steam"},
++    {"PlayStation\u00AE4", "Steam"},
++    {"PlayStation\u00AE3", "Steam"},
++    {"PlayStation", "Steam"},
++    {"DUALSHOCK\u00AE4 wireless controller", "controller"},
++    {"DUALSHOCK\u00AE4 Wireless-Controller", "Controller"},
++    {" DUALSHOCK\u00AE4", ""},
++};
++
++// False: it names none of them, and stays as it is.
++inline bool SteamWords(std::string& text) {
++    bool changed = false;
++    for (const auto& [from, to] : kSteamWords) {
++        for (size_t at = 0; (at = text.find(from, at)) != std::string::npos; at += to.size()) {
++            text.replace(at, from.size(), to);
++            changed = true;
++        }
++    }
++    return changed;
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/title_screen.cpp b/src/rb4native/host/title_screen.cpp
+new file mode 100644
+index 00000000..d2731dfa
+--- /dev/null
++++ b/src/rb4native/host/title_screen.cpp
+@@ -0,0 +1,86 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The game's start screen, and its texts that name PlayStation.
++//
++// The start screen's "RBTitleCom" (its table at 19776d0, +0x10 every frame: caa2d0) has its state at +0x20:
++//   0  nobody has joined: only Start does something, it joins the controller's player
++//   1  someone has: green goes on to the main menu
++// In state 0 a green pressed is Start to the game (lib_pad.cpp), so green alone gets a player to the menu.
++//
++// The texts: 19fde08 the number of tokens, the tokens, their texts, as the language's locale_keep.csv has them;
++// 19fde00 counts how often they were read, and every text on the screen looks itself up again when it changes.
++
++#include <atomic>
++#include <deque>
++#include <mutex>
++#include <string>
++
++#include <windows.h>
++
++#include "rb4native/host/log.h"
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/steam_words.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++namespace {
++
++constexpr u64 kTitleTable = 0x19776D0, kTitlePoll = 0xCAA2D0;
++constexpr u64 kLocale = 0x19FDE08, kLocaleReads = 0x19FDE00;
++
++template <typename T>
++T* Game(u64 at) {
++    return reinterpret_cast<T*>(GameImageBase() + at);
++}
++
++std::atomic<u64> g_waiting_at = 0;  // GetTickCount64 when the start screen last waited for its first player
++
++SYSV void TitlePoll(u8* title) {
++    g_waiting_at = *reinterpret_cast<const s32*>(title + 0x20) == 0 ? GetTickCount64() : 0;
++    Game<SYSV void(u8*)>(kTitlePoll)(title);
++}
++
++} // namespace
++
++bool TitleWaitsForPlayer() {
++    return GetTickCount64() - g_waiting_at < 250;
++}
++
++// Called as each scene starts: cheap, unless the texts were read since.
++void SteamTexts() {
++    struct Locale {
++        s32 count;
++        const char** tokens;
++        const char** texts;
++    };
++    static std::atomic<s32> done = 0;
++    s32& reads = *Game<s32>(kLocaleReads);
++    if (reads == done) return;
++    static std::mutex mutex;
++    std::lock_guard lock(mutex);
++    auto* locale = Game<Locale>(kLocale);
++    if (reads == done || locale->count <= 0 || !locale->texts) return;
++    static std::deque<std::string> ours;  // (a language read again leaves its last ones here: some 20 KB)
++    int changed = 0;
++    for (s32 i = 0; i < locale->count; ++i) {
++        if (!locale->texts[i]) continue;
++        std::string text = locale->texts[i];
++        if (!SteamWords(text)) continue;
++        locale->texts[i] = ours.emplace_back(std::move(text)).c_str();
++        ++changed;
++    }
++    done = ++reads;
++    Log("texts: %d of %d name Steam instead of PlayStation", changed, locale->count);
++}
++
++void PatchTitleScreen() {
++    u64& entry = *Game<u64>(kTitleTable + 0x10);
++    if (entry != GameImageBase() + kTitlePoll) {
++        Log("start screen: not where version 2.21 has it; green does not start");
++        return;
++    }
++    entry = reinterpret_cast<u64>(&TitlePoll);
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/visuals.cpp b/src/rb4native/host/visuals.cpp
+index 8789bbd4..38f9ca9d 100644
+--- a/src/rb4native/host/visuals.cpp
++++ b/src/rb4native/host/visuals.cpp
+@@ -38,6 +38,7 @@
+ #include <string>
+ #include <string_view>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ #include <imgui.h>
+@@ -57,6 +58,7 @@ namespace rb4 {
+ bool InSong();  // quit_prompt.cpp, these two
+ ImFont* LauncherFont();
+ std::string CharterOfSong(s32 id);  // song_sources.cpp
++void SteamTexts();                  // title_screen.cpp
+ 
+ namespace {
+ 
+@@ -277,12 +279,12 @@ BadgeLayer g_badge_layer;
+ // ---- Who charted a song, on the song list's chosen row ----
+ // A text component: +0x238 to +0x24c the corners of what it draws, from its transform's place.
+ struct CharterText {
+-    u8* text = nullptr;
+     s32 song = 0;
+     std::string shown;
+     int polls = 0;  // since the words changed: the text is measured by the second
+ };
+-CharterText g_charter;
++// By their draw nodes: the list has more than one chosen row (the last one's goes away as the next one's comes).
++std::unordered_map<const u8*, CharterText> g_charters;  // g_mutex
+ 
+ // An entity's object by its place in it, when it has that name.
+ u8* ObjectAt(u8* entity, size_t place, std::string_view name) {
+@@ -310,20 +312,22 @@ bool PlaceCharter(u8* node) {
+     u8 *artist_text = Component(artist, "Text"), *artist_at = Component(artist, "Transform");
+     if (!percent_text || !percent_at || !artist_text || !artist_at) return false;
+ 
+-    CharterText& c = g_charter;
++    std::lock_guard lock(g_mutex);
++    CharterText& c = g_charters[node];
+     const auto write = [&](std::string words) {
+         c.shown = std::move(words);
+         c.polls = 0;
+         Game<SYSV void(u8*, const char*)>(kSetText)(text, c.shown.c_str());
+     };
+-    if (const s32 id = At<s32>(item, 0x68); c.text != text || c.song != id) {
+-        c.text = text;
++    if (const s32 id = At<s32>(item, 0x68); c.song != id) {
+         c.song = id;
+         write(CharterOfSong(id));
+     }
+     if (c.shown.empty() || ++c.polls < 3) return false;
+     constexpr float kGap = 24.0f;
+-    const float from = At<float>(artist_at, 0x30) + At<float>(artist_text, 0x244) + kGap;
++    // (The artist is of another entity: where it is in the world, seen from the percentage's place.)
++    const float from = At<float>(artist_at, 0x74) - At<float>(percent_at, 0x74) + At<float>(percent_at, 0x30) +
++                       At<float>(artist_text, 0x244) + kGap;
+     const float to = At<float>(percent_at, 0x30) + std::min(At<float>(percent_text, 0x238), 0.0f) - kGap;
+     const float left = At<float>(text, 0x238), right = At<float>(text, 0x244);
+     if (right - left > to - from) {
+@@ -343,6 +347,8 @@ bool PlaceCharter(u8* node) {
+         At<u32>(transform, 0x48) |= 1;
+         Game<SYSV void(u8*)>(kPollTransform)(transform);
+     }
++    static bool logged = false;
++    if (!std::exchange(logged, true)) Log("song list: charted by %s, at %.0f of %.0f to %.0f", c.shown.c_str(), x, from, to);
+     return true;
+ }
+ 
+@@ -350,6 +356,7 @@ bool PlaceCharter(u8* node) {
+ std::atomic<bool> g_found_hud = false;
+ 
+ SYSV void Enter(u8* node) {
++    SteamTexts();
+     const u8 kind = KindOf(node);
+     node[kKind] = kind;
+     if (kind == Kind(HudPiece::CrowdMeter) && !g_found_hud.exchange(true)) Log("visuals: the HUD is found");
+@@ -357,6 +364,10 @@ SYSV void Enter(u8* node) {
+         std::lock_guard lock(g_mutex);
+         g_moved.erase(node);  // another one's, that was at this address
+     }
++    if (kind == kCharter) {
++        std::lock_guard lock(g_mutex);
++        g_charters.erase(node);
++    }
+     if (kind == Kind(HudPiece::CrowdMeter)) g_was_in_place = false;
+     Game<SYSV void(u8*)>(kEnter)(node);
+ }
+@@ -396,6 +407,7 @@ SYSV void Poll(u8* node) {
+     u32& flags = At<u32>(node, 0x2C);
+     const u32 own = flags;
+     if (!shown) flags = own | 1;
++    if (kind == kCharter && shown) flags = own & ~1u;  // a copy of the percentage, hidden without a score
+     poll(node);
+     flags = own;
+ }
+-- 
+2.43.0
+

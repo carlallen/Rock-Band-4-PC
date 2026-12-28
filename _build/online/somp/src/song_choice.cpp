@@ -153,6 +153,15 @@ void Room::OnOpenLibrary(std::string_view request, MemberEntry& member) {
              PlayerField(member.peer) + ",\"reason\":" + JsonString(refusal));
         return;
     }
+    // After a song of a show, whichever way the leader's game asks: the results have "next" and "library".
+    if (show.on && In(Stage::InGame)) {
+        ++show.played;
+        show.score += song.won ? song.score : 0;
+        if (show.played >= show.songs) {
+            BackToGreenRoom(member.join.user, GreenRoomReason::None);
+            return;
+        }
+    }
     Enter(Stage::SongLibrary);
     SendToBand(answer, ContinueToLibraryResponse{
                            .user = member.join.user, .done = true, .common_songs = shared});

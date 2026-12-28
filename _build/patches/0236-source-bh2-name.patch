@@ -1,0 +1,15 @@
+Subject: [PATCH] rb4native: the name of source bh2 (Band Hero 2), lost in 0110
+
+---
+diff --git a/src/rb4native/host/song_sources.cpp b/src/rb4native/host/song_sources.cpp
+index 5d79ff2a..2717e484 100644
+--- a/src/rb4native/host/song_sources.cpp
++++ b/src/rb4native/host/song_sources.cpp
+@@ -131,6 +131,7 @@ const std::map<std::string, std::string>& PortedSources() {
+         {"ghwt", "Guitar Hero World Tour"},
+         {"ghwtdlc", "Guitar Hero World Tour DLC"},
+         {"rbvr", "Rock Band VR"},
++        {"bh2", "Band Hero 2"},
+         {"rb1", "Rock Band"},
+         {"rb2", "Rock Band 2"},
+         {"rb3", "Rock Band 3"},

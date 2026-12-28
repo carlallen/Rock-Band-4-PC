@@ -320,9 +320,10 @@ Start menu (More Options, Online Show) and goes on from the green room as always
 1. The band goes to the library. The server asks each game about 24 songs that all have and the show has not had.
 2. It offers four of those that have notes for everybody's instrument. Each game shows them over the library. A player
    votes with a color and can change it. The vote lasts 20 seconds, or until 1.2 seconds after the last one has voted.
-3. The song with the most votes, or one of those, is a setlist of one. Nobody has to confirm it. When every game has
+3. The song with the most votes, or one of those, is shown as the winner for 3.5 seconds, or 8 when the band voted for
+   different ones, and is then a setlist of one. Nobody has to confirm it. When every game has
    loaded it, the band picks instruments and difficulties and plays.
-4. After it the leader's "next" leads to the next vote, and after the last song to the green room.
+4. After it the leader's "next" or "library" leads to the next vote, and after the last song to the green room.
 
 Every member of the band has to have a game that says `RB4PC_Show`. Without that the band picks songs as usual.
 
@@ -336,6 +337,7 @@ Every member of the band has to have a game that says `RB4PC_Show`. Without that
 |---|---|
 | `RB4PC_ShowAsk` | Vote, how many, the songs' IDs |
 | `RB4PC_ShowVoting` | Vote, which song of the show, of how many, milliseconds left, the option that won (-1: none yet), how many options, for each its ID and votes |
+| `RB4PC_ShowVoters` | Vote, then for each player who has voted: their place in the band (0 guitar, 1 drums, 2 vocals, 3 bass) and the option. After every `RB4PC_ShowVoting`, for the games' own vote screen; a game that does not know it passes over it |
 | `RB4PC_ShowOver` | Songs played, of how many, the band's score |
 
 Tested with this server and simulated players, 2026-12-27. Not yet in two real games.

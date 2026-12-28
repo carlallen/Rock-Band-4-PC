@@ -1,0 +1,91 @@
+From ab102fcf91d52e8c929995f00a93f39304bc4ef5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:00:50 -0500
+Subject: [PATCH] rb4native: a microphone that Windows is slow to open does not
+ hold the game up
+
+---
+ src/rb4native/host/lib_audioin.cpp | 32 +++++++++++++++++++++---------
+ 1 file changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/src/rb4native/host/lib_audioin.cpp b/src/rb4native/host/lib_audioin.cpp
+index 1c2bf745..584f7deb 100644
+--- a/src/rb4native/host/lib_audioin.cpp
++++ b/src/rb4native/host/lib_audioin.cpp
+@@ -11,6 +11,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #include <SDL3/SDL.h>
+@@ -55,7 +56,7 @@ std::optional<SDL_AudioDeviceID> FindRecordingDevice(const std::string& name) {
+     return found;
+ }
+ 
+-struct Port {
++struct Port : std::enable_shared_from_this<Port> {
+     std::mutex mutex;
+     u32 frames = 0;     // per Input call
+     u32 freq = 0;
+@@ -63,7 +64,8 @@ struct Port {
+     int pick = 0;       // the device's channel heard (1-based), 0 all as the device gives them
+     float gain = 1.0f;
+     int device_channels = 0;  // with pick: the device's channel count
+-    SDL_AudioStream* stream = nullptr;
++    SDL_AudioStream* stream = nullptr;  // under `mutex`, as is `opening`
++    bool opening = false;               // Windows is at it: silence until then
+     bool none = false;  // no microphone: silence, and the silent state says so
+     std::vector<s16> device_buffer;
+ 
+@@ -105,12 +107,23 @@ struct Port {
+                 spec.channels = device_channels;
+             }
+         }
+-        stream = SDL_OpenAudioDeviceStream(id, &spec, nullptr, nullptr);
+-        if (stream && !SDL_ResumeAudioStreamDevice(stream)) {
+-            SDL_DestroyAudioStream(stream);
+-            stream = nullptr;
+-        }
+-        if (!stream) Log("microphone \"%s\" cannot be opened: %s", name.c_str(), SDL_GetError());
++        // Not on the game's thread, which waits for it: Windows took 16 seconds for one player's microphone, all of
++        // them before the game's first screen.
++        opening = true;
++        std::thread([port = shared_from_this(), name, id, spec] {
++            const u64 began = SDL_GetTicks();
++            SDL_AudioStream* opened = SDL_OpenAudioDeviceStream(id, &spec, nullptr, nullptr);
++            if (opened && !SDL_ResumeAudioStreamDevice(opened)) {
++                SDL_DestroyAudioStream(opened);
++                opened = nullptr;
++            }
++            if (!opened) Log("microphone \"%s\" cannot be opened: %s", name.c_str(), SDL_GetError());
++            const u64 took = SDL_GetTicks() - began;
++            if (took >= 1000) Log("microphone \"%s\": Windows took %.1f s to open it", name.c_str(), double(took) / 1000.0);
++            std::lock_guard lock(port->mutex);
++            port->stream = opened;
++            port->opening = false;
++        }).detach();
+     }
+ 
+     void ApplyGain(s16* samples, size_t count) const {
+@@ -126,6 +139,7 @@ struct Port {
+         const size_t samples = size_t(frames) * channels;
+         if (!stream) {
+             std::memset(out, 0, samples * sizeof(s16));
++            if (opening) SDL_Delay(frames * 1000 / freq);  // as long as they would take
+             return s32(frames);
+         }
+         const int from_channels = device_channels > 0 ? device_channels : int(channels);
+@@ -189,7 +203,7 @@ SYSV s32 sceAudioInOpen(s32 user, u32 type, u32 index, u32 frames, u32 freq, u32
+     g_ports[slot] = std::move(port);
+     const s32 handle = s32((type << 16) | u32(slot) | 0x30000000u);
+     Log("microphone: user %d, port %zu, %u frames at %u Hz, %u channel(s)%s", user, slot, frames,
+-        freq, format == 2 ? 2u : 1u, g_ports[slot]->stream ? "" : " (silent)");
++        freq, format == 2 ? 2u : 1u, g_ports[slot]->none ? " (silent)" : "");
+     return handle;
+ }
+ 
+-- 
+2.43.0
+

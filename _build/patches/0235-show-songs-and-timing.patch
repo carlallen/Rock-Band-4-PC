@@ -1,0 +1,169 @@
+From 30b13583437ba77e277c1c63b052f5fdba8c9b6d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 19:45:52 -0500
+Subject: [PATCH] rb4native: online shows offer every song the band has notes
+ for, no library prompts during a vote; the log says how late the strums are
+
+---
+ src/rb4native/host/guitar_timing.cpp | 18 ++++++++++++++
+ src/rb4native/host/online_show.cpp   | 15 ++++++++----
+ src/rb4native/host/vote_scene.cpp    | 36 ++++++++++++++++++++++++++++
+ 3 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/src/rb4native/host/guitar_timing.cpp b/src/rb4native/host/guitar_timing.cpp
+index f403d6f7..614a0dc9 100644
+--- a/src/rb4native/host/guitar_timing.cpp
++++ b/src/rb4native/host/guitar_timing.cpp
+@@ -18,6 +18,7 @@
+ // own player alone and tells the others what was hit (rb4/replacements/online_song.cpp), so players may
+ // have different timings. The others' notes, and the bot's, are played by the autoplay: not judged here.
+ 
++#include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <cstddef>
+@@ -197,6 +198,9 @@ struct Hand {
+     Watcher* watcher = nullptr;
+     u32 frets = 0;
+     bool moved = false;
++    // How early or late the strums were in this song, for the log: whether the calibration fits.
++    u32 strums = 0;
++    float late = 0, squares = 0, last = 0; // ms
+ };
+ std::array<Hand, 8> g_hands{};
+ size_t g_next_hand = 0;
+@@ -212,11 +216,25 @@ Hand& HandOf(Watcher* watcher) {
+ 
+ constexpr u32 kAsHopo = 1; // `how`: hit without a strum
+ 
++void MeasureStrum(Hand& hand, const Gem& gem, float ms) {
++    if (gem.ms < hand.last) hand.strums = 0, hand.late = hand.squares = 0; // another song, or from the start again
++    hand.last = gem.ms;
++    const float late = ms - gem.ms;
++    hand.late += late;
++    hand.squares += late * late;
++    if (++hand.strums % 50 != 0) return;
++    const float mean = hand.late / float(hand.strums);
++    Log("guitar timing: %u strums of this song were on average %.0f ms %s, give or take %.0f", hand.strums,
++        std::fabs(mean), mean < 0 ? "early" : "late",
++        std::sqrt(std::max(hand.squares / float(hand.strums) - mean * mean, 0.0f)));
++}
++
+ SYSV void WasHit(Watcher* watcher, float ms, GemNode* node, u32 how) {
+     g_was_hit(watcher, ms, node, how);
+     Hand& hand = HandOf(watcher);
+     hand.frets = watcher->frets;
+     hand.moved = !(how & kAsHopo);
++    if (hand.moved && Casual(watcher) && node && node->gem) MeasureStrum(hand, *node->gem, ms + watcher->offset);
+ }
+ 
+ // Each frame.
+diff --git a/src/rb4native/host/online_show.cpp b/src/rb4native/host/online_show.cpp
+index a4245e00..4568ca3f 100644
+--- a/src/rb4native/host/online_show.cpp
++++ b/src/rb4native/host/online_show.cpp
+@@ -9,8 +9,8 @@
+ //
+ //   9879a0   the client's registering of the messages it takes from its server: ours after it
+ //   d2e1c0   the session's, each frame of the game: what we send goes from here
+-//   f2e650   a song's data by its number: +0x20 its title, +0x120 its artist, +0x3a8 a bit for each part (f29310),
+-//            +0x3ad its short name
++//   f2e650   a song's data by its number: +0x20 its title, +0x120 its artist, +0x3ad its short name
++//   f29120   whether a song has notes for a part: guitar 0, bass 1, drums 2, vocals 4. It knows no 3 and 5 (pro drums, harmonies)
+ 
+ #include <algorithm>
+ #include <array>
+@@ -46,7 +46,7 @@ using std::chrono::milliseconds;
+ using std::chrono::seconds;
+ using Libraries::Pad::OrbisPadData;
+ 
+-constexpr u64 kSongMgr = 0x1b43a10, kGetMetadata = 0xf2e650, kRegisterSlot = 0x11e6e50;
++constexpr u64 kSongMgr = 0x1b43a10, kGetMetadata = 0xf2e650, kHasPart = 0xf29120, kRegisterSlot = 0x11e6e50;
+ constexpr size_t kInSession = 0x8990, kSessionClient = 0x28, kClientRpc = 0x140;
+ constexpr u32 kNone = 0xffffffff;
+ 
+@@ -165,13 +165,20 @@ RB4_REPLACE_ONLINE(0x9879a0, "OnlineShow::RegisterMessages", RegisterMessages, &
+ 
+ // ---- To the server
+ 
++// A bit for each part it has notes for.
++u32 PartsOf(const u8* song) {
++    u32 parts = 0;
++    for (const s32 part : {0, 1, 2, 4}) parts |= u32(Call<bool>(kHasPart, song, part)) << part;
++    return parts;
++}
++
+ void SendSongs(u8* client, const std::vector<u32>& asked) {
+     Message message;
+     message.Number(asked[0]).Number(u32(asked.size() - 1));
+     for (size_t i = 1; i < asked.size(); ++i) {
+         const u8* data = SongData(asked[i]);
+         const std::string name = data ? reinterpret_cast<const char*>(data + 0x3ad) : "";
+-        message.Number(data ? Load<u32>(data, 0x3a8) : 0).Number(u32(name.size()));
++        message.Number(data ? PartsOf(data) : 0).Number(u32(name.size()));
+         for (const char c : name) message.Number(u8(c));
+     }
+     message.Send(client, "RB4PC_ShowSongs", Message::kReliable);
+diff --git a/src/rb4native/host/vote_scene.cpp b/src/rb4native/host/vote_scene.cpp
+index 6568c34f..c0126760 100644
+--- a/src/rb4native/host/vote_scene.cpp
++++ b/src/rb4native/host/vote_scene.cpp
+@@ -16,12 +16,16 @@
+ //   RBGigVote: +0x08 its object, +0x18 the seconds left, +0x1c, +0x20 the rounds and the round, +0x58 the songs of the
+ //            setlist above, +0x80 the votes, +0xa4 its state, +0xc0 what is asked, +0xc4 with a "More" button,
+ //            +0xc8 the winner, +0x1d0 the options, +0x240 how many votes each has, +0x260 who voted
++//   ed51d0, ed4be0   RBHelpbar: its poll, and its making of the prompts ("Add", "Remove"), which are the library's here:
++//            +0xc8, +0xd0 the prompts and how many, +0xf8 how many are used, +0x101 to be made again
+ 
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
+ #include <cstring>
++#include <map>
+ #include <mutex>
++#include <utility>
+ 
+ #include "rb4/replacements/online_message.h"
+ #include "rb4native/host/log.h"
+@@ -242,6 +246,38 @@ void PS4_SYSV_ABI Poll(u8* component) {
+ }
+ RB4_REPLACE_ONLINE(0x97e7d0, "RBGigVote::Poll", Poll, &original_poll);
+ 
++// ---- The library's prompts, which do nothing during a vote
++
++bool VoteOpen() {
++    std::lock_guard lock(g_mutex);
++    return g_vote.open;
++}
++
++void(PS4_SYSV_ABI* original_make_prompts)(u8* helpbar);
++
++void PS4_SYSV_ABI MakePrompts(u8* helpbar) {
++    original_make_prompts(helpbar);
++    if (!VoteOpen()) return;
++    u8* prompts = Load<u8*>(helpbar, 0xc8);
++    for (u32 i = 0, count = Load<u32>(helpbar, 0xd0); i < count; ++i, prompts += 0x18) {
++        Store(prompts, 0, u32{0}); // as the game empties them: no action, no words
++        Store(prompts, 8, NoSymbol());
++        Store(prompts, 0x10, NoSymbol());
++    }
++    Store(helpbar, 0xf8, u64{0});
++}
++RB4_REPLACE_ONLINE(0xed4be0, "RBHelpbar::MakePrompts", MakePrompts, &original_make_prompts);
++
++void(PS4_SYSV_ABI* original_poll_helpbar)(u8* helpbar);
++
++void PS4_SYSV_ABI PollHelpbar(u8* helpbar) {
++    static std::map<const u8*, bool> emptied; // the game's thread only
++    const bool open = VoteOpen();
++    if (std::exchange(emptied[helpbar], open) != open) Store(helpbar, 0x101, true);
++    original_poll_helpbar(helpbar);
++}
++RB4_REPLACE_ONLINE(0xed51d0, "RBHelpbar::Poll", PollHelpbar, &original_poll_helpbar);
++
+ } // namespace
+ 
+ bool UpdateVoteScene(const SceneVote& vote) {
+-- 
+2.43.0
+

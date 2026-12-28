@@ -301,14 +301,6 @@ void Room::NextSong(const char* answer, MemberEntry& member) {
         return;
     }
     if (song.place + 1 >= setlist.size()) {
-        if (show.on) {
-            ++show.played;
-            show.score += song.won ? song.score : 0;
-            if (show.played >= show.songs) {
-                BackToGreenRoom(user, GreenRoomReason::None);
-                return;
-            }
-        }
         OnOpenLibrary("ReturnToLibrary", member);
         return;
     }

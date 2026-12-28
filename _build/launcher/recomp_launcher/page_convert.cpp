@@ -238,8 +238,16 @@ void App::StartCloneHeroScan() {
   clone_hero_left_ = 0;
   if (clone_hero_folder_.empty()) return;
   clone_hero_note_ = t_.clone_hero_reading;
-  clone_hero_scan_ = std::async(std::launch::async, [dir = exe_dir_] { return ScanCloneHero(dir); });
+  clone_hero_scan_ = std::async(std::launch::async, [dir = exe_dir_, others = clone_hero_remove_others_] { return ScanCloneHero(dir, others); });
+  clone_hero_remove_others_ = false;
 #endif
+}
+
+void App::ChangeCloneHeroFolder(const std::filesystem::path& folder, bool remove_others) {
+  SaveCloneHeroFolder(exe_dir_, folder);
+  Log("clone hero: the folder is now %s; the songs of others %s", Utf8Of(folder).c_str(), remove_others ? "are removed" : "stay");
+  clone_hero_remove_others_ = remove_others;
+  StartCloneHeroScan();
 }
 
 void App::PollCloneHero() {
@@ -249,23 +257,33 @@ void App::PollCloneHero() {
     expert_plus_charts_.Start(exe_dir_);
     StartCloneHeroScan();
   }
-  {
+  if (!confirm_.open) {
     std::optional<std::string> chosen;
     {
       std::lock_guard lock(clone_hero_dialog_->mutex);
       chosen.swap(clone_hero_dialog_->path);
     }
     if (chosen) {
-      SaveCloneHeroFolder(exe_dir_, PathOf(*chosen));
-      Log("clone hero: the folder is now %s", chosen->c_str());
-      StartCloneHeroScan();
+      const std::filesystem::path folder = PathOf(*chosen);
+      // The songs of the folder used so far: the player says whether they stay. (Those from before that were kept already.)
+      const int others = folder == CloneHeroFolder(exe_dir_) ? 0 : CloneHeroSongsOutside(exe_dir_, folder);
+      if (others > 0) {
+        char text[512];
+        std::snprintf(text, sizeof(text), t_.clone_hero_keep_text, others);
+        AskConfirm(t_.clone_hero_keep_title, text, t_.clone_hero_keep, [this, folder] { ChangeCloneHeroFolder(folder, false); },
+                   Icon::kFolder);
+        confirm_.other = t_.clone_hero_remove;
+        confirm_.other_accept = [this, folder] { ChangeCloneHeroFolder(folder, true); };
+      } else {
+        ChangeCloneHeroFolder(folder, false);
+      }
     }
   }
   if (clone_hero_scan_.valid() && clone_hero_scan_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
     CloneHeroScan scan = clone_hero_scan_.get();
-    clone_hero_known_ = scan.known;
+    clone_hero_known_ = scan.known + scan.kept;
     char text[256];
-    std::snprintf(text, sizeof(text), t_.clone_hero_ready, scan.known);
+    std::snprintf(text, sizeof(text), t_.clone_hero_ready, clone_hero_known_);
     clone_hero_note_ = scan.available ? text : t_.clone_hero_missing;
     if (scan.removed) ListDlc();
     if (!scan.to_make.empty()) {

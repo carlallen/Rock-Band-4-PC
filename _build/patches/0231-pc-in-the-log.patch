@@ -1,0 +1,83 @@
+From 337bb9defdcc8f571b06b339f3c63c64e81c6614 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:10:59 -0500
+Subject: [PATCH] RB4.log says the PC's CPU, RAM and GPU at each start
+
+---
+ src/emulator.cpp                               | 9 +++++++++
+ src/rb4/native_hooks.h                         | 2 ++
+ src/rb4native/host/runtime.cpp                 | 1 +
+ src/video_core/renderer_vulkan/vk_instance.cpp | 5 +++++
+ 4 files changed, 17 insertions(+)
+
+diff --git a/src/emulator.cpp b/src/emulator.cpp
+index 60d08696..65b0f4a5 100644
+--- a/src/emulator.cpp
++++ b/src/emulator.cpp
+@@ -537,6 +537,15 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+     }
+     LOG_INFO(Config, "Total RAM: {} GB", std::round(ram.total_Bytes() / pow(1024, 3)));
+     LOG_INFO(Config, "Operating System: {}", os.name());
++    if (const auto log = Rb4::Native::Get().log) {
++        for (const auto& cpu : cpus) {
++            std::string name = cpu.modelName();
++            name.resize(name.find_last_not_of(' ') + 1);  // padded to the processor's 48 characters
++            log("PC: CPU %s, %d cores, %d threads", name.c_str(), int(cpu.numPhysicalCores()),
++                int(cpu.numLogicalCores()));
++        }
++        log("PC: RAM %.0f GB", std::round(ram.total_Bytes() / pow(1024, 3)));
++    }
+ 
+     if (param_sfo_exists) {
+         LOG_INFO(Loader, "Game id: {} Title: {}", id, title);
+diff --git a/src/rb4/native_hooks.h b/src/rb4/native_hooks.h
+index 7b07ad20..9a10971a 100644
+--- a/src/rb4/native_hooks.h
++++ b/src/rb4/native_hooks.h
+@@ -27,6 +27,8 @@ struct Hooks {
+     // functions, then shadPS4's libraries in `hle`) and start it.
+     void (*run_game)(Core::Loader::SymbolsResolver& hle, const std::vector<std::string>& args) =
+         nullptr;
++    // A line for RB4.log, the log that players send.
++    void (*log)(const char* format, ...) = nullptr;
+ };
+ 
+ Hooks& Get();
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index a44410b5..a05a6fb6 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -953,6 +953,7 @@ void InstallHooks() {
+     hooks.prepare_image = &rb4::PrepareImage;
+     hooks.eboot_file = &rb4::EbootFile;
+     hooks.run_game = &rb4::RunGame;
++    hooks.log = &rb4::Log;
+ }
+ 
+ } // namespace Rb4Native
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index 2501d9af..9cb0ffc8 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -10,6 +10,7 @@
+ #include "common/types.h"
+ #include "imgui/renderer/imgui_core.h"
+ #include "rb4/launcher_mode.h"
++#include "rb4/native_hooks.h"
+ #include "sdl_window.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -740,6 +741,10 @@ void Instance::CollectPhysicalMemoryInfo() {
+         // If memory budget is not supported, use the size of the heap as the budget.
+         total_memory_budget += memory_props.memoryHeaps[i].size;
+     }
++    if (const auto log = Rb4::Native::Get().log) {
++        log("PC: GPU %s%s, %.0f GB, driver %s", properties.deviceName.data(), IsIntegrated() ? " (integrated)" : "",
++            double(local_memory) / double(1_GB), GetDriverVersionName().c_str());
++    }
+     if (!IsIntegrated()) {
+         // We reserve some memory for the system.
+         const u64 system_memory = std::min<u64>(total_memory_budget / 8, 1_GB);
+-- 
+2.43.0
+

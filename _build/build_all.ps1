@@ -146,31 +146,55 @@ Set-Location -LiteralPath $Src
 cmd /c 'git am --abort >nul 2>&1'
 $rebase = Join-Path $Src '.git\rebase-apply'
 if (Test-Path -LiteralPath $rebase) { Remove-Item -LiteralPath $rebase -Recurse -Force }
-# -f: files changed by hand in src\ (a copy of someone's changes) do not stop the checkout; the patches are what is
-# built. Then files a previous build's patches added, which git no longer tracks, are removed.
-if ((Run $BuildLog 'git' @('checkout', '-q', '-f', '-B', 'rb4-work', '39e61201')) -ne 0) { Finish 22 'git checkout failed (see build.log)' }
-if ((Run $BuildLog 'git' @('reset', '-q', '--hard')) -ne 0) { Finish 24 'git reset failed (see build.log)' }
-if ((Run $BuildLog 'git' @('clean', '-fdq')) -ne 0) { Finish 24 'git clean failed (see build.log)' }
-$patches = Get-ChildItem -LiteralPath (Join-Path $Root 'patches') -Filter '*.patch' | Sort-Object Name
-$i = 0
-foreach ($patch in $patches) {
-    $i++
-    Write-Progress -Activity 'Applying the patches' -Status $patch.Name -PercentComplete ($i * 100 / $patches.Count)
-    Say ('  {0,3}/{1}  {2}' -f $i, $patches.Count, $patch.Name)
-    if ((Run $BuildLog 'git' @('am', '-q', $patch.FullName)) -ne 0) {
-        cmd /c 'git am --abort >nul 2>&1'
-        Write-Progress -Activity 'Applying the patches' -Completed
-        Finish 23 "$($patch.Name) did not apply (see build.log)"
+# The patches go into an index of their own, all with one command, and src\ is then switched to the result: only files that
+# differ from the last build are written, so only those compile again. (git am rewrote every patched file, every build.)
+$patches = @(Get-ChildItem -LiteralPath (Join-Path $Root 'patches') -Filter '*.patch' | Sort-Object Name)
+Say "Applying $($patches.Count) patches..."
+$copies = Join-Path $Src '.git\rb4-patches'
+if (Test-Path -LiteralPath $copies) { Remove-Item -LiteralPath $copies -Recurse -Force }
+New-Item -ItemType Directory -Path $copies | Out-Null
+# Copies with short names (a command line has a limit) and without the CRs that git may add to them on Windows.
+$latin1 = [Text.Encoding]::GetEncoding(28591)  # every byte stays as it is
+$names = for ($i = 0; $i -lt $patches.Count; $i++) {
+    [IO.File]::WriteAllText((Join-Path $copies "$i.patch"), [IO.File]::ReadAllText($patches[$i].FullName, $latin1).Replace("`r`n", "`n"), $latin1)
+    ".git/rb4-patches/$i.patch"
+}
+$apply = @('apply', '--cached', '--whitespace=nowarn')
+$env:GIT_INDEX_FILE = Join-Path $Src '.git\rb4-patches\index'
+if ((Run $BuildLog 'git' @('read-tree', '39e61201')) -ne 0) { Finish 22 'git read-tree failed (see build.log)' }
+if ((Run $BuildLog 'git' ($apply + $names)) -ne 0) {
+    # One by one, to say which.
+    for ($i = 0; $i -lt $patches.Count; $i++) {
+        if ((Run $BuildLog 'git' ($apply + $names[$i])) -ne 0) { Finish 23 "$($patches[$i].Name) did not apply (see build.log)" }
     }
 }
-Write-Progress -Activity 'Applying the patches' -Completed
+$tree = & git write-tree
+$env:GIT_INDEX_FILE = $null
+$commit = if ($tree) { & git commit-tree $tree -p 39e61201 -m 'Rock Band 4 PC' }
+if (-not $commit) { Finish 23 'the patched source could not be saved in git' }
+# -f: files changed by hand in src\ (a copy of someone's changes) do not stop the checkout; the patches are what is
+# built. Then files that git does not track are removed.
+if ((Run $BuildLog 'git' @('checkout', '-q', '-f', '-B', 'rb4-work', $commit)) -ne 0) { Finish 22 'git checkout failed (see build.log)' }
+if ((Run $BuildLog 'git' @('clean', '-fdq')) -ne 0) { Finish 24 'git clean failed (see build.log)' }
 Say 'Updating the submodules...'
 if ((Run $BuildLog 'git' @('submodule', 'update', '--init', '--recursive', '--depth', '1')) -ne 0) { Finish 25 'the submodules could not be updated (see build.log)' }
-# Put back any file missing from the submodules (a copy of this folder can leave some out).
-if ((Run $BuildLog 'git' @('submodule', 'foreach', '--quiet', '--recursive', 'git checkout -q -- .')) -ne 0) { Finish 27 'the submodules could not be restored (see build.log)' }
+# Put back any file missing from the submodules (a copy of this folder can leave some out). The two changed below keep
+# their changes: put back and changed again at every build, they would compile again at every build.
+if ((Run $BuildLog 'git' @('submodule', 'foreach', '--quiet', '--recursive',
+            'case $sm_path in externals/sdl3|externals/openal-soft) git ls-files -z -d | git checkout-index -q -z --stdin ;; *) git checkout -q -- . ;; esac')) -ne 0) {
+    Finish 27 'the submodules could not be restored (see build.log)'
+}
 # SDL's scan for DirectInput controllers on a thread of its own, as the launcher's copy of SDL has it: a device that does
 # not answer froze the game for 10 seconds when a controller came or went. (The submodules are as downloaded here.)
-if ((Run $BuildLog 'git' @('-C', (Join-Path $Src 'externals\sdl3'), 'apply', '--ignore-whitespace', (Join-Path $Root 'sdl3-directinput-scan.patch'))) -ne 0) { Finish 28 'the SDL change did not apply (see build.log)' }
+$sdl = Join-Path $Src 'externals\sdl3'
+$sdlPatch = Join-Path $Root 'sdl3-directinput-scan.patch'
+$sdlApplied = Join-Path $Src '.git\rb4-sdl3.patch'  # the one that is in SDL now
+$same = (Test-Path -LiteralPath $sdlApplied) -and (Get-FileHash -LiteralPath $sdlApplied).Hash -eq (Get-FileHash -LiteralPath $sdlPatch).Hash
+if (-not $same -or (Run $BuildLog 'git' @('-C', $sdl, 'apply', '--reverse', '--check', '--ignore-whitespace', $sdlPatch)) -ne 0) {
+    if ((Run $BuildLog 'git' @('-C', $sdl, 'checkout', '-q', '--', '.')) -ne 0 -or
+        (Run $BuildLog 'git' @('-C', $sdl, 'apply', '--ignore-whitespace', $sdlPatch)) -ne 0) { Finish 28 'the SDL change did not apply (see build.log)' }
+    Copy-Item -LiteralPath $sdlPatch -Destination $sdlApplied -Force
+}
 # OpenAL Soft takes the address of std::unique_ptr::operator*, which Visual Studio 18's library no longer allows:
 # the same with a lambda (done once; nothing else of the submodule is changed).
 $alc = Join-Path $Src 'externals\openal-soft\alc\alc.cpp'
@@ -180,7 +204,7 @@ $fixed = $text.Replace('std::views::transform(&ContextBase::EffectSlotCluster::o
 if ($fixed -ne $text) { [IO.File]::WriteAllText($alc, $fixed); Say 'OpenAL fix applied' }
 
 # --- 3. RB4.exe ---
-Step 3 'Compiling RB4.exe (20-60 minutes the first time, less after)'
+Step 3 'Compiling RB4.exe (20-60 minutes the first time, then only what changed)'
 $build = Join-Path $Root 'build'
 if ((Run $BuildLog 'cmake' @('-S', '.', '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
             '-DCMAKE_C_COMPILER=clang-cl', '-DCMAKE_CXX_COMPILER=clang-cl', '-DENABLE_DISCORD_RPC=OFF')) -ne 0) {

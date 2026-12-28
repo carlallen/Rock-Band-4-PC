@@ -34,23 +34,32 @@ for tool in git cmake ninja clang clang++; do
     command -v "$tool" > /dev/null || { say "$tool was not found"; exit 1; }
 done
 
-export GIT_COMMITTER_NAME=RB4Recomp GIT_COMMITTER_EMAIL=rb4@local
+export GIT_AUTHOR_NAME=RB4Recomp GIT_AUTHOR_EMAIL=rb4@local GIT_COMMITTER_NAME=RB4Recomp GIT_COMMITTER_EMAIL=rb4@local
 if [ ! -d "$src/.git" ]; then
     say "Downloading the source (first build only)..."
     run git clone --branch rb4dx https://github.com/mothership-q/shadPS4-rb4.git "$src"
 fi
 cd "$src"
+# As build_all.ps1 does: the patches go into an index of their own, all with one command, and src/ is then switched to the
+# result, so only files that differ from the last build are written and compile again.
 git am --abort > /dev/null 2>&1 || true
-run git checkout -q -f -B rb4-work 39e61201
-run git reset -q --hard
-run git clean -fdq
 patches=("$root"/patches/*.patch)
-i=0
-for patch in "${patches[@]}"; do
-    i=$((i + 1))
-    printf '  %3d/%d  %s\n' "$i" "${#patches[@]}" "$(basename "$patch")" | tee -a "$log"
-    git am -q "$patch" >> "$log" 2>&1 || { git am --abort; say "$(basename "$patch") did not apply"; exit 1; }
-done
+say "Applying ${#patches[@]} patches..."
+index="$(git rev-parse --absolute-git-dir)/rb4-index"
+rm -f "$index"
+run env GIT_INDEX_FILE="$index" git read-tree 39e61201
+if ! GIT_INDEX_FILE="$index" git apply --cached --whitespace=nowarn "${patches[@]}" >> "$log" 2>&1; then
+    # One by one, to say which.
+    for patch in "${patches[@]}"; do
+        GIT_INDEX_FILE="$index" git apply --cached --whitespace=nowarn "$patch" >> "$log" 2>&1 ||
+            { say "$(basename "$patch") did not apply (see $log)"; exit 1; }
+    done
+fi
+tree="$(GIT_INDEX_FILE="$index" git write-tree)"
+commit="$(git commit-tree "$tree" -p 39e61201 -m 'Rock Band 4 PC')"
+rm -f "$index"
+run git checkout -q -f -B rb4-work "$commit"
+run git clean -fdq
 say "Updating the submodules..."
 run git submodule update --init --recursive --depth 1
 
