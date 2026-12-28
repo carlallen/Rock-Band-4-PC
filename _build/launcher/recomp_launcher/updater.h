@@ -34,17 +34,18 @@ namespace launcher {
 
 struct Version {
   int major = 0, minor = 0, patch = 0;
+  int build = 0;  // the fourth number, if any: this fork's own release between two of the project's ("1.4.0.1")
   bool valid = false;
   bool prerelease = false;  // a suffix after the numbers ("1.2.3-beta.1"): before 1.2.3, as in Semantic Versioning
   std::string suffix;       // the suffix without its '-' ("beta.1"), up to a '+' (build metadata, ignored)
-  // "v1.2.3", "1.2.3" or "1.2", with or without a suffix.
+  // "v1.2.3", "1.2.3", "1.2" or "1.2.3.4", with or without a suffix.
   static Version Parse(const std::string& text);
   // Semantic Versioning's order: the numbers, then a version with a suffix before the same one without; two suffixes
   // by their dot-separated parts, numbers by value and below words, words in ASCII order, the shorter list first when
   // one starts the other ("beta.1" < "beta.2" < "beta.10" < "rc.1").
   bool operator<(const Version& o) const;
   bool operator==(const Version& o) const {
-    return major == o.major && minor == o.minor && patch == o.patch && prerelease == o.prerelease &&
+    return major == o.major && minor == o.minor && patch == o.patch && build == o.build && prerelease == o.prerelease &&
            (!prerelease || suffix == o.suffix);
   }
 };

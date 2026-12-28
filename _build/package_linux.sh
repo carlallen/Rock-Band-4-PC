@@ -14,11 +14,11 @@ root="$(cd "$(dirname "$0")" && pwd)"
 set_version=0
 [ "${1:-}" = --set-version ] && { set_version=1; shift; }
 version="${1:-}"
-[[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]] \
-    || { echo "usage: $(basename "$0") [--set-version] <version, as 1.0.6 or 1.0.6-beta.1>" >&2; exit 2; }
+[[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(\.([0-9]+))?(-[0-9A-Za-z.-]+)?$ ]] \
+    || { echo "usage: $(basename "$0") [--set-version] <version, as 1.0.6, 1.0.6.1 or 1.0.6-beta.1>" >&2; exit 2; }
 
 if [ "$set_version" = 1 ]; then
-    numbers="${BASH_REMATCH[1]}, ${BASH_REMATCH[2]}, ${BASH_REMATCH[3]}, 0"
+    numbers="${BASH_REMATCH[1]}, ${BASH_REMATCH[2]}, ${BASH_REMATCH[3]}, ${BASH_REMATCH[5]:-0}"
     header="$root/launcher/res/version.h"
     sed -i -E -e "s/^(#define RECOMP_VERSION ).*[0-9]/\1$numbers/" \
         -e "s/^(#define RECOMP_VERSION_STR ).*\"/\1\"$version\"/" "$header"

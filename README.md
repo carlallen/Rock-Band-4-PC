@@ -24,7 +24,7 @@
 >
 > For Windows, use the [original project's releases](https://github.com/Jacxpearce/Rock-Band-4-PC/releases).
 
-**Latest version: 1.4.0**
+**Latest version: 1.4.0.1**
 
 [Install](#install) · [Graphics](#graphics) · [Instruments](#instruments-and-controls) · [Start menu](#options-in-the-start-menu) · [Online](#online) · [Songs and characters](#songs-and-characters) · [Problems](#found-a-problem) · [Credits](#credits) · [Building](#for-developers)
 

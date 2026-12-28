@@ -163,9 +163,9 @@ Version Version::Parse(const std::string& text) {
   Version v;
   size_t at = 0;
   if (at < text.size() && (text[at] == 'v' || text[at] == 'V')) ++at;
-  int parts[3] = {0, 0, 0};
+  int parts[4] = {0, 0, 0, 0};
   int count = 0;
-  while (count < 3 && at < text.size() && std::isdigit(static_cast<unsigned char>(text[at]))) {
+  while (count < 4 && at < text.size() && std::isdigit(static_cast<unsigned char>(text[at]))) {
     int value = 0;
     while (at < text.size() && std::isdigit(static_cast<unsigned char>(text[at])) && value < 100000) {
       value = value * 10 + (text[at++] - '0');
@@ -180,6 +180,7 @@ Version Version::Parse(const std::string& text) {
   v.major = parts[0];
   v.minor = parts[1];
   v.patch = parts[2];
+  v.build = parts[3];
   v.valid = count >= 2;
   v.prerelease = at < text.size() && text[at] == '-';
   if (v.prerelease) {
@@ -193,6 +194,7 @@ bool Version::operator<(const Version& o) const {
   if (major != o.major) return major < o.major;
   if (minor != o.minor) return minor < o.minor;
   if (patch != o.patch) return patch < o.patch;
+  if (build != o.build) return build < o.build;
   if (prerelease != o.prerelease) return prerelease;  // 1.2.3-beta.1 < 1.2.3
   if (!prerelease) return false;
   // Both with a suffix: part by part.
