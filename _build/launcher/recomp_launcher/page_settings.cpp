@@ -24,6 +24,7 @@
 #include "module.h"
 #include "pages.h"
 #include "settings_rows.h"
+#include "stage_kit.h"
 
 namespace launcher {
 
@@ -77,7 +78,7 @@ constexpr Type kNoticeText{Font::kRegular, 15};
 enum Category {
   kCategoryImport, kCategoryHighway, kCategoryGameplay, kCategoryTiming, kCategoryStage, kCategorySound, kCategoryTools, kCategoryPacks,
   kCategoryCharacters, kCategoryInstruments, kCategoryCustomCharacters, kCategoryCustomSongs, kCategoryDisplay,
-  kCategoryGraphics, kCategoryEffects, kCategoryAudio, kCategoryGame, kCategoryOnline, kCategoryUpdates,
+  kCategoryGraphics, kCategoryEffects, kCategoryAudio, kCategoryGame, kCategoryOnline, kCategoryStageKit, kCategoryUpdates,
   // Launcher next: the Controls tab's sections (Controllers is the controls page, page_controls.cpp).
   kCategoryControllers, kCategoryGlyphs,
   kCategoryCount
@@ -1501,6 +1502,82 @@ void App::SettingsRowsOf(Page page, Options& o, std::vector<OptionRow>& rows) {
   } else if (category == kCategoryTools) {
     toggle_rows(game::ToggleGroup::kModsTools);
     push(DebugKeysRow(o));
+  } else if (category == kCategoryStageKit) {
+    // Rock Band 4 (src/rb4native/host/stage_kit.cpp): each of its two switches, and under it what is typed for it.
+    const auto stage_switch = [&](std::string_view cvar) {
+      for (size_t i = 0; i < game::kToggles.size(); ++i) {
+        if (game::kToggles[i].cvar != cvar) continue;
+        toggle_row(i, false);
+        return bool(o.toggles[i]);
+      }
+      return false;
+    };
+    const auto typed_row = [&](bool on, const char* needed, const char* id, const char* title, const char* sub, const char* help,
+                               std::string Options::* value, const char* none, const char* hint, size_t most,
+                               bool (*valid)(std::string_view), const char* invalid) {
+      OptionRow row;
+      row.id = id;
+      row.title = title;
+      row.sub = sub;
+      row.help = help;
+      row.values = {(o.*value).empty() ? std::string(none) : o.*value};
+      row.child = true;
+      if (on) {
+        row.icon = Icon::kPencil;
+        row.activate = [this, title, help, value, hint, most, valid, invalid] {
+          OpenTextSheet("Stage Kit", title, help, settings_.o.*value, hint, most,
+                        [this, value, valid, invalid](const std::string& text) -> std::string {
+                          if (!valid(text)) return invalid;
+                          const size_t first = text.find_first_not_of(' ');
+                          settings_.o.*value = first == std::string::npos
+                                                   ? std::string()
+                                                   : text.substr(first, text.find_last_not_of(' ') + 1 - first);
+                          Changed();
+                          return {};
+                        });
+        };
+      } else {
+        row.locked = true;
+        row.locked_value = row.values[0];
+        char needs[160];
+        std::snprintf(needs, sizeof(needs), t_.screen_effects_needs, needed);
+        row.sub = needs;
+      }
+      push(std::move(row));
+    };
+    constexpr const char* kBadAddress = "An address is four numbers with dots (192.168.1.20) or a name. Put commas between several.";
+    const bool broadcast = stage_switch("rb4_stage_kit_broadcast");
+    typed_row(broadcast, "Broadcast on the network", "rb4_stage_kit_address", "Send to", "Everyone on your network, or one address.",
+              "The address of the PC or device that gets the commands. Leave it empty to send them to everyone on your "
+              "network. If your router or Wi-Fi does not pass those on, type the address here.",
+              &Options::stage_kit_address, "Whole network", "192.168.1.20", 200, stage_kit::ValidAddresses, kBadAddress);
+    const bool wled = stage_switch("rb4_stage_kit_wled");
+    typed_row(wled, "WLED", "rb4_wled_address", "IP address", "Your WLED device's address or name.",
+              "The address of your WLED device, as its app shows it.",
+              &Options::wled_address, "Not set", "192.168.1.20", 100, stage_kit::ValidAddress,
+              "An address is four numbers with dots (192.168.1.20) or a name.");
+    stage_switch("rb4_wled_power");
+    {
+      OptionRow row;
+      row.id = "rb4_wled_lights";
+      row.title = "Colors and LEDs";
+      row.sub = "Each light's color, and which LEDs of the strip show it.";
+      row.help = "The colors of the red, green, blue and yellow lights and of the strobe, and for each of the Stage Kit's "
+                 "33 lights the LEDs of your strip that show it. Until you change it, they are for a strip of 144 LEDs.";
+      row.values = {o.wled_leds.empty() && o.wled_colors.empty() ? "Default" : "Custom"};
+      row.child = true;
+      if (wled) {
+        row.icon = Icon::kPencil;
+        row.activate = [this] { OpenWledLights(); };
+      } else {
+        row.locked = true;
+        row.locked_value = row.values[0];
+        char needs[160];
+        std::snprintf(needs, sizeof(needs), t_.screen_effects_needs, "WLED");
+        row.sub = needs;
+      }
+      push(std::move(row));
+    }
   }
 
   // The online rows: their own category in the older pages, under General in GXNova's (Gustavo's 2026-12-11 design).
@@ -1754,6 +1831,7 @@ void App::SettingsPage(const ImRect& rect, int card_category, const char* card_i
                                          t_.group_instruments, t_.group_custom_characters, t_.group_custom_songs,
                                          t_.nav_display,   t_.nav_graphics,
                                          t_.nav_effects,   t_.nav_audio,      t_.nav_game,     t_.nav_online,
+                                         "Stage Kit",
                                          t_.nav_updates,   t_.group_controllers, t_.group_glyphs};
   const char* const intros[] = {t_.mods_intro_import,      t_.mods_intro_highway,     t_.mods_intro_gameplay,    t_.gx_intro_timing,
                                 t_.mods_intro_stage,       t_.mods_intro_sound,       t_.mods_intro_tools,
@@ -1761,6 +1839,7 @@ void App::SettingsPage(const ImRect& rect, int card_category, const char* card_i
                                 t_.custom_intro_characters, t_.custom_intro_songs,
                                 t_.settings_intro_display, t_.settings_intro_graphics, t_.settings_intro_effects,
                                 t_.settings_intro_audio,   t_.settings_intro_game,    online_intro,
+                                "Lights in your room that follow the songs, as a Rock Band Stage Kit does.",
                                 t_.settings_intro_updates, "",                        t_.glyphs_intro};
   static_assert(std::size(category_labels) == kCategoryCount && std::size(intros) == kCategoryCount);
   const char* category_label = category_labels[category];
@@ -1801,7 +1880,8 @@ void App::SettingsPage(const ImRect& rect, int card_category, const char* card_i
     const int first = mods_tab ? kCategoryImport : custom_tab ? kCategoryCustomCharacters : controls_tab ? kCategoryControllers : kCategoryDisplay;
     const int last = mods_tab ? kCategoryInstruments : custom_tab ? kCategoryCustomSongs : controls_tab ? kCategoryGlyphs : kCategoryUpdates;
     for (int c = first; c <= last; ++c) {
-      if ((c == kCategoryEffects && !has_effects) || (c == kCategoryOnline && !game::kHasOnline)) continue;
+      if ((c == kCategoryEffects && !has_effects) || (c == kCategoryOnline && !game::kHasOnline) ||
+          (c == kCategoryStageKit && !GameHasToggles(game::ToggleGroup::kStageKit))) continue;
 #ifdef GAME_PS4_TITLE_ID
       // A PlayStation 4 game runs in an emulator: Audio (the Xbox recompilation's) does not apply to it, and Graphics
       // has its own rows (the picture's, above).
@@ -2337,6 +2417,9 @@ void App::SettingsPage(const ImRect& rect, int card_category, const char* card_i
           break;
         case kCategoryGlyphs:
           ResetControlsGlyphs(o);
+          break;
+        case kCategoryStageKit:
+          ResetStageKit(o);
           break;
         default:
           ResetOnline(o);

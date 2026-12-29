@@ -27,9 +27,9 @@ std::string UserAgent() { return std::string(game::kLauncherName) + "/" + RECOMP
 
 }  // namespace
 
-Response Get(const std::string& url, const char* accept) {
+Response Get(const std::string& url, const char* accept, int seconds) {
   Response response;
-  std::vector<std::string> arguments = {"-sS", "-L", "--max-time", "30", "-A", UserAgent(), "-D", "-",
+  std::vector<std::string> arguments = {"-sS", "-L", "--max-time", std::to_string(seconds ? seconds : 30), "-A", UserAgent(), "-D", "-",
                                         "-w", "\n%{http_code}"};
   if (accept) {
     arguments.push_back("-H");

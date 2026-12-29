@@ -89,7 +89,7 @@ Settings and their values, from the game's own name tables:
 | `session_privacy` | Public, FriendsOnly, CrewOnly, FriendsAndCrew, InviteOnly |
 | `setlist_type` | XPerPlayer, LeaderPicksAll, VocalistPicksAll, FreeForAll, PlayAShow |
 | `setlist_order` | RoundRobin, InOrder, Shuffle |
-| `setlist_length` | Short, Long, Epic |
+| `setlist_length` | Short, Long, Epic. Here: one, two or three songs for each player |
 | `gameplay_mods` | NoFail, BrutalMode, SuperMode |
 | `objective`, `song_picks` | Numbers, not traced. The menu has a row for every setting here, also the first of `gameplay_mods`, and shows it without a text if `get_settings_info` does not name it |
 | `min_skill`, `min_shared_dlc` | A `value` from `get_settings_info`. When the player picks a listed session, the game looks both up there (40d734b0, 40d323b0) and **does nothing, silently, if one is missing**. Then it compares the value's `threshold` with the player's skill and `current_shared_dlc` (40d3cf80), and joins the PSN session (`POST /v1/sessions/<id>/members?index=`), then `join_by_session`. From the list, unlike quick join, it first checks that the player is online and has PS Plus (40370e30, 40375870): two `sceNpPollAsync` lines in the emulator's log mean that the join began |
@@ -302,7 +302,7 @@ state has both:
 
 What our server decides, where the game leaves it open:
 
-- Each player picks one song, whatever setlist type the session has. There must be two ready players.
+- Each player picks one song, two or three, by the session's setlist length, whatever its type. There must be two ready players.
 - A song that any ready player lacks is refused, and so is one in the setlist already. The setlist is then sent
   again, unchanged. A song that a game cannot load leaves the setlist for everyone and cannot be picked again.
 - Nobody plays the part of another. The server does not know whether a song has pro drums or harmonies,
@@ -332,11 +332,12 @@ Every member of the band has to have a game that says `RB4PC_Show`. Without that
 | `RB4PC_Show` | c32 songs, 0 for no show. Every 5 seconds and on a change; the leader's counts |
 | `RB4PC_ShowSongs` | c32 vote, c32 how many, for each song asked about: c32 a bit for each part (numbered as above), c32 length of its short name, its characters as c32 |
 | `RB4PC_ShowVote` | c32 vote, c32 option |
+| `RB4PC_ShowMore` | c32 1: this game knows the option "More". With `RB4PC_Show` |
 
 | Server to client, numbers of 32 bits only | |
 |---|---|
 | `RB4PC_ShowAsk` | Vote, how many, the songs' IDs |
-| `RB4PC_ShowVoting` | Vote, which song of the show, of how many, milliseconds left, the option that won (-1: none yet), how many options, for each its ID and votes |
+| `RB4PC_ShowVoting` | Vote, which song of the show, of how many, milliseconds left, the option that won (-1: none yet), how many options, for each its ID and votes. An ID of 0, always the last, is "More" (the orange button): when it wins, other songs are offered. Only when every game has said `RB4PC_ShowMore` |
 | `RB4PC_ShowVoters` | Vote, then for each player who has voted: their place in the band (0 guitar, 1 drums, 2 vocals, 3 bass) and the option. After every `RB4PC_ShowVoting`, for the games' own vote screen; a game that does not know it passes over it |
 | `RB4PC_ShowOver` | Songs played, of how many, the band's score |
 

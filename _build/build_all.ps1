@@ -203,6 +203,19 @@ $fixed = $text.Replace('std::views::transform(&ContextBase::EffectSlotCluster::o
     'std::views::transform([](ContextBase::EffectSlotCluster &cluster) -> auto& { return *cluster; })')
 if ($fixed -ne $text) { [IO.File]::WriteAllText($alc, $fixed); Say 'OpenAL fix applied' }
 
+# CMake refuses a build folder made while the project was in another place: made anew after a move (all of it compiles
+# again, once).
+foreach ($part in 'build', 'launcher\launcher_build', 'online\somp\build', 'online\steam\build') {
+    $folder = Join-Path $Root $part
+    $cache = Join-Path $folder 'CMakeCache.txt'
+    if (-not (Test-Path -LiteralPath $cache)) { continue }
+    $made = [regex]::Match([IO.File]::ReadAllText($cache), '(?m)^CMAKE_CACHEFILE_DIR:INTERNAL=([^\r\n]*)').Groups[1].Value
+    if ($made -and $made.Replace('/', '\') -ne $folder) {
+        Say "the project was moved: $part is built anew"
+        Remove-Item -LiteralPath $folder -Recurse -Force
+    }
+}
+
 # --- 3. RB4.exe ---
 Step 3 'Compiling RB4.exe (20-60 minutes the first time, then only what changed)'
 $build = Join-Path $Root 'build'
@@ -318,9 +331,9 @@ Copy-Item -LiteralPath (Join-Path $Online 'third_party\node\LICENSE') -Destinati
 Say "Node.js $NodeVersion copied into online\node\"
 Copy-Item -LiteralPath (Join-Path $Online 'third_party\raknet\LICENSE') -Destination (Join-Path $Out 'licenses\RakNet-BSD.txt') -Force
 Copy-Item -LiteralPath (Join-Path $Online 'third_party\raknet\PATENTS') -Destination (Join-Path $Out 'licenses\RakNet-PATENTS.txt') -Force
-# ForgeTool, the LibForge fork's command line (LGPL 2.1, D:\LibForge-RE\LibForge): the Convert tab's converter, in
+# ForgeTool, the LibForge fork's command line (LGPL 2.1, LibForge-RE\LibForge next to this project's folder): the Convert tab's converter, in
 # forgetool\ next to the launcher. Built there with its build.ps1; skipped with a warning when it is not built.
-$LibForge = 'D:\LibForge-RE\LibForge'
+$LibForge = [IO.Path]::GetFullPath((Join-Path $Root '..\..\LibForge-RE\LibForge'))
 $ForgeTool = Join-Path $LibForge 'LibForge\ForgeTool\bin\Release'
 if (Test-Path -LiteralPath (Join-Path $ForgeTool 'ForgeTool.exe')) {
     CopyTree $ForgeTool (Join-Path $Out 'forgetool')

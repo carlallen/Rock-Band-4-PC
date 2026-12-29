@@ -100,6 +100,10 @@ std::vector<App::SettingsSection> App::SettingsSections() const {
   sections.push_back({Page::kAudio, t_.nav_audio, Icon::kSpeaker});
   sections.push_back({Page::kSaves, t_.nav_saves, Icon::kDrive});
 #endif
+  const bool has_stage_kit = std::any_of(game::kToggles.begin(), game::kToggles.end(), [](const game::Toggle& toggle) {
+    return toggle.group == game::ToggleGroup::kStageKit;
+  });
+  if (has_stage_kit) sections.push_back({Page::kStageKit, "Stage Kit", Icon::kSparkles});
   sections.push_back({Page::kUpdates, t_.nav_updates, Icon::kDownload});
 #ifdef GAME_PS4_TITLE_ID
   // Its Developer settings, in Audio's page (page_settings.cpp; texts.cpp's ForPs4 names it).
@@ -183,6 +187,12 @@ void App::SettingsBoard(const ImRect& window) {
     }
   }
 
+  // Settings > Stage Kit > Colors and LEDs, in the rows' place (page_wled.cpp).
+  if (page_ == Page::kStageKit && wled_lights_open_) {
+    WledLightsBoard(ImRect(ImVec2(window.Min.x + Px(kListLeft), top), ImVec2(window.Max.x - Px(kMargin), bottom)));
+    SideColumnNav();
+    return;
+  }
   // Customize > Packs: a page of its own beside the same sections (page_mod_packs_board.cpp).
   if (page_ == Page::kModsPacks) {
     ModPacksBoard(window);
@@ -214,6 +224,7 @@ void App::SettingsBoard(const ImRect& window) {
                       : page_ == Page::kEffects  ? t_.nav_effects
                       : page_ == Page::kAudio    ? t_.nav_audio
                       : page_ == Page::kSaves    ? t_.nav_saves
+                      : page_ == Page::kStageKit ? "Stage Kit"
                                                  : t_.nav_updates;
   const char* intro = page_ == Page::kModsHighway ? t_.gx_intro_highway
                       : page_ == Page::kModsGameplay ? t_.gx_intro_gameplay
@@ -224,6 +235,7 @@ void App::SettingsBoard(const ImRect& window) {
                       : page_ == Page::kGraphics ? t_.settings_intro_graphics
                       : page_ == Page::kEffects  ? t_.board_intro_effects
                       : page_ == Page::kAudio    ? t_.board_intro_audio
+                      : page_ == Page::kStageKit ? "Lights in your room that follow the songs, as a Rock Band Stage Kit does."
                       : page_ == Page::kSaves    ? (saves_off ? t_.gx_saves_by_recomplauncher : t_.board_intro_saves)
                                                  : (updates_off ? t_.gx_updates_by_recomplauncher
                                                                 : t_.board_intro_updates);
@@ -243,6 +255,7 @@ void App::SettingsBoard(const ImRect& window) {
     ResetAudio(d);
     ResetGame(d);
     ResetOnline(d);
+    ResetStageKit(d);
     ResetModsHighway(d);
     ResetModsGameplay(d);
     ResetModsTiming(d);

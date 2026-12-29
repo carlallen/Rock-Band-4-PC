@@ -38,7 +38,7 @@ const SETTINGS_INFO = [{
   ],
 }, {
   // Without these six the game shows their rows without a text. They offer what this server does, and nothing
-  // else: it does not act on a choice here. A value of 0 is what the game sends unless the player chooses.
+  // else: of the choices here it acts on the setlist's length. A value of 0 is what the game sends unless the player chooses.
   setting_name: 'objective',
   title: 'Objective',
   description: 'What the band plays for',
@@ -49,7 +49,7 @@ const SETTINGS_INFO = [{
   title: 'Who picks',
   description: 'Who picks the songs',
   has_threshold: false,
-  values: [choice(0, 'Everyone', 'Every player picks a song')],
+  values: [choice(0, 'Everyone', 'Every player picks songs')],
 }, {
   setting_name: 'setlist_order',
   title: 'Song order',
@@ -61,7 +61,12 @@ const SETTINGS_INFO = [{
   title: 'Setlist length',
   description: 'How many songs are in a setlist',
   has_threshold: false,
-  values: [choice(0, 'One each', 'One song for each player')],
+  // The game knows three (short, long, epic); how many songs these are is ours (somp/src/song_choice.cpp).
+  values: [
+    choice(0, 'One each', 'One song for each player'),
+    choice(1, 'Two each', 'Two songs for each player'),
+    choice(2, 'Three each', 'Three songs for each player'),
+  ],
 }, {
   setting_name: 'gameplay_mods', // the row with the checkbox. The games act on it themselves
   title: 'Modifiers',

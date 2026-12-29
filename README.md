@@ -24,7 +24,7 @@
 >
 > For Windows, use the [original project's releases](https://github.com/Jacxpearce/Rock-Band-4-PC/releases).
 
-**Latest version: 1.4.7**
+**Latest version: 1.4.8**
 
 [Install](#install) · [Graphics](#graphics) · [Instruments](#instruments-and-controls) · [Start menu](#options-in-the-start-menu) · [Online](#online) · [Songs and characters](#songs-and-characters) · [Problems](#found-a-problem) · [Credits](#credits) · [Building](#for-developers)
 
@@ -144,6 +144,7 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
   friend is online, the launcher asks whom to join.
 - Invisible in Steam? Friends can't find you then, but your PC still joins them. At least one of you has to be visible.
 - One player per PC. Up to three players have been tested together.
+- **Setlist length** (Create Session): one, two or three songs for each player.
 - Online and offline play share one save and your trophies.
 - It never contacts Sony or Harmonix.
 - Playing over a VPN works too, with the files in `online\`.
@@ -164,6 +165,8 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
 - **Charter:** the chosen song shows who charted it, between the artist and your score.
 - **Song search:** start typing in the song list and the search opens. Backspace deletes, and Enter finishes. Keys that
   play as a controller (Controls > Keyboard) only type once it is open.
+- **Stage Kit** (Settings → Stage Kit): lights in your room follow the song, as a Rock Band Stage Kit does: a WLED device, which
+  can turn on and off with the game, or a program that takes its commands from the network, such as [StageKitPied](https://github.com/Blasteroids/StageKitPied).
 - **Lyrics on screen** (Settings → General): karaoke while you play, for songs with vocals.
 - **Song title stays on screen** (Settings → General): the title and artist, for the whole song.
 - **Custom characters:** add Guitar Hero World Tour: Definitive Edition character mods on the **Mods** tab, about ten at
@@ -207,6 +210,7 @@ and `launcher_*.log` (the launcher).
 
 **Contributors**
 
+- [Jazzverso](https://github.com/jazzverso): Log Analysis and testing
 - [shreddingvegeta](https://github.com/shreddingvegeta): online play (RB4PC Online), ultrawide support and the quad
   permute fix.
 - [Xyberlix](https://github.com/Xyberlix):
@@ -244,16 +248,16 @@ and `launcher_*.log` (the launcher).
   - Overdrive with the voice from a short shout ([#46](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/46))
   - every RB4PC Settings option in the main menu, and arrows and scroll bars for the mouse ([#47](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/47))
   - wireless controllers stay on while nobody uses them ([#48](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/48))
-- [carlallen](https://github.com/carlallen): hid Get More Songs
+- [carlallen](https://github.com/carlallen): hid Get More Songs, Stage Kit lights ([#49](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/49))
   ([#8](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/8)) and fixed the black screen with sound
   ([#9](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/9)).
-- The players who sent builds and logs.
+- The players who sent logs, and play tested
 
-**Projects this is built with**
+**Repositories this project uses**
 
 - [shadPS4](https://github.com/shadps4-emu/shadPS4) (GPL-2.0-or-later): PS4 libraries
 - [shadPS4-rb4](https://github.com/mothership-q/shadPS4-rb4) fork (GPL-2.0-or-later): graphics fixes
-- [Bloodborne PC port](https://github.com/Supermedo/bloodborne_pc) (GPL-2.0-or-later): several graphics fixes
+- [Bloodborne PC port](https://github.com/Supermedo/bloodborne_pc) (GPL-2.0-or-later): graphics fixes
 - [GXNova Launcher](https://github.com/ElGuslml/GXNovaLauncher) by Gustavo Garcia (MIT)
 - [My LibForge fork](https://github.com/Jacxpearce/LibForge) (LGPL 2.1): song conversion
 - [Onyx](https://github.com/mtolly/onyx) by mtolly (GPL v3): Clone Hero songs into Rock Band 3 packages
@@ -275,7 +279,7 @@ component), CMake, Ninja and Git. Then run `_build\build_all.bat`. The first bui
 
 Every build is the next version: it updates `_build\launcher\res\version.h` and the "Latest version" line at the top of
 this file. To publish, attach the zip to a GitHub release tagged with that version (for example `v0.3.7`), and launchers
-offer it as an update. The DLC tab's ForgeTool is copied in when it has been built in `D:\LibForge-RE\LibForge` (its
+offer it as an update. The DLC tab's ForgeTool is copied in when it has been built in `LibForge-RE\LibForge`, next to this folder (its
 `build_forgetool.bat`). Build logs: `_build\build_all.log`, `_build\build.log` and `_build\launcher\launcher_build.log`.
 
 **Linux.** `_build/build_linux_portable.sh` (needs Docker) builds the Linux version, and

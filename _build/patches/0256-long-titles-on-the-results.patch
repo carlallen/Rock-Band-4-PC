@@ -1,0 +1,105 @@
+From d95fa59a14484ec86566ace8be5cadebe8458d42 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 02:54:12 -0500
+Subject: [PATCH] Long song titles fit on the results screens
+
+---
+ CMakeLists.txt                       |  1 +
+ src/rb4native/host/results_title.cpp | 52 ++++++++++++++++++++++++++++
+ src/rb4native/host/runtime.cpp       |  2 ++
+ 3 files changed, 55 insertions(+)
+ create mode 100644 src/rb4native/host/results_title.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d8023489..fcf4d134 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1256,6 +1256,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/play_options.cpp
+     src/rb4native/host/play_options.h
+     src/rb4native/host/quit_prompt.cpp
++    src/rb4native/host/results_title.cpp
+     src/rb4native/host/redirect.h
+     src/rb4native/host/search_typing.cpp
+     src/rb4native/host/runtime.cpp
+diff --git a/src/rb4native/host/results_title.cpp b/src/rb4native/host/results_title.cpp
+new file mode 100644
+index 00000000..526652b5
+--- /dev/null
++++ b/src/rb4native/host/results_title.cpp
+@@ -0,0 +1,52 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// A long song title on a results screen, small enough for the screen: the game's own has no limit there, and runs off
++// both sides. (It can shrink a text to a width, but not one that is drawn pixel by pixel, as these are.)
++//   66b050   how large a text is drawn: its size by its font's, and less when it is set to shrink to a width
++//   66a8af, 673fe4   its only calls: for how much room a text takes, and for its letters
++//   a text: +0x08 its object (+0x00 the entity), +0x10c what is done when it is too wide (0: nothing)
++//   a text laid out: +0x50, +0x58 its left and right, in its font's pixels
++//   an entity: +0x120 its file (+0x08 the path)
++
++#include <string_view>
++
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++namespace {
++
++constexpr u64 kScale = 0x66b050;
++constexpr float kWidest = 1720.0f; // of the 1920 that these screens are wide
++
++template <class T>
++T At(const u8* base, size_t offset) {
++    T value;
++    std::memcpy(&value, base + offset, sizeof(T));
++    return value;
++}
++
++SYSV float Scale(const u8* text, const u8* laid_out) {
++    const float scale = reinterpret_cast<SYSV float (*)(const u8*, const u8*)>(GameImageBase() + kScale)(text, laid_out);
++    if (At<u32>(text, 0x10c) != 0) return scale;
++    const float width = scale * float(At<s32>(laid_out, 0x58) - At<s32>(laid_out, 0x50));
++    if (!(width > kWidest)) return scale;
++    const u8* object = At<const u8*>(text, 0x08);
++    const u8* entity = object ? At<const u8*>(object, 0) : nullptr;
++    const u8* file = entity ? At<const u8*>(entity, 0x120) : nullptr;
++    const char* path = file ? At<const char*>(file, 0x08) : nullptr;
++    if (!path || !std::string_view(path).starts_with("ui/results/")) return scale;
++    return scale * kWidest / width;
++}
++
++} // namespace
++
++// Called with the game's image mapped and still writable.
++void PatchResultsTitle() {
++    const GameCall calls[] = {{0x66a8af, kScale, reinterpret_cast<void*>(&Scale)},
++                              {0x673fe4, kScale, reinterpret_cast<void*>(&Scale)}};
++    RedirectCalls("long titles on the results", calls);
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 020b9242..0f066c83 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -91,6 +91,7 @@ void PatchVocalOverdrive();     // vocal_overdrive.cpp
+ void PatchSettingsPage();  // settings_page.cpp
+ void PatchQuitItem();  // quit_prompt.cpp
+ void PatchLyrics();       // lyrics.cpp
++void PatchResultsTitle();  // results_title.cpp
+ void PatchStageKit();     // stage_kit.cpp
+ void PatchVisuals();      // visuals.cpp
+ void PatchTitleScreen();  // title_screen.cpp
+@@ -807,6 +808,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchQuitItem();
+     PatchPlayOptions();
+     PatchLyrics();
++    PatchResultsTitle();
+     PatchStageKit();
+     PatchVisuals();
+     PatchTitleScreen();
+-- 
+2.43.0
+

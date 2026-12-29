@@ -68,6 +68,7 @@ private:
         bool confirmed = false; // the setlist
         Loaded loaded = Loaded::NotYet;
         bool difficulty_chosen = false; // the instrument and the difficulty are in the band state
+        bool shows_more = false; // their game knows the vote's "More"
         std::optional<uint32_t> show_songs; // their game can vote; how long the shows they lead are
         std::vector<ShowSongs::Known> show_known; // of the songs asked about; empty until answered
         std::optional<size_t> show_vote;
@@ -114,6 +115,7 @@ private:
         Step step = Step::None;
         Clock::time_point until{};
         SongIds asked;
+        SongIds skipped;     // offered, and the band wanted others
         std::vector<Option> options;
         size_t winner = 0; // of them
     };
@@ -180,6 +182,7 @@ private:
     void Enter(Stage stage);
     void Proceed();
     void PlayerGone(const std::string& account);
+    uint64_t SongsEach() const;
     uint64_t PickedBy(const MemberEntry& member) const;
     void NewSetlist();
     void SendSetlist();

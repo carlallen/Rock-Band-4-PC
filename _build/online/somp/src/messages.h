@@ -435,6 +435,7 @@ inline constexpr const char* kOwnMessages[] = {
     "RB4PC_Show",
     "RB4PC_TwoGuitars", // read as a ShowLength: one number, 1 when on
     "RB4PC_ShowSongs",
+    "RB4PC_ShowMore", // read as a ShowLength: 1, this game knows the vote's "More"
     "RB4PC_ShowVote",
     "RB4PC_PlayerState",
     "RB4PC_Save",
