@@ -1,0 +1,3 @@
+#define PROGRAM "somp_server.exe"
+#define ABOUT "Rock Band 4 PC online play: the game server"
+#include "program_info.rch"

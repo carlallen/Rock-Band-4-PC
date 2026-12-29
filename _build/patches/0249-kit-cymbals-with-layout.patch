@@ -1,0 +1,167 @@
+From 78f77d661a700ab8ac0f0b7d76986ce15cf177f2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 22:39:04 -0500
+Subject: [PATCH] input: a drum kit's cymbals are cymbals with a layout of the
+ player's too; RB4.log has the kit's own report
+
+---
+ src/input/hid_instrument.cpp | 15 ++++++++++++
+ src/input/hid_instrument.h   |  2 ++
+ src/input/instruments.cpp    | 44 ++++++++++++++++++++++++++++++++----
+ src/rb4/controller_remap.cpp |  7 ++++++
+ src/rb4/controller_remap.h   |  2 ++
+ 5 files changed, 66 insertions(+), 4 deletions(-)
+
+diff --git a/src/input/hid_instrument.cpp b/src/input/hid_instrument.cpp
+index 707c99e6..2369ff87 100644
+--- a/src/input/hid_instrument.cpp
++++ b/src/input/hid_instrument.cpp
+@@ -8,10 +8,12 @@
+ #include <memory>
+ #include <mutex>
+ #include <optional>
++#include <string>
+ #include <string_view>
+ #include <thread>
+ #include <unordered_map>
+ 
++#include <fmt/format.h>
+ #include <SDL3/SDL_hidapi.h>
+ 
+ #include "common/logging/log.h"
+@@ -724,6 +726,19 @@ bool IsPadHit(SDL_Gamepad* gamepad) {
+     return HasDrums(*device) && std::any_of(first, first + NumDrumLanes, [](u8 velocity) { return velocity != 0; });
+ }
+ 
++std::string DrumReport(SDL_Gamepad* gamepad) {
++    const auto format = FormatOf(SDL_GetGamepadID(gamepad));
++    Device* const device = format && IsDrums(*format) ? DeviceOf(gamepad) : nullptr;
++    std::string text;
++    if (device) {
++        std::scoped_lock lock{device->report_mutex};
++        for (size_t i = 0; i < std::min<size_t>(device->report_size, 52); ++i) {
++            text += fmt::format("{:02x}", device->report[i]);
++        }
++    }
++    return text;
++}
++
+ bool ApplyDrums(SDL_Gamepad* gamepad, OrbisPadData& data) {
+     const auto format = FormatOf(SDL_GetGamepadID(gamepad));
+     if (!format || !IsDrums(*format)) {
+diff --git a/src/input/hid_instrument.h b/src/input/hid_instrument.h
+index ea1d8252..78912b59 100644
+--- a/src/input/hid_instrument.h
++++ b/src/input/hid_instrument.h
+@@ -41,6 +41,8 @@ std::optional<OwnGuitar> ReadGuitar(SDL_Gamepad* gamepad);
+ bool ApplyDrums(SDL_Gamepad* gamepad, Libraries::Pad::OrbisPadData& data);
+ // Whether a pad or a cymbal of a PS4 or PS5 kit is hit now: its buttons say the same of a hit and of its own buttons.
+ bool IsPadHit(SDL_Gamepad* gamepad);
++// The last report of a kit that ApplyDrums reads, in hex, for a log; empty for another controller.
++std::string DrumReport(SDL_Gamepad* gamepad);
+ // A mapping for those SDL has none for, and the Guitar Hero ones' yellow and blue put right, in every
+ // instrument connected. Before the gamepads are listed: without a mapping it is not one.
+ void MapInstruments();
+diff --git a/src/input/instruments.cpp b/src/input/instruments.cpp
+index b46237d2..ec363392 100644
+--- a/src/input/instruments.cpp
++++ b/src/input/instruments.cpp
+@@ -29,6 +29,7 @@ namespace Input::Instruments {
+ 
+ using namespace InstrumentReport;
+ using Libraries::Pad::OrbisPadData;
++using Libraries::Pad::OrbisPadButtonDataOffset;
+ using Libraries::Pad::OrbisPadDeviceClass;
+ 
+ constexpr std::string_view MidiPrefix = "midi:";
+@@ -296,7 +297,39 @@ void LogKit(s32 player, SDL_Gamepad* gamepad, const char* how, const OrbisPadDat
+                                    Libraries::Pad::OrbisPadButtonDataOffset::R1)) {
+         hits += hits.empty() ? "kick" : ", kick";
+     }
+-    log("drum kit: player %d: %s: %s", player, names.c_str(), hits.empty() ? "no hit" : hits.c_str());
++    const std::string report = HidInstrument::DrumReport(gamepad);
++    log("drum kit: player %d: %s: %s%s%s", player, names.c_str(), hits.empty() ? "no hit" : hits.c_str(),
++        report.empty() ? "" : "; its report ", report.c_str());
++}
++
++// The player's layout for a kit that says itself what was hit: a hit goes to the color its button is on now, and a
++// cymbal stays one. (With the layout's buttons alone, a cymbal was the pad of its color: they share the button.)
++// shortcut: the kicks stay the kit's own; when someone wants them elsewhere, Presses tells here too.
++static void ApplyLayoutToKit(SDL_Gamepad* gamepad, const ControllerState& controller, OrbisPadData& data) {
++    static constexpr std::array Inputs = {SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST,
++                                          SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_SOUTH};
++    static constexpr std::array Buttons = {OrbisPadButtonDataOffset::Circle, OrbisPadButtonDataOffset::Square,
++                                           OrbisPadButtonDataOffset::Triangle, OrbisPadButtonDataOffset::Cross};
++    static_assert(Red == 0 && Blue == 1 && Yellow == 2 && Green == 3);
++    static constexpr std::array ColorOf = {Red, Blue, Yellow, Green, Yellow, Blue, Green};
++    static constexpr std::array CymbalOf = {Red, BlueCymbal, YellowCymbal, GreenCymbal}; // there is no red one
++    std::array<u8, NumDrumLanes> kit;
++    std::copy_n(data.deviceUniqueData, NumDrumLanes, kit.begin());
++    std::fill_n(data.deviceUniqueData, NumDrumLanes, u8{0});
++    const auto kicks = data.buttons & (OrbisPadButtonDataOffset::L1 | OrbisPadButtonDataOffset::R1);
++    ClearInstrumentButtons(data);
++    data.buttons = (data.buttons & ~(OrbisPadButtonDataOffset::Options | OrbisPadButtonDataOffset::TouchPad)) | kicks;
++    for (size_t lane = 0; lane < NumDrumLanes; ++lane) {
++        for (size_t color = 0; kit[lane] != 0 && color < Inputs.size(); ++color) {
++            if (Rb4::Remap::Presses(gamepad, Inputs[ColorOf[lane]], Inputs[color])) {
++                data.deviceUniqueData[lane < 4 ? color : size_t(CymbalOf[color])] = kit[lane];
++                data.buttons |= Buttons[color];
++            }
++        }
++    }
++    if (std::ranges::all_of(kit, [](u8 velocity) { return velocity == 0; })) {
++        EncodeNavigation(controller.GetNavigation(), data);
++    }
+ }
+ 
+ // Xbox 360 Rock Band drums: pads on the face buttons with pad (right stick click) and cymbal
+@@ -404,9 +437,12 @@ void Apply(s32 player, SDL_Gamepad* gamepad, OrbisPadData& data) {
+         ApplyControllerGuitar(controller, data);
+         break;
+     case OrbisPadDeviceClass::Drum:
+-        // A layout of the player's own is for SDL's buttons.
+-        if (!Rb4::Remap::HasLayout(gamepad) && HidInstrument::ApplyDrums(gamepad, data)) {
+-            LogKit(player, gamepad, "its own report", data);
++        if (HidInstrument::ApplyDrums(gamepad, data)) {
++            const bool layout = Rb4::Remap::HasLayout(gamepad);
++            if (layout) {
++                ApplyLayoutToKit(gamepad, controller, data);
++            }
++            LogKit(player, gamepad, layout ? "its own report, with a layout of the player's" : "its own report", data);
+             break;
+         }
+         if (device == GuitarHeroDrums) {
+diff --git a/src/rb4/controller_remap.cpp b/src/rb4/controller_remap.cpp
+index e4d4a9fa..a7c7fdde 100644
+--- a/src/rb4/controller_remap.cpp
++++ b/src/rb4/controller_remap.cpp
+@@ -473,6 +473,13 @@ bool HasLayout(SDL_Gamepad* gamepad) {
+     return DeviceOf(gamepad).Mapped();
+ }
+ 
++bool Presses(SDL_Gamepad* gamepad, SDL_GamepadButton input, SDL_GamepadButton target) {
++    std::scoped_lock lock{g_mutex};
++    const int control = ControlOfButton(target);
++    const Device& device = DeviceOf(gamepad);
++    return control >= 0 && (device.Now()[control] & ~device.held_back & Bit(input)) != 0;
++}
++
+ int Axis(SDL_Gamepad* gamepad, SDL_GamepadAxis target) {
+     std::scoped_lock lock{g_mutex};
+     const Device& device = DeviceOf(gamepad);
+diff --git a/src/rb4/controller_remap.h b/src/rb4/controller_remap.h
+index cf24716c..9676f6f3 100644
+--- a/src/rb4/controller_remap.h
++++ b/src/rb4/controller_remap.h
+@@ -32,6 +32,8 @@ void SetOptions(std::string remap, std::string device_remap, std::string whammy,
+ bool Button(SDL_Gamepad* gamepad, SDL_GamepadButton target);
+ // Whether the launcher has a layout for it.
+ bool HasLayout(SDL_Gamepad* gamepad);
++// Whether the button `input` of the controller presses the control `target` in its layout.
++bool Presses(SDL_Gamepad* gamepad, SDL_GamepadButton input, SDL_GamepadButton target);
+ // Whether `key`, the launcher's name of a controller (its serial number, else its GUID), names
+ // `gamepad`: its serial number, its GUID, or a GUID of the same bus, vendor and product. Another
+ // driver gives the same controller another GUID and maybe a serial number (XInput in the launcher,
+-- 
+2.43.0
+

@@ -82,11 +82,3 @@ recomp_launcher_add(rb4_launcher
     SDK_DIR "${REXSDK_DIR}"
     INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/res")
 target_compile_definitions(rb4_launcher PRIVATE RECOMP_HAS_ICON)
-
-if(WIN32)
-    # RB4Native.exe: a small stand-in that starts RB4.exe (src/rb4native_stub.c), so that the launchers of releases up to
-    # 0.7.2, whose updater wants a file of that name in a release, can update.
-    add_executable(rb4native_stub WIN32 src/rb4native_stub.c)
-    set_target_properties(rb4native_stub PROPERTIES OUTPUT_NAME "RB4Native")
-    target_compile_definitions(rb4native_stub PRIVATE UNICODE _UNICODE)
-endif()

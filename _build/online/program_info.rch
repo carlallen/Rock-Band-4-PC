@@ -1,0 +1,28 @@
+// What Windows shows about online play's programs (Properties, Task Manager). Each program's own .rc has PROGRAM and
+// ABOUT, and includes this.
+// The version is the program's own, not the release's: the file stays the same from release to release until its code
+// changes, and so does what virus scanners know about it.
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1, 0, 0, 0
+PRODUCTVERSION 1, 0, 0, 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", ABOUT
+      VALUE "FileVersion", "1.0.0"
+      VALUE "OriginalFilename", PROGRAM
+      VALUE "ProductName", "Rock Band 4 PC"
+      VALUE "ProductVersion", "1.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

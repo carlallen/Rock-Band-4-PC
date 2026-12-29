@@ -223,11 +223,9 @@ if ((Run $LauncherLog 'cmake' @('-S', '.', '-B', 'launcher_build', '-G', 'Ninja'
             '-DCMAKE_C_COMPILER=clang-cl', '-DCMAKE_CXX_COMPILER=clang-cl')) -ne 0) {
     Finish 40 'the launcher could not be configured (see launcher\launcher_build.log)'
 }
-if ((Run $LauncherLog 'cmake' @('--build', 'launcher_build', '--target', 'rb4_launcher', 'rb4native_stub')) -ne 0) { Finish 41 'the launcher did not compile (see launcher\launcher_build.log)' }
+if ((Run $LauncherLog 'cmake' @('--build', 'launcher_build', '--target', 'rb4_launcher')) -ne 0) { Finish 41 'the launcher did not compile (see launcher\launcher_build.log)' }
 $launcher = Join-Path $LauncherDir 'launcher_build\Rock Band 4 Launcher.exe'
 if (-not (Test-Path -LiteralPath $launcher)) { Finish 42 'the launcher was not produced (see launcher\launcher_build.log)' }
-$stub = Join-Path $LauncherDir 'launcher_build\RB4Native.exe'
-if (-not (Test-Path -LiteralPath $stub)) { Finish 43 'the RB4Native.exe stand-in was not produced (see launcher\launcher_build.log)' }
 # The launcher itself since RecompLauncher 4.0: gxnova.dll, which "Rock Band 4 Launcher.exe" opens.
 $gxnova = Join-Path $LauncherDir 'launcher_build\gxnova.dll'
 if (-not (Test-Path -LiteralPath $gxnova)) { Finish 44 'gxnova.dll was not produced (see launcher\launcher_build.log)' }
@@ -266,10 +264,9 @@ $Out = Join-Path $Root 'build\package'
 if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Recurse -Force }
 Folder $Out | Out-Null
 Copy-Item -LiteralPath $native -Destination $Out -Force
-# RB4Native.exe is now only a stand-in that starts RB4.exe (for the launchers of releases up to 0.7.2, whose updater
-# wants a file of that name); RB4Recomp.exe (the stand-in for launchers up to 0.1.3) and RB4Game.dll are no longer shipped.
-Copy-Item -LiteralPath $stub -Destination $Out -Force
-foreach ($old in @('RB4Game.dll', 'RB4Recomp.exe')) {
+# RB4Native.exe (a stand-in for launchers up to 0.7.2, which virus scanners took for malware), RB4Recomp.exe (one for
+# launchers up to 0.1.3) and RB4Game.dll are no longer shipped.
+foreach ($old in @('RB4Game.dll', 'RB4Recomp.exe', 'RB4Native.exe')) {
     $path = Join-Path $Out $old
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force; Say "removed the old $old" }
 }
@@ -327,6 +324,7 @@ $LibForge = 'D:\LibForge-RE\LibForge'
 $ForgeTool = Join-Path $LibForge 'LibForge\ForgeTool\bin\Release'
 if (Test-Path -LiteralPath (Join-Path $ForgeTool 'ForgeTool.exe')) {
     CopyTree $ForgeTool (Join-Path $Out 'forgetool')
+    Remove-Item -LiteralPath (Join-Path $Out 'forgetool\x86') -Recurse -Force -ErrorAction SilentlyContinue  # for 32-bit Windows, where the game does not run
     Get-ChildItem -LiteralPath (Join-Path $Out 'forgetool') -Recurse -File | Where-Object { $_.Extension -in '.pdb', '.xml' } | Remove-Item -Force  # for developers
     Copy-Item -LiteralPath (Join-Path $LibForge 'LICENSE.txt') -Destination (Join-Path $Out 'licenses\LibForge-LGPL.txt') -Force
     Say "ForgeTool copied from $ForgeTool"
@@ -375,7 +373,7 @@ Folder $Releases | Out-Null
 $dist = Join-Path $Releases $name
 if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
 Folder $dist | Out-Null
-foreach ($file in @('RB4.exe', 'RB4Native.exe', 'Rock Band 4 Launcher.exe', 'gxnova.dll', 'LICENSE.txt', 'README.txt') + ($runtime | Split-Path -Leaf)) {
+foreach ($file in @('RB4.exe', 'Rock Band 4 Launcher.exe', 'gxnova.dll', 'LICENSE.txt', 'README.txt') + ($runtime | Split-Path -Leaf)) {
     $path = Join-Path $Out $file
     if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $dist -Force }
 }
@@ -395,11 +393,18 @@ if (Test-Path -LiteralPath (Join-Path $Out 'forgetool\ForgeTool.exe')) {
     }
 }
 # The zip with '/' between folders (Compress-Archive of Windows PowerShell 5.1 writes '\', which the launcher's
-# updater would not take): .NET's ZipFile, the files at the archive's top.
+# updater would not take): 7-Zip when it is installed (the same format, 5 MB smaller, a minute or two), else .NET's
+# ZipFile. The files are at the archive's top.
 $zip = Join-Path $Releases "$name.zip"
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-[IO.Compression.ZipFile]::CreateFromDirectory($dist, $zip)
+$SevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+if ((Test-Path -LiteralPath $SevenZip) -and (Run $AllLog $SevenZip @('a', '-tzip', '-mm=Deflate', '-mx=9', '-bso0', '-bsp0', $zip, "$dist\*")) -ne 0) {
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue  # made below instead
+}
+if (-not (Test-Path -LiteralPath $zip)) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($dist, $zip)
+}
 Say "release written to $dist (and $name.zip)" 'Green'
 
 Finish 0 "Rock Band 4 PC $version is built: ..\Releases\$name to play, ..\Releases\$name.zip to share"

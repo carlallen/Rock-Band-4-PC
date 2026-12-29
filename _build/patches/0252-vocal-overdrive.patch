@@ -1,0 +1,131 @@
+From afb1b7e2a8a7e972f2f12d1ec85611d3cc9eca99 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 22:27:05 +0100
+Subject: [PATCH] Overdrive with the voice: a short shout is enough, and a dip
+ in it does not start it anew
+
+---
+ CMakeLists.txt                         |  2 ++
+ src/rb4native/host/runtime.cpp         |  2 ++
+ src/rb4native/host/vocal_overdrive.cpp | 32 +++++++++++++++++++++++
+ src/rb4native/host/vocal_overdrive.h   | 36 ++++++++++++++++++++++++++
+ 4 files changed, 72 insertions(+)
+ create mode 100644 src/rb4native/host/vocal_overdrive.cpp
+ create mode 100644 src/rb4native/host/vocal_overdrive.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0b4b573f..8f42ccaa 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1267,6 +1267,8 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/camera_shake.h
+     src/rb4native/host/stage.h
+     src/rb4native/host/visuals.h
++    src/rb4native/host/vocal_overdrive.cpp
++    src/rb4native/host/vocal_overdrive.h
+ )
+ add_executable(RB4Native src/main.cpp ${RB4NATIVE_SOURCES} $<TARGET_OBJECTS:shadps4_objs>)
+ # The game's executable is RB4.exe (the target keeps its name).
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 2a73a9d8..107f8b3d 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -87,6 +87,7 @@ std::vector<LoadedModule>& Modules() {
+ void PatchSongSources();  // song_sources.cpp
+ void PatchStartMenu();    // start_menu.cpp
+ void PatchInstrumentVolumes();  // instrument_volumes.cpp
++void PatchVocalOverdrive();     // vocal_overdrive.cpp
+ void PatchSettingsPage();  // settings_page.cpp
+ void PatchQuitItem();  // quit_prompt.cpp
+ void PatchLyrics();       // lyrics.cpp
+@@ -800,6 +801,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchTrackSpeed();
+     PatchStartMenu();
+     PatchInstrumentVolumes();
++    PatchVocalOverdrive();
+     PatchSettingsPage();
+     PatchQuitItem();
+     PatchPlayOptions();
+diff --git a/src/rb4native/host/vocal_overdrive.cpp b/src/rb4native/host/vocal_overdrive.cpp
+new file mode 100644
+index 00000000..b34cfa06
+--- /dev/null
++++ b/src/rb4native/host/vocal_overdrive.cpp
+@@ -0,0 +1,32 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Overdrive with the voice. In a phrase for it the game wants the voice loud (scream_energy_threshold) for 400 ms
++// (freestyle_deployment_time) without a moment below, and the smoothing of the voice takes a part of a shout too. A phrase
++// can be 500 ms long: a short shout cannot do it, however loud, and in a longer one each dip starts the 400 ms anew. Here
++// 200 ms are enough, and a dip of up to 80 ms does not matter.
++
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/sysv.h"
++#include "rb4native/host/vocal_overdrive.h"
++
++namespace rb4 {
++namespace {
++
++// a63712, in a player's look at each singer: how long this one has been loud, in ms (a6c1a0). The longest is then
++// compared to freestyle_deployment_time.
++constexpr GameCall kLoudFor{0xA63712, 0xA6C1A0, nullptr};
++
++SYSV float LoudFor(u8* singer, float now) {
++    return VoiceLoudFor(*reinterpret_cast<VoiceLoudness*>(singer + 0x20), *reinterpret_cast<float*>(singer + 0x5C), now);
++}
++
++}  // namespace
++
++void PatchVocalOverdrive() {
++    GameCall call = kLoudFor;
++    call.host = reinterpret_cast<void*>(&LoudFor);
++    RedirectCalls("overdrive with the voice", {&call, 1});
++}
++
++}  // namespace rb4
+diff --git a/src/rb4native/host/vocal_overdrive.h b/src/rb4native/host/vocal_overdrive.h
+new file mode 100644
+index 00000000..52279cd3
+--- /dev/null
++++ b/src/rb4native/host/vocal_overdrive.h
+@@ -0,0 +1,36 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// When a loud voice activates Overdrive (vocal_overdrive.cpp).
++
++#pragma once
++
++namespace rb4 {
++
++// A singer's, 0x20 bytes into it. Times are the song's, in ms.
++struct VoiceLoudness {
++    float not_before;  // a hit of the tambourine is not a shout
++    float last;        // when the voice was loud last, 0: not yet
++    float loud;        // for how long it has been
++    float unused;
++    float threshold;
++};
++static_assert(sizeof(VoiceLoudness) == 0x14);
++
++// How long the voice has been loud, so that 200 ms are the 400 the game waits for.
++inline float VoiceLoudFor(VoiceLoudness& v, float energy, float now) {
++    constexpr float kGameNeeds = 400.0f, kNeeds = 200.0f, kDip = 80.0f;
++    const float since = now - v.last;
++    if (v.last <= 0.0f || since < 0.0f || since > kDip) {  // (or the song went back, or this is another phrase)
++        v.last = v.loud = 0.0f;
++    }
++    if (energy >= v.threshold && now >= v.not_before) {
++        if (v.last > 0.0f) v.loud += since;
++        v.last = now;
++    }
++    return v.loud * (kGameNeeds / kNeeds);
++}
++
++void PatchVocalOverdrive();
++
++}  // namespace rb4
+-- 
+2.43.0
+

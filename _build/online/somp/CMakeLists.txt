@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(rb4_somp CXX)
+project(rb4_somp CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,7 +17,7 @@ set_target_properties(raknet PROPERTIES CXX_STANDARD 14)
 if(WIN32)
     target_compile_definitions(raknet PUBLIC _CRT_SECURE_NO_WARNINGS
                                _WINSOCK_DEPRECATED_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
-    target_compile_options(raknet PRIVATE -w PUBLIC -Wno-c++11-narrowing)
+    target_compile_options(raknet PRIVATE -w PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wno-c++11-narrowing>)
     # big_x64.lib: the handshake's arithmetic, as RakNet ships it for Windows.
     target_link_libraries(raknet PUBLIC ws2_32 iphlpapi advapi32 bcrypt
                           ${RAKNET}/DependentExtensions/cat/lib/cat/big_x64.lib)
@@ -34,3 +34,7 @@ target_compile_definitions(somp_common PUBLIC NOMINMAX)
 add_executable(somp_server src/server.cpp src/room.cpp src/song_choice.cpp
                src/song_play.cpp src/show.cpp)
 target_link_libraries(somp_server PRIVATE somp_common)
+
+# What each program is, in its properties.
+target_sources(somp_server PRIVATE src/somp_server.rc)
+target_include_directories(somp_server PRIVATE ..)

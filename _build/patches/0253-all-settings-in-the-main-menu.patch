@@ -1,0 +1,1553 @@
+From 3fae61708c5473fbf0147f98717d0924b8944e13 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 22:44:07 +0100
+Subject: [PATCH] RB4PC Settings in the main menu has all that the Start menu's
+ has; the mouse: arrows, and a wheel that moves the list
+
+---
+ CMakeLists.txt                       |   3 +
+ src/rb4native/host/list_bar.cpp      |  65 ++++
+ src/rb4native/host/list_bar.h        |  37 +++
+ src/rb4native/host/lyrics.cpp        |   4 +-
+ src/rb4native/host/mouse_menus.cpp   | 439 ++++++++++++++++++++++++---
+ src/rb4native/host/online_show.cpp   |   4 +-
+ src/rb4native/host/online_show.h     |   2 +-
+ src/rb4native/host/play_options.cpp  |   4 +
+ src/rb4native/host/play_options.h    |   1 +
+ src/rb4native/host/settings_page.cpp | 278 +++++++++++++++--
+ src/rb4native/host/settings_page.h   |   5 +
+ src/rb4native/host/stage.cpp         |  13 +
+ src/rb4native/host/stage.h           |   4 +-
+ src/rb4native/host/start_menu.cpp    |  50 ++-
+ src/rb4native/host/start_menu.h      |  24 ++
+ src/rb4native/host/visuals.cpp       |  22 +-
+ src/rb4native/host/visuals.h         |   9 +-
+ 17 files changed, 860 insertions(+), 104 deletions(-)
+ create mode 100644 src/rb4native/host/list_bar.cpp
+ create mode 100644 src/rb4native/host/list_bar.h
+ create mode 100644 src/rb4native/host/start_menu.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8f42ccaa..f3f2de48 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1214,6 +1214,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/instrument_volumes.h
+     src/rb4native/host/song_sources.cpp
+     src/rb4native/host/start_menu.cpp
++    src/rb4native/host/start_menu.h
+     src/rb4native/host/errors.h
+     src/rb4native/host/game.h
+     src/rb4native/host/imports.cpp
+@@ -1245,6 +1246,8 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/lyrics.cpp
+     src/rb4native/host/lyrics_text.h
+     src/rb4native/host/menu_music.h
++    src/rb4native/host/list_bar.cpp
++    src/rb4native/host/list_bar.h
+     src/rb4native/host/mouse_menus.cpp
+     src/rb4native/host/online_show.cpp
+     src/rb4native/host/online_show.h
+diff --git a/src/rb4native/host/list_bar.cpp b/src/rb4native/host/list_bar.cpp
+new file mode 100644
+index 00000000..fc37f684
+--- /dev/null
++++ b/src/rb4native/host/list_bar.cpp
+@@ -0,0 +1,65 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <mutex>
++#include <vector>
++
++#include <imgui.h>
++#include <windows.h>
++
++#include "imgui/imgui_layer.h"
++#include "rb4native/host/list_bar.h"
++
++namespace rb4 {
++namespace {
++
++struct Shown {
++    const void* list;
++    ListBar bar;
++    u64 at;
++};
++std::mutex g_mutex;
++std::vector<Shown> g_shown;  // g_mutex
++
++class BarLayer final : public ImGui::Layer {
++public:
++    void Draw() override {
++        std::vector<Shown> shown;
++        {
++            std::lock_guard lock(g_mutex);
++            const u64 now = GetTickCount64();
++            std::erase_if(g_shown, [now](const Shown& s) { return now - s.at > 50; });
++            if (g_shown.empty()) return;
++            shown = g_shown;
++        }
++        const ImGuiViewport* viewport = ImGui::GetMainViewport();
++        const float k = std::min(viewport->Size.x / 1600.0f, viewport->Size.y / 900.0f);  // the picture, in the middle
++        const auto at = [&](float x, float y) {
++            return ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f + (x - 800.0f) * k,
++                          viewport->Pos.y + viewport->Size.y * 0.5f + (y - 450.0f) * k);
++        };
++        const float round = ListBar::kWidth * 0.5f * k;
++        ImDrawList* draw = ImGui::GetForegroundDrawList();
++        for (const auto& [list, bar, when] : shown) {
++            const float right = bar.left + ListBar::kWidth, half = bar.height * 0.5f;
++            draw->AddRectFilled(at(bar.left, bar.top), at(right, bar.bottom), IM_COL32(0, 0, 0, 120), round);
++            draw->AddRectFilled(at(bar.left, bar.middle - half), at(right, bar.middle + half), IM_COL32(255, 255, 255, 215), round);
++        }
++    }
++};
++BarLayer g_layer;
++
++} // namespace
++
++void ShowListBar(const void* list, const ListBar& bar) {
++    std::lock_guard lock(g_mutex);
++    const auto it = std::ranges::find(g_shown, list, &Shown::list);
++    Shown& shown = it != g_shown.end() ? *it : g_shown.emplace_back();
++    shown = {list, bar, GetTickCount64()};
++}
++
++void AddListBars() {
++    ImGui::Layer::AddLayer(&g_layer);
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/list_bar.h b/src/rb4native/host/list_bar.h
+new file mode 100644
+index 00000000..da5b81f5
+--- /dev/null
++++ b/src/rb4native/host/list_bar.h
+@@ -0,0 +1,37 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The bar beside a menu's list that is longer than its room and has none of the game's (mouse_menus.cpp finds them,
++// list_bar.cpp draws them): which part of the list is in sight.
++
++#pragma once
++
++#include <algorithm>
++
++#include "common/types.h"
++
++namespace rb4 {
++
++// On the game's 1600 x 900, from the top.
++struct ListBar {
++    static constexpr float kWidth = 6.0f, kLeast = 40.0f;
++    float left = 0.0f, top = 0.0f, bottom = 0.0f;
++    float height = 0.0f, middle = 0.0f;  // of what moves in it
++
++    bool Show(s64 first, s64 rows, s64 count) {
++        const float all = bottom - top;
++        if (rows <= 0 || count <= rows || all < kLeast * 2.0f) return false;
++        height = std::max(all * float(rows) / float(count), kLeast);
++        middle = top + height * 0.5f + (all - height) * std::clamp(float(first) / float(count - rows), 0.0f, 1.0f);
++        return true;
++    }
++    // It is thin: beside it counts too.
++    bool Has(float x, float y) const {
++        return x >= left - 9.0f && x <= left + kWidth + 14.0f && y >= top - 8.0f && y <= bottom + 8.0f;
++    }
++};
++
++void ShowListBar(const void* list, const ListBar& bar);  // each frame that it is on the screen
++void AddListBars();
++
++} // namespace rb4
+diff --git a/src/rb4native/host/lyrics.cpp b/src/rb4native/host/lyrics.cpp
+index 815794b6..e1f0e2ba 100644
+--- a/src/rb4native/host/lyrics.cpp
++++ b/src/rb4native/host/lyrics.cpp
+@@ -233,8 +233,8 @@ const char* LyricsColorName() {
+     return kSungColors[g_sung_color].name;
+ }
+ 
+-void NextLyricsColor() {
+-    g_sung_color = (g_sung_color + 1) % std::size(kSungColors);
++void NextLyricsColor(int step) {
++    g_sung_color = step ? (g_sung_color + std::size(kSungColors) + size_t(ptrdiff_t(step))) % std::size(kSungColors) : 0;
+ }
+ 
+ void UseLyricsColor(const std::string& name) {
+diff --git a/src/rb4native/host/mouse_menus.cpp b/src/rb4native/host/mouse_menus.cpp
+index 1eff30be..2f4233c0 100644
+--- a/src/rb4native/host/mouse_menus.cpp
++++ b/src/rb4native/host/mouse_menus.cpp
+@@ -2,7 +2,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ // The mouse in the menus: what the pointer is over is marked, the left button is green (Cross) on it, the right one red
+-// (Circle), the wheel goes up and down, and a list's bar can be dragged. The buttons and the wheel are pressed on the pad of the keyboard's player
++// (Circle), the wheel moves a list that is longer than its room (in a menu without a list it goes up and down), a
++// list's bar can be dragged (one of ours, list_bar.h, where the game has none), and the arrows of a row in our settings
++// are buttons, which can be held. The buttons and the wheel are pressed on the pad of the keyboard's player
+ // (lib_pad.cpp asks MouseButtons), so every menu takes them as it takes a controller's. Not while a song is played.
+ //
+ // What the pointer is over, from the game's own menus:
+@@ -15,6 +17,9 @@
+ //   A UIListCom beside such a thing has rows: its items at +0x20 (and the enlarged marked one of a list that keeps it in
+ //   the middle, +0x2a8, at +0x110), each with the number of its row and its entity; 8b80d0 marks a row.
+ //   Its bar is the object +0x298 of its scene (its UIScrollbarCom), which 8b80d0 moves with the marked row.
++//   Its first row in sight is +0x54, how many are +0x30 (of +0x230 at most); 8b8cf0 shows the rows from there. +0x278 and
++//   +0x27c are how many rows it keeps in sight above and below the marked one: none for the mouse, or the list would move
++//   away from the pointer at its ends.
+ //   How large they are is what is drawn in their entity: each DrawNode's sphere, and the sizes of quads and texts.
+ //
+ // Every scene looks for itself in its own _Poll; the next frame, the one drawn last with something under the pointer has
+@@ -38,6 +43,7 @@
+ #include <windows.h>
+ 
+ #include "common/types.h"
++#include "rb4native/host/list_bar.h"
+ #include "rb4native/host/log.h"
+ #include "rb4native/host/options.h"
+ #include "rb4native/host/settings_page.h"
+@@ -54,6 +60,7 @@ constexpr u64 kPollSlots[] = {0x19780D8, 0x195CCB8};
+ constexpr u64 kPolls[] = {0xCB2150, 0x89E870};
+ constexpr u64 kCanMark = 0x89EF50, kMarked = 0x89D8E0, kMark = 0x89D9F0;
+ constexpr u64 kFocusedRow = 0x8B7E40, kFocusRow = 0x8B80D0, kRowCount = 0x8C3BE0;
++constexpr u64 kShowRows = 0x8B8CF0;     // a list's, from its first one in sight on
+ constexpr u64 kCanBeMarked = 0x8C4420;  // a list's data, a row
+ constexpr u64 kNoObject = 0x1AC9030;     // the id of none
+ constexpr u64 kCameraOf = 0x408E20, kMakeView = 0x3D8480, kOnScreen = 0x3D9190;
+@@ -134,6 +141,9 @@ bool g_held = false;         // the left button is down
+ int g_pad = 0;               // the game's number of the pad that the mouse presses on
+ std::atomic<u64> g_own_button{0}, g_other_button{0};  // when that pad had a button pressed on it last, and any other one
+ bool g_broken = false;
++float g_notches = 0.0f;  // of the wheel, up, that no menu has had yet
++float g_rows = 0.0f;     // that a list is still to move, down
++u64 g_row_at = 0;        // when it moves by the next
+ 
+ constexpr u64 kPressed = 30, kBetween = 30, kSettles = 60;  // ms
+ 
+@@ -142,6 +152,18 @@ void AddPress(u32 button, u64 from) {
+     g_presses.push_back({button, from, from + kPressed});
+ }
+ 
++// The wheel as up and down.
++void PressWheel(u64 now) {
++    const int count = std::clamp(int(std::lround(std::abs(g_notches))), 1, 3);
++    const u32 button = g_notches > 0.0f ? kUp : kDown;
++    while (g_presses.size() > 1 && g_presses.back().button != button) g_presses.pop_back();
++    for (int i = 0; i < count && g_presses.size() < 5; ++i) AddPress(button, now);
++    g_notches = 0.0f;
++    // The rows move under the pointer: it marks again when it is moved.
++    g_hover = g_pointer;
++    g_moved = false;
++}
++
+ void Point(SDL_WindowID id, float x, float y) {
+     int width = 0, height = 0;
+     SDL_Window* window = SDL_GetWindowFromID(id);
+@@ -178,14 +200,11 @@ bool SDLCALL OnEvent(void*, SDL_Event* event) {
+         }
+     } else {
+         const float steps = event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event->wheel.y : event->wheel.y;
+-        const int count = std::clamp(int(std::lround(std::abs(steps))), steps == 0.0f ? 0 : 1, 3);
+-        const u32 button = steps > 0.0f ? kUp : kDown;
++        if (steps == 0.0f) return true;
+         // The other way: what is still to come of the first is not wanted anymore.
+-        while (g_presses.size() > 1 && g_presses.back().button != button) g_presses.pop_back();
+-        for (int i = 0; i < count && g_presses.size() < 5; ++i) AddPress(button, now);
+-        // The rows move under the pointer: it marks again when it is moved.
+-        g_hover = g_pointer;
+-        g_moved = false;
++        if (g_notches * steps < 0.0f) g_notches = 0.0f;
++        if (g_rows * steps > 0.0f) g_rows = 0.0f;
++        g_notches += steps;
+     }
+     g_active_until = now + 400;
+     return true;
+@@ -394,7 +413,15 @@ void AddRows(const Target& of, u64 items, s64 count, Receivers& out) {
+ }
+ 
+ // All that a scene has to mark, on the screen now.
+-Receivers TargetsOf(u8* input) {
++// Whether that pad can mark it now; with `all`, whether any player's can.
++bool CanMark(u8* input, u8* receiver, bool all) {
++    const s32 own_pad = Read<s32>(receiver, 0x50);
++    const auto can = [&](s32 pad) { return Game<SYSV bool(void*, void*, s32)>(kCanMark)(input, receiver, pad); };
++    if (own_pad >= 0) return (all || own_pad == g_pad) && can(own_pad);
++    return can(g_pad) || (all && (can(0) || can(1) || can(2) || can(3)));
++}
++
++Receivers TargetsOf(u8* input, bool all = false) {
+     Receivers out;
+     const void* entity = Read<const void*>(Read<const void*>(input, 8), 0);
+     void* scene = ComponentOf(RootOf(entity), kSceneId);
+@@ -406,12 +433,11 @@ Receivers TargetsOf(u8* input) {
+     for (u64 at = first; at + 16 <= last && at - first < 16 * 256; at += 16) {
+         u8* receiver = Read<u8*>(reinterpret_cast<const void*>(at), 0);
+         if (!receiver) continue;
+-        const s32 own_pad = Read<s32>(receiver, 0x50);
+-        if (!Game<SYSV bool(void*, void*, s32)>(kCanMark)(input, receiver, own_pad >= 0 ? own_pad : g_pad)) continue;
++        if (!CanMark(input, receiver, all)) continue;
+         Target target{.receiver = receiver};
+         const void* object = Read<const void*>(receiver, 8);
+         u8* list = object ? ComponentOf(object, kListId) : nullptr;
+-        if (!object || (own_pad >= 0 && own_pad != g_pad)) continue;
++        if (!object) continue;
+         const void* data = list ? Read<const void*>(list, 0x78) : nullptr;
+         if (!list) {
+             target.rect = RectOf(object);
+@@ -453,6 +479,7 @@ struct Bar {
+     Rect track;
+     float thumb = 0.0f;  // how high what moves in it is
+     float middle = 0.0f; // and where
++    bool ours = false;   // it shows what is in sight (list_bar.h), the game's which row is marked
+ };
+ 
+ void* ObjectOf(const void* entity, u32 id) {
+@@ -469,42 +496,48 @@ const void* EntityIn(const void* object) {
+ }
+ 
+ // The bar of a scene's list with the pointer on it, or beside it: it is thin.
+-bool BarUnder(const u8* input, const Receivers& targets, Pointer p, Bar& bar) {
++bool BarOf(const u8* input, const Target& target, Bar& bar) {
+     static const char* const kBar = Symbol("UIScrollbar");
++    const void* entity = Read<const void*>(Read<const void*>(target.list, 8), 0);
++    const u32 id = Read<u32>(target.list, 0x298);
++    const void* drawn_by = id != *Game<const u32>(kNoObject) ? EntityIn(ObjectOf(entity, id)) : nullptr;
++    if (!drawn_by) {  // the scene's, moved by something else
++        EachObject(Read<const void*>(Read<const void*>(input, 8), 0), [&](void* object) {
++            const void* inside = drawn_by || Hidden(object) ? nullptr : EntityIn(object);
++            const void* root = inside ? RootOf(inside) : nullptr;
++            if (root && std::ranges::any_of(EntriesOf(root), [](const Entry& e) { return e.id == kBar; })) drawn_by = inside;
++        });
++    }
++    std::vector<Rect> drawn;
++    int left = 100;
++    AddDrawn(drawn, drawn_by, 2, left);
++    bar = {.target = target};
++    for (const Rect& r : drawn) bar.track.Add(r);
++    if (!bar.track.Any()) return false;
++    const float height = bar.track.bottom - bar.track.top;
++    if (const float middle = (bar.track.left + bar.track.right) * 0.5f; bar.track.right - bar.track.left > 40.0f) {
++        bar.track.left = middle - 10.0f, bar.track.right = middle + 10.0f;  // only how long it is was known
++    }
++    for (const Rect& r : drawn) {
++        const float h = r.bottom - r.top;
++        if (h > 4.0f && h < height * 0.6f && (bar.thumb == 0.0f || h > bar.thumb)) bar.thumb = h, bar.middle = r.MiddleY();
++    }
++    return true;
++}
++
++// The one with the pointer on it.
++bool BarUnder(const u8* input, const Receivers& targets, Pointer p, Bar& bar) {
+     const void* list = nullptr;
+     for (const Target& target : targets) {
+         if (!target.list || target.list == list || target.still) continue;
+         list = target.list;
+-        const void* entity = Read<const void*>(Read<const void*>(list, 8), 0);
+-        const u32 id = Read<u32>(list, 0x298);
+-        const void* drawn_by = id != *Game<const u32>(kNoObject) ? EntityIn(ObjectOf(entity, id)) : nullptr;
+-        if (!drawn_by) {  // the scene's, moved by something else
+-            EachObject(Read<const void*>(Read<const void*>(input, 8), 0), [&](void* object) {
+-                const void* inside = drawn_by || Hidden(object) ? nullptr : EntityIn(object);
+-                const void* root = inside ? RootOf(inside) : nullptr;
+-                if (root && std::ranges::any_of(EntriesOf(root), [](const Entry& e) { return e.id == kBar; })) drawn_by = inside;
+-            });
+-        }
+-        std::vector<Rect> drawn;
+-        int left = 100;
+-        AddDrawn(drawn, drawn_by, 2, left);
+-        bar = {.target = target};
+-        for (const Rect& r : drawn) bar.track.Add(r);
+-        if (!bar.track.Any()) continue;
+-        const float height = bar.track.bottom - bar.track.top;
+-        if (const float middle = (bar.track.left + bar.track.right) * 0.5f; bar.track.right - bar.track.left > 40.0f) {
+-            bar.track.left = middle - 10.0f, bar.track.right = middle + 10.0f;  // only how long it is was known
+-        }
+-        for (const Rect& r : drawn) {
+-            const float h = r.bottom - r.top;
+-            if (h > 4.0f && h < height * 0.6f && (bar.thumb == 0.0f || h > bar.thumb)) bar.thumb = h, bar.middle = r.MiddleY();
+-        }
++        if (!BarOf(input, target, bar)) continue;
+         if (g_clicked) {
+             Log("mouse: a bar: %.0f, %.0f to %.0f, %.0f, its part %.0f high at %.0f", bar.track.left, bar.track.top,
+                 bar.track.right, bar.track.bottom, bar.thumb, bar.middle);
+         }
+-        if (height > 100.0f && p.x >= bar.track.left - 16.0f && p.x <= bar.track.right + 16.0f && p.y >= bar.track.top - 8.0f &&
+-            p.y <= bar.track.bottom + 8.0f) {
++        if (bar.track.bottom - bar.track.top > 100.0f && p.x >= bar.track.left - 16.0f && p.x <= bar.track.right + 16.0f &&
++            p.y >= bar.track.top - 8.0f && p.y <= bar.track.bottom + 8.0f) {
+             return true;
+         }
+     }
+@@ -518,13 +551,19 @@ struct Drag {
+     u64 seen = 0;          // when its scene last looked
+ } g_drag;
+ 
+-// The row for where the bar is held now; the nearest one that can be marked.
++// Where the bar is held now, from 0 to 1.
++float DraggedPart() {
++    const Bar& bar = g_drag.bar;
++    const float room = bar.track.bottom - bar.track.top - bar.thumb;
++    return room > 0.0f ? std::clamp((g_pointer.y - g_drag.held_at - bar.track.top - bar.thumb * 0.5f) / room, 0.0f, 1.0f) : 0.0f;
++}
++
++// The row for that; the nearest one that can be marked.
+ s64 DraggedTo() {
+     const Bar& bar = g_drag.bar;
+     const s64 count = s64(Game<SYSV u64(const void*)>(kRowCount)(Read<const void*>(bar.target.list, 0x78)));
+-    const float room = bar.track.bottom - bar.track.top - bar.thumb;
+-    if (count <= 0 || room <= 0.0f) return -1;
+-    const float part = std::clamp((g_pointer.y - g_drag.held_at - bar.track.top - bar.thumb * 0.5f) / room, 0.0f, 1.0f);
++    if (count <= 0 || bar.track.bottom - bar.track.top <= bar.thumb) return -1;
++    const float part = DraggedPart();
+     const s64 row = std::lround(double(part) * double(count - 1));
+     const auto can = [&](s64 r) {
+         return r >= 0 && r < count && Game<SYSV bool(const void*, u64)>(kCanBeMarked)(Read<const void*>(bar.target.list, 0x78), u64(r));
+@@ -536,6 +575,26 @@ s64 DraggedTo() {
+     return -1;
+ }
+ 
++// One of ours (list_bar.h), with the pointer on it.
++bool OurBarUnder(const Receivers& targets, Pointer p, Bar& bar);
++
++// ---- An arrow of a row in our settings, held ----
++
++struct Arrow {
++    void* input = nullptr;  // none: no arrow is held
++    void* list = nullptr;
++    s64 row = -1;
++    int step = 0;
++    float x = 0.0f, y = 0.0f;  // where it was clicked: it ends when the pointer leaves it
++    u64 next = 0;              // when it is pressed again
++} g_arrow;
++constexpr u64 kArrowWaits = 400, kArrowRepeats = 60;  // ms
++
++int ArrowOf(const Target& target) {
++    const float width = target.rect.right - target.rect.left;
++    return target.list && width > 0.0f ? SettingsArrowAt(target.list, target.row, (g_pointer.x - target.rect.left) / width) : 0;
++}
++
+ // ---- Which scene has the pointer ----
+ 
+ struct Found {
+@@ -566,6 +625,29 @@ void LogClick(const u8* input, const Receivers& targets, const Target* target) {
+     }
+ }
+ 
++// The rows of a list that are in sight.
++struct Sight {
++    s64 first = 0, rows = 0, count = 0;
++    bool Has(s64 row) const { return row >= first && row < first + rows; }
++};
++Sight SightOf(const void* list) {
++    const auto* data = Read<const void*>(list, 0x78);
++    if (!data) return {};
++    return {.first = std::max(Read<s32>(list, 0x54), 0),
++            .rows = std::min(s64(Read<u64>(list, 0x30)), s64(Read<s32>(list, 0x230))),
++            .count = s64(Game<SYSV u64(const void*)>(kRowCount)(data))};
++}
++
++// One in sight: the list stays where it is.
++void FocusRow(void* list, s64 row, bool middle) {
++    s32& above = *reinterpret_cast<s32*>(static_cast<u8*>(list) + 0x278);
++    s32& below = *reinterpret_cast<s32*>(static_cast<u8*>(list) + 0x27C);
++    const s32 margins[2] = {above, below};
++    if (!middle && SightOf(list).Has(row)) above = below = 0;
++    Game<SYSV bool(void*, u64)>(kFocusRow)(list, u64(row));
++    above = margins[0], below = margins[1];
++}
++
+ // Marks it. Whether it was marked already.
+ bool Mark(u8* input, const Target& target, s32 pad) {
+     void* marked = Game<SYSV void*(void*, s32)>(kMarked)(input, input[0x178] ? pad : 0);
+@@ -577,7 +659,7 @@ bool Mark(u8* input, const Target& target, s32 pad) {
+         const s64 row = Game<SYSV s64(void*, bool)>(kFocusedRow)(target.list, true);
+         if (row != target.row) {
+             already = false;
+-            Game<SYSV bool(void*, u64)>(kFocusRow)(target.list, u64(target.row));
++            FocusRow(target.list, target.row, target.middle);
+         }
+     }
+     return already;
+@@ -603,8 +685,210 @@ struct Task {
+     Target target;
+     s32 pad = 0;
+     bool wanted = false, clicked = false;
++    int arrow = 0;  // of its row, clicked: which way
++    s64 first = -1;  // the wheel: the row the list is to begin with; the target is then under the pointer
++    s64 other = -1;  // and another that can be marked
+ };
+ 
++// The list is to begin with that row. What is marked then: what is at the marked one's place, or the nearest to it that
++// can be marked.
++void Scroll(Task& task, const Target& of, const Sight& sight, s64 first, s64 marked) {
++    const s64 at = std::clamp<s64>(marked - sight.first, 0, sight.rows - 1);
++    const auto* data = Read<const void*>(of.list, 0x78);
++    s64 rows[2] = {-1, -1};
++    for (s64 away = 0, found = 0; away < sight.rows && found < 2; ++away) {
++        for (const s64 slot : {at + away, at - away}) {
++            if (slot < 0 || slot >= sight.rows || found == 2 || (away == 0 && found == 1)) continue;
++            const s64 row = first + slot;
++            if (!Game<SYSV bool(const void*, u64)>(kCanBeMarked)(data, u64(row)) || SettingsRowOf(of.list, row) == SettingsRow::Header) continue;
++            rows[found++] = row;
++        }
++    }
++    task = {.target = of, .pad = g_pad, .wanted = true, .first = first, .other = rows[1]};
++    task.target.row = rows[0];
++    g_hover = g_pointer;
++    g_moved = false;
++}
++
++s64 FocusedRow(void* list) {
++    return Game<SYSV s64(void*, bool)>(kFocusedRow)(list, true);
++}
++
++// The wheel, in the scene that has it.
++void Wheel(const Receivers& targets, const Target* under, u64 now, Task& task) {
++    const Target* of = under && under->list ? under : nullptr;
++    for (const Target& t : targets) {
++        if (!of && t.list) of = &t;
++    }
++    if (!of || of->still || of->middle) {
++        if (g_notches != 0.0f) PressWheel(now);
++        g_rows = 0.0f;
++        return;
++    }
++    const Sight sight = SightOf(of->list);
++    if (sight.rows <= 1 || sight.count <= sight.rows) {  // all of it is in sight: nothing to move
++        g_notches = g_rows = 0.0f;
++        return;
++    }
++    constexpr float kRowsOfNotch = 2.0f, kMost = 20.0f;
++    constexpr u64 kRowTakes = 16;  // ms
++    g_rows = std::clamp(g_rows - std::exchange(g_notches, 0.0f) * kRowsOfNotch, -kMost, kMost);
++    if (std::abs(g_rows) < 1.0f || now < g_row_at || Read<s32>(of->list, 0xC0) != 0) return;
++    const s64 step = g_rows > 0.0f ? 1 : -1;
++    const s64 first = std::clamp<s64>(sight.first + step, 0, sight.count - sight.rows);
++    if (first == sight.first) {
++        g_rows = 0.0f;
++        return;
++    }
++    g_rows -= float(step);
++    g_row_at = now + kRowTakes;
++    g_active_until = now + 400;
++    Scroll(task, *of, sight, first, under == of ? of->row : FocusedRow(of->list));
++}
++
++// ---- The bars of ours ----
++
++struct OurBar {
++    void* list = nullptr;
++    const void* data = nullptr;
++    bool has_own = false;  // the game's: none of ours
++    bool placed = false;
++    ListBar bar;
++    u64 looked = 0;  // when has_own was found out
++    u64 seen = 0;
++    Pointer at;      // the middle of its first place, since when, and whether it stood still then
++    u64 since = 0;
++    bool still = false;
++};
++std::vector<OurBar> g_bars;
++
++// The scenes in the order they are gone through: the last with something to mark on the screen is in front.
++struct {
++    std::vector<std::pair<void*, bool>> scenes;
++    void* front = nullptr;
++    struct Known {
++        void* input;
++        bool any;
++        u64 looked;
++    };
++    std::vector<Known> known;
++
++    bool Any(u8* input, u64 now) {  // ten times a second: it goes through all that is drawn
++        auto it = std::ranges::find(known, static_cast<void*>(input), &Known::input);
++        if (it == known.end()) it = known.insert(known.end(), {input, false, 0});
++        if (now - it->looked >= 100) it->any = !TargetsOf(input, true).empty(), it->looked = now;
++        return it->any;
++    }
++} g_order;
++
++// Beside its rows, from the places of two of them, once they stand still: a menu comes in from the side, and the bar
++// only when it is there. The view is made.
++void PlaceBar(OurBar& bar, const Sight& sight, u64 now) {
++    u8* const end = static_cast<u8*>(bar.list) + 0x20;
++    Pointer at[2] = {};
++    s64 rows[2] = {-1, -1};  // the first and the last in sight
++    std::vector<const void*> roots;
++    int left = 64;
++    for (u8* node = Read<u8*>(end, 0); node && node != end && left-- > 0; node = Read<u8*>(node, 0)) {
++        const s64 row = Read<s32>(node, -8);
++        void* root = RootOf(Read<const void*>(node, -16));
++        const u8* trans = root && sight.Has(row) && !Hidden(root) ? ComponentOf(root, kTransId) : nullptr;
++        if (!trans) continue;
++        float place[3];
++        std::memcpy(place, trans + 0x74, 12);
++        const Pointer p = OnScreen(place);
++        if (rows[0] < 0 || row < rows[0]) rows[0] = row, at[0] = p;
++        if (row > rows[1]) rows[1] = row, at[1] = p;
++        roots.push_back(root);
++    }
++    if (rows[1] <= rows[0]) return;
++    const float apart = (at[1].y - at[0].y) / float(rows[1] - rows[0]);
++    const Pointer first{at[0].x, at[0].y - float(rows[0] - sight.first) * apart};
++    // The end of its way in is slow: less than this far in this time is still.
++    constexpr float kStill = 0.5f, kAway = 4.0f;
++    constexpr u64 kStands = 80;  // ms
++    const float moved = std::max(std::abs(first.x - bar.at.x), std::abs(first.y - bar.at.y));
++    if (moved > (bar.still ? kAway : kStill)) {
++        bar.at = first;
++        bar.since = now;
++        bar.still = bar.placed = false;
++        return;
++    }
++    if (bar.still || now - bar.since < kStands) return;
++    bar.still = true;
++    float right = -1e9f;
++    for (const void* root : roots) right = std::max(right, RectOf(root).right);
++    bar.bar.left = right + 13.0f;
++    bar.bar.top = first.y - 0.5f * apart;
++    bar.bar.bottom = bar.bar.top + float(sight.rows) * apart;
++    // Rows below each other, and all of it on the screen.
++    bar.placed = apart > 12.0f && std::abs(at[1].x - at[0].x) < 40.0f && bar.bar.left > 0.0f &&
++                 bar.bar.left < kWidth - 20.0f && bar.bar.top > -10.0f && bar.bar.bottom < kHeight + 10.0f;
++}
++
++// Each frame, for each scene, with or without the mouse.
++void ShowBars(u8* input) {
++    const u64 now = GetTickCount64();
++    auto& scenes = g_order.scenes;
++    if (std::ranges::any_of(scenes, [&](const auto& s) { return s.first == input; })) {
++        const auto front = std::find_if(scenes.rbegin(), scenes.rend(), [](const auto& s) { return s.second; });
++        g_order.front = front != scenes.rend() ? front->first : nullptr;
++        scenes.clear();
++        std::erase_if(g_bars, [now](const OurBar& b) { return now - b.seen > 300; });
++        std::erase_if(g_order.known, [now](const auto& k) { return now - k.looked > 1000; });
++    }
++    const bool any = g_order.Any(input, now);
++    scenes.emplace_back(input, any);
++    if (!any || g_order.front != input) return;
++    bool viewed = false;
++    const u64 first = Read<u64>(input, 0x50), last = Read<u64>(input, 0x58);
++    for (u64 at = first; at + 16 <= last && at - first < 16 * 256; at += 16) {
++        u8* receiver = Read<u8*>(reinterpret_cast<const void*>(at), 0);
++        if (!receiver) continue;
++        if (!CanMark(input, receiver, true)) continue;
++        const void* object = Read<const void*>(receiver, 8);
++        u8* list = object ? ComponentOf(object, kListId) : nullptr;
++        if (!list || Read<u8>(list, 0x18) != 0 || Read<u8>(list, 0x2A8) != 0) continue;
++        const Sight sight = SightOf(list);
++        if (sight.rows <= 1 || sight.count <= sight.rows) continue;
++        if (!viewed) {
++            const void* entity = Read<const void*>(Read<const void*>(input, 8), 0);
++            void* scene = ComponentOf(RootOf(entity), kSceneId);
++            void* camera = scene ? Game<SYSV void*(void*, s32)>(kCameraOf)(scene, 0) : nullptr;
++            if (!camera) return;
++            const float size[2] = {kWidth, kHeight};
++            Game<SYSV void*(void*, void*, const float*)>(kMakeView)(g_view, camera, size);
++            viewed = true;
++        }
++        const auto it = std::ranges::find(g_bars, static_cast<void*>(list), &OurBar::list);
++        OurBar& bar = it != g_bars.end() ? *it : g_bars.emplace_back(OurBar{.list = list});
++        const void* data = Read<const void*>(list, 0x78);
++        if (bar.data != data || now - bar.seen > 100) bar = {.list = list, .data = data};  // it comes anew
++        bar.seen = now;
++        if (now - bar.looked > 250 || !bar.still) {
++            Bar own;
++            bar.has_own = !IsSettingsList(list) && BarOf(input, {.receiver = receiver, .list = list}, own);
++            bar.looked = now;
++        }
++        if (bar.has_own) continue;
++        // While it slides its rows are between two places: the bar stays.
++        if (Read<s32>(list, 0xC0) == 0) PlaceBar(bar, sight, now);
++        if (bar.placed && bar.bar.Show(sight.first, sight.rows, sight.count)) ShowListBar(list, bar.bar);
++    }
++}
++
++bool OurBarUnder(const Receivers& targets, Pointer p, Bar& bar) {
++    for (const OurBar& ours : g_bars) {
++        if (ours.has_own || !ours.placed || GetTickCount64() - ours.seen > 100 || !ours.bar.Has(p.x, p.y)) continue;
++        const auto it = std::ranges::find_if(targets, [&](const Target& t) { return t.list == ours.list && !t.still; });
++        if (it == targets.end()) continue;
++        bar = {.target = *it, .thumb = ours.bar.height, .middle = ours.bar.middle, .ours = true};
++        bar.track = {ours.bar.left, ours.bar.top, ours.bar.left + ListBar::kWidth, ours.bar.bottom};
++        return true;
++    }
++    return false;
++}
++
+ void Look(u8* input, Task& task) {
+     const u64 now = GetTickCount64();
+     // A scene again: the next frame.
+@@ -618,7 +902,12 @@ void Look(u8* input, Task& task) {
+         if (g_drag.input != input) return;
+         g_drag.seen = now;
+         const bool there = std::ranges::any_of(targets, [](const Target& t) { return t.list == g_drag.bar.target.list; });
+-        const s64 row = there ? DraggedTo() : -1;
++        if (there && g_drag.bar.ours) {
++            const Sight sight = SightOf(g_drag.bar.target.list);
++            const s64 first = std::lround(double(DraggedPart()) * double(std::max<s64>(sight.count - sight.rows, 0)));
++            if (first != sight.first) Scroll(task, g_drag.bar.target, sight, first, FocusedRow(g_drag.bar.target.list));
++        }
++        const s64 row = there && !g_drag.bar.ours ? DraggedTo() : -1;
+         if (row >= 0 && row != Game<SYSV s64(void*, bool)>(kFocusedRow)(g_drag.bar.target.list, true)) {
+             task = {.target = g_drag.bar.target, .pad = g_pad, .wanted = true};
+             task.target.row = row;
+@@ -632,10 +921,21 @@ void Look(u8* input, Task& task) {
+     }
+     const Target* target = Under(targets, g_pointer);
+     Bar bar;
+-    const bool on_bar = g_clicked && !target && BarUnder(input, targets, g_pointer, bar);
++    const bool on_bar = g_clicked && (OurBarUnder(targets, g_pointer, bar) || (!target && BarUnder(input, targets, g_pointer, bar)));
+     if (g_frame.scenes.empty()) g_frame.began = now;
+     g_frame.scenes.push_back({input, targets.size(), target || on_bar});
+ 
++    if ((g_notches != 0.0f || g_rows != 0.0f) && !g_clicked && now - g_last_frame.began <= 250) {
++        const auto& scenes = g_last_frame.scenes;
++        const auto front = std::find_if(scenes.rbegin(), scenes.rend(), [](const Found& f) { return f.targets > 0; });
++        if (front == scenes.rend()) {
++            if (g_notches != 0.0f) PressWheel(now);
++            g_rows = 0.0f;
++        } else if (front->input == input) {
++            Wheel(targets, target, now, task);
++            if (task.wanted) return;
++        }
++    }
+     if ((!target && !on_bar) || now - g_last_frame.began > 250) return;
+     const auto top = std::find_if(g_last_frame.scenes.rbegin(), g_last_frame.scenes.rend(), [](const Found& f) { return f.under; });
+     if (top == g_last_frame.scenes.rend() || top->input != input) return;
+@@ -649,11 +949,14 @@ void Look(u8* input, Task& task) {
+             return;
+         }
+         LogClick(input, targets, target);
+-        task = {.target = *target, .pad = g_pad, .wanted = true, .clicked = true};
++        task = {.target = *target, .pad = g_pad, .wanted = true, .clicked = true, .arrow = ArrowOf(*target)};
++        if (task.arrow) {
++            g_arrow = {input, target->list, target->row, task.arrow, g_pointer.x, g_pointer.y, now + kArrowWaits};
++        }
+         g_clicked = 0;
+         g_hover = g_pointer;
+         g_moved = false;
+-    } else if (g_moved) {
++    } else if (g_moved && !g_arrow.input) {
+         g_hover = g_pointer;
+         g_moved = false;
+         const bool sliding = target->list && Read<s32>(target->list, 0xC0) != 0;
+@@ -672,9 +975,26 @@ template <size_t N>
+ SYSV void Poll(u8* input) {
+     g_game_polls[N](input);
+     Task task;
++    Arrow again;
+     {
+         std::lock_guard lock(g_mutex);
+-        if (g_broken || (GetTickCount64() > g_active_until && !g_drag.input)) return;
++        if (g_broken) return;
++        if (g_arrow.input == input) {
++            constexpr float kLeaves = 25.0f;
++            const u64 now = GetTickCount64();
++            const bool there = std::abs(g_pointer.x - g_arrow.x) < kLeaves && std::abs(g_pointer.y - g_arrow.y) < kLeaves;
++            if (!g_held || !there) {
++                g_arrow = {};
++            } else if (now >= g_arrow.next) {
++                g_arrow.next = now + kArrowRepeats;
++                again = g_arrow;
++            }
++        }
++        ShowBars(input);
++        if (!again.input && GetTickCount64() > g_active_until && !g_drag.input) {
++            g_notches = g_rows = 0.0f;
++            return;
++        }
+         static int wrong = 0;
+         g_wrong = false;
+         Look(input, task);
+@@ -687,7 +1007,26 @@ SYSV void Poll(u8* input) {
+             return;
+         }
+     }
++    if (again.input && !task.clicked) ClickSettingsArrow(again.list, again.row, again.step);
+     if (!task.wanted) return;
++    if (task.first >= 0) {
++        void* const list = task.target.list;
++        *reinterpret_cast<s32*>(static_cast<u8*>(list) + 0x54) = s32(task.first);
++        Game<SYSV void(void*)>(kShowRows)(list);
++        if (task.target.row < 0) return;
++        // The marked place has another row now, and what is shown for the marked row elsewhere is only told of one
++        // that is marked anew.
++        if (task.other >= 0 && !IsSettingsList(list) &&
++            Game<SYSV s64(void*, bool)>(kFocusedRow)(list, true) == task.target.row) {
++            FocusRow(list, task.other, false);
++        }
++        FocusRow(list, task.target.row, false);
++        return;
++    }
++    if (task.arrow) {
++        ClickSettingsArrow(task.target.list, task.target.row, task.arrow);
++        return;
++    }
+     const bool already = Mark(input, task.target, task.pad);
+     if (!task.clicked || (!already && task.target.middle)) return;
+     std::lock_guard lock(g_mutex);
+@@ -709,6 +1048,7 @@ u32 MouseButtons() {
+     if (!menus) {
+         g_presses.clear();
+         g_clicked = 0;
++        g_notches = g_rows = 0.0f;
+         return 0;
+     }
+     // Nothing to mark anywhere ("press green to go on"): a click is green. Beside all there is, it is nothing.
+@@ -760,6 +1100,7 @@ void PatchMouseMenus(int player) {
+         g_game_polls[i] = reinterpret_cast<PollFunction*>(*slot);
+         *slot = reinterpret_cast<u64>(ours[i]);
+     }
++    AddListBars();
+     SDL_AddEventWatch(&OnEvent, nullptr);
+     Log("mouse: in the menus, for player %d", player);
+ }
+diff --git a/src/rb4native/host/online_show.cpp b/src/rb4native/host/online_show.cpp
+index a363c121..1f487662 100644
+--- a/src/rb4native/host/online_show.cpp
++++ b/src/rb4native/host/online_show.cpp
+@@ -352,8 +352,8 @@ std::string OnlineShowName() {
+     return kLengths[g_length] ? std::to_string(kLengths[g_length]) + " Songs" : "Off";
+ }
+ 
+-void NextOnlineShow() {
+-    g_length = (g_length + 1) % std::size(kLengths);
++void NextOnlineShow(int step) {
++    g_length = step ? (g_length + std::size(kLengths) + size_t(s64(step))) % std::size(kLengths) : 0;
+     Log("online show: %s", OnlineShowName().c_str());
+ }
+ 
+diff --git a/src/rb4native/host/online_show.h b/src/rb4native/host/online_show.h
+index 35fd6a1b..68200222 100644
+--- a/src/rb4native/host/online_show.h
++++ b/src/rb4native/host/online_show.h
+@@ -11,6 +11,6 @@ namespace rb4 {
+ 
+ /// How many songs the shows have that this player leads, for the Start menu: "Off" or "5 Songs".
+ std::string OnlineShowName();
+-void NextOnlineShow();
++void NextOnlineShow(int step = 1);  // -1: the one before, 0: off
+ 
+ } // namespace rb4
+diff --git a/src/rb4native/host/play_options.cpp b/src/rb4native/host/play_options.cpp
+index fe7bfbd2..7de7582d 100644
+--- a/src/rb4native/host/play_options.cpp
++++ b/src/rb4native/host/play_options.cpp
+@@ -147,6 +147,10 @@ bool IsOn(PlayOption option) {
+     return (Switches() & Bit(option)) != 0;
+ }
+ 
++bool IsOnAtFirst(PlayOption option) {
++    return (kDefaults & Bit(option)) != 0;
++}
++
+ std::atomic<int> g_band_two_guitars{-1};
+ 
+ bool TwoGuitars() {
+diff --git a/src/rb4native/host/play_options.h b/src/rb4native/host/play_options.h
+index faeabd1c..a9cd4f77 100644
+--- a/src/rb4native/host/play_options.h
++++ b/src/rb4native/host/play_options.h
+@@ -33,6 +33,7 @@ enum class PlayOption : u32 {
+ };
+ 
+ bool IsOn(PlayOption option);
++bool IsOnAtFirst(PlayOption option);  // before the player changes it
+ /// Two Guitars, as the notes are made: online the band's (one player's switch is everybody's), else this PC's.
+ bool TwoGuitars();
+ void SetBandTwoGuitars(int on); // -1: no band, or a server that does not say
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index 3b53c226..d4e9fbd0 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -14,20 +14,24 @@
+ //                     Up and down go past the headers, and stay where they are at either end, where the list
+ //                     would bounce. A press ends the list's slide from the one before: the game adds the two up,
+ //                     and presses that come faster than a slide would put the list rows away from its place.
+-//   19780d8           its _Poll: the cursor begins on the first row that is not a header.
++//   19780d8           its _Poll: the cursor begins on the first row that is not a header, and rows the Start menu
++//                     changed are shown again.
+ //   bc4c9a            whether a page has the menu's stage behind it (META_BACKGROUND_LAYOUTS): ours do too.
+ //
+-// The rows of "Graphics" that need no restart are in the Start menu too, while a song is played (PauseRows), and those of
+-// "Sound".
++// All that the Start menu's own page has (start_menu.cpp) is here too, by the same functions, and the rows of "Graphics"
++// that need no restart are in the Start menu, while a song is played (PauseRows), with the instruments' volumes. The Start
++// menu can be opened over a page: what was changed in it is shown when it closes (Poll).
+ //
+ // None of the game's own settings are touched: its checkboxes and sliders that write into its save are not on the
+-// pages. Ours are kept in rb4_options.toml, as the launcher's, which reads them from it when the game ends.
++// pages. Those of "Graphics" are kept in rb4_options.toml, as the launcher's, which reads them from it when the game ends;
++// the others where the Start menu keeps them.
+ 
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <deque>
+ #include <functional>
+ #include <map>
+ #include <string>
+@@ -35,10 +39,13 @@
+ 
+ #include "rb4/launcher_mode.h"
+ #include "rb4native/host/instrument_volumes.h"
++#include "rb4native/host/online_show.h"
+ #include "rb4native/host/options.h"
++#include "rb4native/host/play_options.h"
+ #include "rb4native/host/redirect.h"
+ #include "rb4native/host/settings_page.h"
+ #include "rb4native/host/stage.h"
++#include "rb4native/host/start_menu.h"
+ #include "rb4native/host/sysv.h"
+ #include "rb4native/host/visuals.h"
+ 
+@@ -72,6 +79,7 @@ constexpr u64 kGoto = 0xBB5D40;        // RBMetaState's: layout, whether to say
+ constexpr u64 kMetaState = 0x1AFF588;  // +0x18 the layout shown, +0x1c the one being gone to
+ constexpr u64 kListClass = 0x1AC9038;  // UIListCom's id
+ constexpr u64 kTransClass = 0x19E46E8; // Trans's: +0x30 where it is, +0x50 its size and turn
++constexpr u64 kDrawNodeClass = 0x1AB05D8;  // DrawNode's: +0x2c its flags, 1: hidden
+ constexpr u64 kLocale = 0x19FDE08;     // the number of tokens, them in the order of their addresses, their texts
+ constexpr u64 kPlaySound = 0x7C70, kSounds = 0x19C5638;
+ 
+@@ -136,6 +144,8 @@ struct Row {
+     // The same for one with values: which it is, and another.
+     std::function<size_t()> chosen = nullptr;
+     std::function<void(size_t)> choose = nullptr;
++    // Whether there is another one that way, when it does not begin again after the last.
++    std::function<bool(int)> more = nullptr;
+ };
+ 
+ struct Category {
+@@ -177,12 +187,166 @@ Row VolumeRow(const char* label, const char* key, Instrument instrument) {
+             .choose = [instrument](size_t value) { SetVolumeOf(instrument, u32(value * 10)); }};
+ }
+ 
++// A switch of the Start menu's (play_options.h).
++Row OptionRow(const char* label, PlayOption option) {
++    return {Row::Toggle, label, .values = kOffOn, .standard = IsOnAtFirst(option) ? "on" : "off",
++            .chosen = [option] { return size_t(IsOn(option)); },
++            .choose = [option](size_t) { Switch(option); }};
++}
++
++// Numbers from `least` on, `step` apart. Their words last as long as the game.
++std::vector<Value> Numbers(int least, int most, int step, const std::function<std::string(int)>& shown) {
++    static std::deque<std::string> words;
++    std::vector<Value> values;
++    for (int number = least; number <= most; number += step) {
++        const char* const stored = words.emplace_back(std::to_string(number)).c_str();
++        values.push_back({stored, words.emplace_back(shown(number)).c_str()});
++    }
++    return values;
++}
++
++// One of them: `get` and `set` the number itself. A number between two is shown as the one below.
++Row NumberRow(const char* label, std::vector<Value> values, const char* standard, int least, int step,
++              std::function<int()> get, std::function<void(int)> set) {
++    const int last = int(values.size()) - 1;
++    return {Row::Slider, label, .values = std::move(values), .standard = standard,
++            .chosen = [=] { return size_t(std::clamp((get() - least) / step, 0, last)); },
++            .choose = [=](size_t value) { set(least + int(value) * step); }};
++}
++
++// One whose names and order are elsewhere: `change` goes to the next (1), the one before (-1) or the first one (0).
++Row NamedRow(const char* label, std::function<std::string()> now, std::function<void(int)> change) {
++    return {Row::Choice, label, .now = std::move(now), .change = [change = std::move(change)](int step) {
++                change(step);
++                SaveVisuals();
++            }};
++}
++Row StageRow(StageChoice choice) {
++    Row row = NamedRow(NameOf(choice), [choice] { return ChosenName(choice); }, [choice](int step) { Choose(choice, step); });
++    row.more = [choice](int step) { return CanChoose(choice, step); };
++    return row;
++}
++
++// A piece of the HUD: whether it is shown, where and how large, as on its page of the Start menu.
++void AddPiece(std::vector<Row>& rows, HudPiece piece) {
++    constexpr int kStep = 10, kSizeStep = 5;
++    const auto plain = [](int number) { return std::to_string(number); };
++    const auto number = [piece](s32 HudPlace::*part) { return [=] { return int(PlaceOf(piece).*part); }; };
++    const auto place = [piece](s32 HudPlace::*part) {
++        return [=](int to) {
++            HudPlace now = PlaceOf(piece);
++            now.*part = to;
++            Place(piece, now);
++        };
++    };
++    rows.push_back({Row::Header, NameOf(piece)});
++    rows.push_back({Row::Toggle, "Shown", .values = kOffOn, .standard = "on",
++                    .chosen = [piece] { return size_t(PlaceOf(piece).shown); },
++                    .choose = [piece](size_t value) {
++                        HudPlace now = PlaceOf(piece);
++                        now.shown = value != 0;
++                        Place(piece, now);
++                    }});
++    rows.push_back(NumberRow("Left / Right", Numbers(-1900, 1900, kStep, plain), "0", -1900, kStep, number(&HudPlace::x),
++                             place(&HudPlace::x)));
++    rows.push_back(NumberRow("Up / Down", Numbers(-1080, 1080, kStep, plain), "0", -1080, kStep, number(&HudPlace::y),
++                             place(&HudPlace::y)));
++    rows.push_back(NumberRow("Size", Numbers(25, 250, kSizeStep, [](int percent) { return std::to_string(percent) + "%"; }),
++                             "100", 25, kSizeStep, number(&HudPlace::percent), place(&HudPlace::percent)));
++}
++
++Category Gameplay() {
++    constexpr int kSpeedStep = 5;
++    std::vector<Value> parts;
++    for (size_t i = 0; i < kAutoplayParts; ++i) parts.push_back({AutoplayPartName(i), AutoplayPartName(i)});
++    const auto speed = [](int percent) { return std::to_string(percent) + (percent < 100 ? "% (no scores)" : "%"); };
++    return {"Gameplay",
++            {
++                {Row::Header, "Until the Game Closes"},
++                NumberRow("Song Speed", Numbers(kSlowestSong, kFastestSong, kSpeedStep, speed), "100", kSlowestSong,
++                          kSpeedStep, SongSpeedPercent, SetSongSpeedPercent),
++                {Row::Choice, "Autoplay", .values = parts, .standard = AutoplayPartName(0), .chosen = AutoplayFor,
++                 .choose = SetAutoplayFor},
++                {Row::Choice, "Online Show", .now = OnlineShowName, .change = NextOnlineShow},
++                {Row::Header, "Playing"},
++                OptionRow("Overdrive Gain", PlayOption::OverdriveGain),
++                OptionRow("Overdrive in Practice", PlayOption::PracticeOverdrive),
++                OptionRow("Same Track Speed", PlayOption::SameTrackSpeed),
++                OptionRow("Start on Expert", PlayOption::StartOnExpert),
++                OptionRow("Precision Mode", PlayOption::PrecisionMode),
++                OptionRow("Rockudrama Disc Songs", PlayOption::RockudramaDiscSongs),
++                {Row::Header, "Without Scores"},
++                OptionRow("Two Guitars", PlayOption::TwoGuitars),
++                OptionRow("Drunk Mode", PlayOption::DrunkMode),
++                {Row::Reset, "Reset to Default"},
++            }};
++}
++
++Category Hud() {
++    std::vector<Row> rows = {OptionRow("HUD", PlayOption::ShowHud),
++                             NamedRow("Lyrics Color", [] { return std::string(LyricsColorName()); }, NextLyricsColor)};
++    for (u32 i = 0; i < u32(HudPiece::Count); ++i) AddPiece(rows, HudPiece(i));
++    rows.push_back({Row::Reset, "Reset to Default"});
++    return {"HUD", std::move(rows), [] { SaveVisuals(); }};
++}
++
++Category Track() {
++    std::vector<Row> rows = {OptionRow("Hit Effects", PlayOption::HitEffects),
++                             OptionRow("Track Shine", PlayOption::TrackShine),
++                             OptionRow("Full Combo Marker", PlayOption::FullComboMarker),
++                             OptionRow("Solo Callouts", PlayOption::SoloCallouts),
++                             OptionRow("Streak Pattern", PlayOption::StreakPattern),
++                             NamedRow("Highway", HighwayName, NextHighway),
++                             {Row::Header, "Note Colors"}};
++    for (u32 lane = 0; lane < kNoteLanes; ++lane) {
++        rows.push_back(NamedRow(NoteLaneName(lane), [lane] { return std::string(NoteColorName(lane)); },
++                                [lane](int step) { NextNoteColor(lane, step); }));
++    }
++    rows.push_back({Row::Reset, "Reset to Default"});
++    return {"Track", std::move(rows)};
++}
++
++Category StageAndMenus() {
++    return {"Stage and Menus",
++            {
++                {Row::Header, "Stage"},
++                StageRow(StageChoice::Venue),
++                StageRow(StageChoice::Filter),
++                OptionRow("Black Background", PlayOption::BlackBackground),
++                {Row::Toggle, "Performance Mode", .values = kOffOn, .standard = "off",
++                 .chosen = [] { return size_t(PerformanceModeChosen()); },
++                 .choose = [](size_t) { SwitchPerformanceMode(); }},
++                {Row::Header, "Menus"},
++                StageRow(StageChoice::MenuTheme),
++                NamedRow("Menu Logo", MenuLogoName, NextMenuLogo),
++                {Row::Reset, "Reset to Default"},
++            }};
++}
++
+ // The parts of the ray tracing, once it runs.
+ const auto kRays = [] { return Rb4::LauncherPicture().ray_tracing; };
+ 
+ const std::vector<Category>& Categories() {
+     static const std::vector<Category> categories = [] {
+         std::vector<Category> all;
++        all.push_back(Gameplay());
++        all.push_back({"Sound",
++                       {
++                           OptionRow("Mute on Miss", PlayOption::MuteOnMiss),
++                           OptionRow("Overstrum Sound", PlayOption::OverstrumSound),
++                           OptionRow("Whammy Bend", PlayOption::WhammyBend),
++                           OptionRow("Menu Crowd", PlayOption::MenuCrowd),
++                           {Row::Header, "Instruments in a Song"},
++                           VolumeRow("Guitar", "volume_guitar", Instrument::Guitar),
++                           VolumeRow("Bass", "volume_bass", Instrument::Bass),
++                           VolumeRow("Drums", "volume_drums", Instrument::Drums),
++                           VolumeRow("Vocals", "volume_vocals", Instrument::Vocals),
++                           {Row::Reset, "Reset to Default"},
++                       },
++                       [] { SaveVisuals(); }});
++        all.push_back(Hud());
++        all.push_back(Track());
++        all.push_back(StageAndMenus());
+         all.push_back(
+             {"Graphics",
+              {
+@@ -206,16 +370,7 @@ const std::vector<Category>& Categories() {
+                   {{"game", "Default"}, {"sharper", "Sharper"}, {"sharpest", "Sharpest"}}, "game"},
+                  {Row::Choice, "Filtering", "rb4_texture_filtering",
+                   {{"game", "Default"}, {"trilinear", "Trilinear"}}, "game"},
+-                 {Row::Choice, "Venue FPS", .now = [] { return ChosenName(StageChoice::VenueFps); },
+-                  .change =
+-                      [](int step) {
+-                          if (step) {
+-                              Choose(StageChoice::VenueFps, step);
+-                          } else {
+-                              while (ChosenName(StageChoice::VenueFps) != "Default") Choose(StageChoice::VenueFps, 1);
+-                          }
+-                          SaveVisuals();
+-                      }},
++                 StageRow(StageChoice::VenueFps),
+                  {Row::Header, "Ray Tracing (RTX)"},
+                  {Row::Toggle, "Ray Tracing (Restart)", "rb4_ray_tracing", kOffOn, "off", true},
+                  {Row::Toggle, "RT Shadows", "rb4_rt_shadows", kOffOn, "on", .enabled = kRays},
+@@ -233,16 +388,6 @@ const std::vector<Category>& Categories() {
+                  {Row::Reset, "Reset to Default"},
+              },
+              [] { Rb4::ReloadLauncherPicture(); }});
+-        all.push_back({"Sound",
+-                       {
+-                           {Row::Header, "Instruments in a Song"},
+-                           VolumeRow("Guitar", "volume_guitar", Instrument::Guitar),
+-                           VolumeRow("Bass", "volume_bass", Instrument::Bass),
+-                           VolumeRow("Drums", "volume_drums", Instrument::Drums),
+-                           VolumeRow("Vocals", "volume_vocals", Instrument::Vocals),
+-                           {Row::Reset, "Reset to Default"},
+-                       },
+-                       [] { SaveVisuals(); }});
+         return all;
+     }();
+     return categories;
+@@ -332,9 +477,22 @@ size_t Rows() {
+     return g_page.layout == kCategories ? Categories().size() : Categories()[g_category].rows.size();
+ }
+ 
++// What the rows say, to know when something else changed it.
++std::string g_said;
++std::string Said() {
++    std::string all;
++    if (g_page.layout != kCategory) return all;
++    for (const Row& row : Categories()[g_category].rows) {
++        all += row.now ? row.now() : row.values.empty() ? "" : row.values[Chosen(row)].shown;
++        all += Enabled(row) ? '\n' : '\r';
++    }
++    return all;
++}
++
+ // Again, after one was changed: another may be shown differently for it.
+ void ShowAll() {
+     for (size_t i = 0; i < Rows(); ++i) Show(i);
++    g_said = Said();
+ }
+ 
+ void Sound(const char* event) {
+@@ -368,6 +526,14 @@ void Change(const Row& row, int step, bool around) {
+     Set(row, size_t(around ? (next + count) % count : std::clamp<s64>(next, 0, count - 1)));
+ }
+ 
++// Whether a row has another value that way: a slider ends, a choice begins again.
++bool HasMore(const Row& row, int step) {
++    if (row.more) return row.more(step);
++    if (row.kind != Row::Slider) return true;
++    const s64 next = s64(Chosen(row)) + step;
++    return next >= 0 && next < s64(row.values.size());
++}
++
+ // The second page's title, a token among the game's texts: its text is the category's name.
+ char g_title[64] = "";
+ void AddTitle() {
+@@ -493,6 +659,42 @@ void* ListOf(void* provider) {  // the UIListCom beside it, among its object's c
+     return nullptr;
+ }
+ 
++// The arrows of a row (left_arrow and right_arrow of ui/overshell/list_item.entity, by their numbers there): only where
++// there is something that way. The game shows and hides both at once, by what they are in; a row's entity is another
++// row's when the list moves, so each of them is looked at.
++void ShowArrows() {
++    constexpr u32 kLeftArrow = 0x16, kRightArrow = 0x17;
++    struct Entry {
++        u8* component;
++        const char* id;
++        u64 unk_10;
++    };
++    const char* const draw_node = *Game<const char*>(kDrawNodeClass);
++    u8* const end = static_cast<u8*>(g_page.list) + 0x20;
++    int left = 64;
++    for (u8* item = *reinterpret_cast<u8**>(end); item && item != end && left-- > 0; item = *reinterpret_cast<u8**>(item)) {
++        const s32 number = *reinterpret_cast<const s32*>(item - 8);
++        const u8* entity = *reinterpret_cast<u8* const*>(item - 0x10);
++        const u8* layer = entity ? *reinterpret_cast<u8* const*>(entity + 0xB0) : nullptr;
++        if (!layer || number < 0 || size_t(number) >= Rows()) continue;
++        u8* const* objects = *reinterpret_cast<u8* const* const*>(layer + 8);
++        if (!objects || *reinterpret_cast<const u32*>(layer + 0x10) <= kRightArrow) continue;
++        for (const u32 arrow : {kLeftArrow, kRightArrow}) {
++            const u8* object = objects[arrow];
++            if (!object) continue;
++            const bool shown = g_page.layout != kCategory ||
++                               HasMore(Categories()[g_category].rows[size_t(number)], arrow == kLeftArrow ? -1 : 1);
++            const auto* entries = *reinterpret_cast<const Entry* const*>(object + 0x38);
++            const u32 count = *reinterpret_cast<const u32*>(object + 0x40);
++            for (u32 i = 0; i < count; ++i) {
++                if (entries[i].id != draw_node) continue;
++                u32& flags = *reinterpret_cast<u32*>(entries[i].component + 0x2C);
++                flags = shown ? flags & ~1u : flags | 1u;
++            }
++        }
++    }
++}
++
+ SYSV void Enter(void* provider) {
+     const s32 layout = Layout();
+     if (!Ours(layout)) {
+@@ -629,7 +831,7 @@ SYSV Node* ButtonDown(Node* result, void* input, void* message) {
+             Change(row, button == kRight || button == kUp ? 1 : -1, false);
+         }
+     } else if (sideways && row.kind != Row::Header && row.kind != Row::Reset) {
+-        Change(row, button == kRight ? 1 : -1, false);
++        Change(row, button == kRight ? 1 : -1, row.kind != Row::Slider);
+     } else {
+         return pass();
+     }
+@@ -641,6 +843,9 @@ SYSV Node* ButtonDown(Node* result, void* input, void* message) {
+ SYSV void Poll(void* input) {
+     Game<SYSV void(void*)>(kPoll)(input);
+     if (!OnPage(input)) return;
++    static u32 polls = 0;
++    if (++polls % 32 == 0 && Said() != g_said) ShowAll();
++    ShowArrows();
+     const s64 at = Focused();
+     if (at < 0 || !IsHeader(at)) return;
+     if (const s64 next = NextRow(at, 1); next >= 0) Focus(next);
+@@ -729,6 +934,29 @@ SettingsRow SettingsRowOf(const void* list, s64 row) {
+     return g_sliding ? SettingsRow::Still : IsHeader(row) ? SettingsRow::Header : SettingsRow::None;
+ }
+ 
++int SettingsArrowAt(const void* list, s64 row, float across) {
++    if (!list || list != g_page.list || Layout() != kCategory || g_page.layout != kCategory || row < 0 || row >= s64(Rows())) return 0;
++    const Row& of = Categories()[g_category].rows[size_t(row)];
++    if ((of.kind != Row::Choice && of.kind != Row::Slider) || !Enabled(of)) return 0;
++    constexpr float kLeft = 0.2f, kRight = 0.84f;  // they are at 0.12 and 0.92
++    return across < kLeft ? -1 : across > kRight ? 1 : 0;
++}
++
++void ClickSettingsArrow(const void* list, s64 row, int step) {
++    if (!SettingsArrowAt(list, row, step < 0 ? 0.0f : 1.0f)) return;
++    if (row != Focused()) {  // another row's slider was being moved
++        g_sliding = false;
++        Focus(row);
++    }
++    const Row& of = Categories()[g_category].rows[size_t(row)];
++    Change(of, step, of.kind != Row::Slider);
++    ShowAll();
++}
++
++bool IsSettingsList(const void* list) {
++    return list && list == g_page.list && Ours(Layout());
++}
++
+ bool InSettingsMenus() {
+     const s32 layout = Layout();
+     return layout == kMainMenu || Ours(layout);
+diff --git a/src/rb4native/host/settings_page.h b/src/rb4native/host/settings_page.h
+index e36a85ab..655f206f 100644
+--- a/src/rb4native/host/settings_page.h
++++ b/src/rb4native/host/settings_page.h
+@@ -17,6 +17,11 @@ void PatchSettingsPage();
+ // For the mouse (mouse_menus.cpp): what a row of a list is when it is our page's. Still: a slider is being moved.
+ enum class SettingsRow { None, Header, Still };
+ SettingsRow SettingsRowOf(const void* list, s64 row);
++bool IsSettingsList(const void* list);
++// Its arrows, at both ends of a row with more than on and off: -1, 1, or 0 for none there. `across`: from 0, the row's
++// left end, to 1.
++int SettingsArrowAt(const void* list, s64 row, float across);
++void ClickSettingsArrow(const void* list, s64 row, int step);
+ 
+ // The Start menu's pages of "Graphics" (start_menu.cpp): 0 the picture, 1 its quality, 2 the ray tracing, which has no
+ // rows when it is off. Only what is changed without a restart, at once and in rb4_options.toml.
+diff --git a/src/rb4native/host/stage.cpp b/src/rb4native/host/stage.cpp
+index d75aa9c7..7c1f7050 100644
+--- a/src/rb4native/host/stage.cpp
++++ b/src/rb4native/host/stage.cpp
+@@ -370,6 +370,14 @@ std::string ChosenName(StageChoice choice) {
+ }
+ 
+ void Choose(StageChoice choice, s32 step) {
++    if (step == 0) {
++        if (choice == StageChoice::MenuTheme) {
++            UseTheme(kThemes[0].name);
++        } else {
++            (choice == StageChoice::Venue ? g_venue : choice == StageChoice::VenueFps ? g_rate : g_filter) = 0;
++        }
++        return;
++    }
+     switch (choice) {
+     case StageChoice::Venue: g_venue = Step(g_venue, step, std::size(kVenues)); break;
+     // As a slider's, its ends are ends.
+@@ -387,6 +395,11 @@ void Choose(StageChoice choice, s32 step) {
+     }
+ }
+ 
++bool CanChoose(StageChoice choice, s32 step) {
++    const s32 to = s32(g_rate) + step;
++    return choice != StageChoice::VenueFps || (to >= 0 && to < s32(kRates.size()));
++}
++
+ bool PerformanceMode() {
+     return g_performance && !Online();
+ }
+diff --git a/src/rb4native/host/stage.h b/src/rb4native/host/stage.h
+index b8934127..c18e891a 100644
+--- a/src/rb4native/host/stage.h
++++ b/src/rb4native/host/stage.h
+@@ -19,7 +19,9 @@ enum class StageChoice : u32 { Venue, VenueFps, Filter, MenuTheme, Count };
+ 
+ const char* NameOf(StageChoice choice);
+ std::string ChosenName(StageChoice choice);
+-void Choose(StageChoice choice, s32 step);  // the next one (1) or the one before (-1); a venue from the next song on
++// The next one (1), the one before (-1) or as at first (0); a venue from the next song on.
++void Choose(StageChoice choice, s32 step);
++bool CanChoose(StageChoice choice, s32 step);  // the frame rate has a first and a last one
+ 
+ // Performance Mode: the band alone, without the highways and the HUD, played by autoplay. Never online.
+ bool PerformanceMode();
+diff --git a/src/rb4native/host/start_menu.cpp b/src/rb4native/host/start_menu.cpp
+index 12561bfe..525be0c6 100644
+--- a/src/rb4native/host/start_menu.cpp
++++ b/src/rb4native/host/start_menu.cpp
+@@ -21,6 +21,7 @@
+ #include <algorithm>
+ #include <cstdio>
+ #include <string>
++#include <string_view>
+ #include <utility>
+ 
+ #include "rb4native/host/online_show.h"
+@@ -28,6 +29,7 @@
+ #include "rb4native/host/redirect.h"
+ #include "rb4native/host/settings_page.h"
+ #include "rb4native/host/stage.h"
++#include "rb4native/host/start_menu.h"
+ #include "rb4native/host/sysv.h"
+ #include "rb4native/host/visuals.h"
+ 
+@@ -51,7 +53,6 @@ constexpr u64 kOnlineSession = 0x1B156A0 + 0x8990;  // as the Start menu's list
+ 
+ constexpr const char* kPage = "RB4PC Settings";  // the same in the launcher's script
+ 
+-constexpr int kSlowest = 50, kFastest = 200;
+ int g_speed = 100;  // percent; 100 again each time the game starts
+ bool g_row_wanted = false;
+ bool g_slowed = false;  // the song being played, or just played, was started slower than normal
+@@ -115,7 +116,7 @@ void SetRow(Array* command, u64 row, const Node& words) {
+ // than 0: slower; 0: as it is) first, and the list's first row shows it as being changed: "< 105% >".
+ SYSV Node* SongSpeed(Node* result, Array* command) {
+     const bool change = command->size > 2 && command->nodes[1].type == kInt;
+-    if (change) g_speed = std::clamp(g_speed + command->nodes[1].integer, kSlowest, kFastest);
++    if (change) SetSongSpeedPercent(g_speed + command->nodes[1].integer);
+     char text[48];
+     std::snprintf(text, sizeof(text), change ? "< %d%%%s >" : "Song Speed: %d%%%s", g_speed, g_speed < 100 ? " (no scores)" : "");
+     Node words{.bits = 0, .type = kSymbol};
+@@ -131,6 +132,7 @@ struct AutoplayPart {
+ };
+ constexpr AutoplayPart kParts[] = {{"Autoplay: Off", 0},      {"Autoplay: Everyone", ~0u}, {"Autoplay: Guitar", 2},
+                                    {"Autoplay: Bass", 4},     {"Autoplay: Drums", 1},     {"Autoplay: Vocals", 8}};
++static_assert(std::size(kParts) == kAutoplayParts);
+ constexpr size_t kEveryone = 1;
+ size_t g_autoplay = 0;  // off again each time the game starts
+ bool g_performance = false;
+@@ -147,11 +149,7 @@ void ChooseAutoplay(size_t part) {
+ SYSV Node* Autoplay(Node* result, Array* command) {
+     constexpr u64 kAutoplayRow = 1;
+     const bool change = command->size > 2;
+-    if (change) {
+-        ChooseAutoplay((g_autoplay + 1) % std::size(kParts));
+-        // Nobody could see what to play: the highways are back.
+-        if (std::exchange(g_performance, false)) SetPerformanceMode(false);
+-    }
++    if (change) SetAutoplayFor((g_autoplay + 1) % std::size(kParts));
+     Node words{.bits = 0, .type = kSymbol};
+     words.symbol = MakeSymbol(kParts[g_autoplay].words);
+     if (change) SetRow(command, kAutoplayRow, words);
+@@ -489,13 +487,7 @@ SYSV Node* GraphicsMove(Node* result, Array* command) {
+ // list's row 4 says so. On, the game plays for everyone; off, for whom it did before.
+ SYSV Node* Performance(Node* result, Array* command) {
+     const bool change = command->size > 3 && command->nodes[3].type == kInt;
+-    if (change) {
+-        g_performance = !g_performance;
+-        if (g_performance) g_autoplay_before = g_autoplay;
+-        ChooseAutoplay(g_performance ? kEveryone : g_autoplay_before);
+-        SetPerformanceMode(g_performance);
+-        Log("Performance Mode: %s", g_performance ? "On" : "Off");
+-    }
++    if (change) SwitchPerformanceMode();
+     const Node words = Words(g_performance ? "Performance Mode: On" : "Performance Mode: Off");
+     if (change) SetRow(command, u64(command->nodes[3].integer), words);
+     *result = words;
+@@ -569,6 +561,36 @@ SYSV bool ScoreCounts(void* game_data, void* player, void* song) {
+ 
+ } // namespace
+ 
++int SongSpeedPercent() {
++    return g_speed;
++}
++void SetSongSpeedPercent(int percent) {
++    g_speed = std::clamp(percent, kSlowestSong, kFastestSong);
++}
++
++const char* AutoplayPartName(size_t part) {
++    return kParts[part].words + std::string_view("Autoplay: ").size();
++}
++size_t AutoplayFor() {
++    return g_autoplay;
++}
++void SetAutoplayFor(size_t part) {
++    ChooseAutoplay(part);
++    // Nobody could see what to play: the highways are back.
++    if (std::exchange(g_performance, false)) SetPerformanceMode(false);
++}
++
++bool PerformanceModeChosen() {
++    return g_performance;
++}
++void SwitchPerformanceMode() {
++    g_performance = !g_performance;
++    if (g_performance) g_autoplay_before = g_autoplay;
++    ChooseAutoplay(g_performance ? kEveryone : g_autoplay_before);
++    SetPerformanceMode(g_performance);
++    Log("Performance Mode: %s", g_performance ? "On" : "Off");
++}
++
+ void PatchStartMenu() {
+     const GameCall calls[] = {
+         {0x257672, kRegisterFunction, reinterpret_cast<void*>(&RegisterFunctions)},
+diff --git a/src/rb4native/host/start_menu.h b/src/rb4native/host/start_menu.h
+new file mode 100644
+index 00000000..2f631467
+--- /dev/null
++++ b/src/rb4native/host/start_menu.h
+@@ -0,0 +1,24 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// What the Start menu's own page keeps (start_menu.cpp), for the main menu's (settings_page.cpp) too. Until the game ends.
++
++#pragma once
++
++#include <cstddef>
++
++namespace rb4 {
++
++constexpr int kSlowestSong = 50, kFastestSong = 200;  // percent
++int SongSpeedPercent();
++void SetSongSpeedPercent(int percent);  // from the next song on, or this one started again
++
++constexpr size_t kAutoplayParts = 6;
++const char* AutoplayPartName(size_t part);  // "Off", "Everyone", "Guitar"...
++size_t AutoplayFor();
++void SetAutoplayFor(size_t part);  // Performance Mode ends with it
++
++bool PerformanceModeChosen();
++void SwitchPerformanceMode();
++
++} // namespace rb4
+diff --git a/src/rb4native/host/visuals.cpp b/src/rb4native/host/visuals.cpp
+index 7ae77808..a88b43d0 100644
+--- a/src/rb4native/host/visuals.cpp
++++ b/src/rb4native/host/visuals.cpp
+@@ -550,6 +550,10 @@ void LoadVisuals() {
+     ApplyNoteColors();
+ }
+ 
++size_t Stepped(size_t now, int step, size_t count) {
++    return step ? size_t((s64(now) + step + s64(count)) % s64(count)) : 0;
++}
++
+ } // namespace
+ 
+ const char* NameOf(HudPiece piece) {
+@@ -582,8 +586,8 @@ const char* NoteColorName(u32 lane) {
+     return kNoteColors[g_note_colors[lane]].name;
+ }
+ 
+-void NextNoteColor(u32 lane) {
+-    g_note_colors[lane] = (g_note_colors[lane] + 1) % std::size(kNoteColors);
++void NextNoteColor(u32 lane, int step) {
++    g_note_colors[lane] = Stepped(g_note_colors[lane], step, std::size(kNoteColors));
+     ApplyNoteColors();
+ }
+ 
+@@ -596,12 +600,18 @@ std::string HighwayName() {
+     return g_highway;
+ }
+ 
+-void NextHighway() {
++void NextHighway(int step) {
++    if (step == 0) {
++        UseHighway(kShopSkin);
++        return;
++    }
+     const std::vector<std::string> all = Highways();
+     const auto now = std::ranges::find(all, g_highway);
+     const size_t from = now == all.end() ? 0 : size_t(now - all.begin());
++    size_t at = from;
+     for (size_t i = 1; i <= all.size(); ++i) {
+-        if (UseHighway(all[(from + i) % all.size()])) return;
++        at = Stepped(at, step, all.size());
++        if (UseHighway(all[at])) return;
+     }
+ }
+ 
+@@ -609,8 +619,8 @@ std::string MenuLogoName() {
+     return kLogos[g_menu_logo].name;
+ }
+ 
+-void NextMenuLogo() {
+-    g_menu_logo = (g_menu_logo + 1) % std::size(kLogos);
++void NextMenuLogo(int step) {
++    g_menu_logo = Stepped(g_menu_logo, step, std::size(kLogos));
+     ShowLogo(Rb4::Renderer::LogoPlace::MainMenu, g_menu_logo);
+ }
+ 
+diff --git a/src/rb4native/host/visuals.h b/src/rb4native/host/visuals.h
+index 3b9f1892..60383a42 100644
+--- a/src/rb4native/host/visuals.h
++++ b/src/rb4native/host/visuals.h
+@@ -28,20 +28,21 @@ void Place(HudPiece piece, const HudPlace& place);  // at once; kept by SaveVisu
+ constexpr u32 kNoteLanes = 5;
+ const char* NoteLaneName(u32 lane);
+ const char* NoteColorName(u32 lane);
+-void NextNoteColor(u32 lane);
++// (The next one, or with -1 the one before; 0: as at first.)
++void NextNoteColor(u32 lane, int step = 1);
+ void ResetNoteColors();
+ 
+ // The highway: the track skin of the Rock Shop, black, or a PNG picture of the folder highways beside RB4.exe.
+ std::string HighwayName();
+-void NextHighway();
++void NextHighway(int step = 1);
+ 
+ // Our logo on the main menu, in the place of the game's. (The title screen's is always "Black Outlined".)
+ std::string MenuLogoName();
+-void NextMenuLogo();
++void NextMenuLogo(int step = 1);
+ 
+ // The color a word of the karaoke lyrics (lyrics.cpp) turns to as it is sung.
+ const char* LyricsColorName();
+-void NextLyricsColor();
++void NextLyricsColor(int step = 1);
+ void UseLyricsColor(const std::string& name);
+ 
+ void SaveVisuals();
+-- 
+2.43.0
+

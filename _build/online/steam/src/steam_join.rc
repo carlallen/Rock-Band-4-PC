@@ -1,0 +1,3 @@
+#define PROGRAM "steam_join.exe"
+#define ABOUT "Rock Band 4 PC online play: a friend, through Steam"
+#include "program_info.rch"
