@@ -19,7 +19,7 @@ concurrency:
 jobs:
   build:
     # Not in the project this is a fork of, should this file reach it.
-    if: github.repository == 'carlallen/Rock-Band-4-PC'
+    if: github.repository_owner == 'carlallen'
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     permissions:
