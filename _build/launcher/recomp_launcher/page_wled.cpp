@@ -98,14 +98,14 @@ void App::WledLightsBoard(const ImRect& area) {
   y = top;
   DrawLabel(kHeading, ImVec2(left, y), col::kText, "LEDs");
   LabelMid(kNote, left + MeasureText(kHeading, "LEDs").x + Px(16.0f), y + LineHeight(kHeading) * 0.5f, ink::kWarmNote,
-           Ellipsize(kNote, "0 to 255. Several: 0,1,2 or 8-11. Empty: none.", area.Max.x - left - Px(90.0f)));
+           Ellipsize(kNote, "1 is the first. Several: 1,2,3 or 8-11. Empty: none.", area.Max.x - left - Px(90.0f)));
   y += LineHeight(kHeading) + Px(12.0f);
   const float label_width = Px(44.0f), gap = Px(24.0f);
   const float cell = (area.Max.x - left - gap * float(kLit - 1)) / float(kLit);
   auto led_field = [&](int channel, float x, float width, float name_width, const std::string& name) {
     std::string& field = wled_led_fields_[size_t(channel)];
     const bool valid = stage_kit::ValidLeds(stage_kit::SavedLeds(field));
-    if (!valid && error.empty()) error = name + ": LEDs are numbers from 0 to 255, such as 5, 0,1,2 or 8-11.";
+    if (!valid && error.empty()) error = name + ": LEDs are numbers from 1 to 256, such as 5, 1,2,3 or 8-11.";
     LabelMid(kLabel, x, y + Px(kField * 0.5f), valid ? col::kText : ink::kRed, name);
     ImGui::PushID(channel);
     BoardField("##leds", ImRect(ImVec2(x + name_width, y), ImVec2(x + width, y + Px(kField))), &field, 100, "None");

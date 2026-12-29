@@ -802,8 +802,8 @@ index 00000000..9a76ff7c
 +    std::array<u32, kColors + 1> colors{0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFFFFFF};  // the strobe's last
 +};
 +
-+// "0,1,2+40,8-11,-,...": the channels' LEDs in their order, "-" for none; those left out at the end have none. "" is
-+// each channel its own LED, 0 to 32. Nothing when it is something else.
++// "1,2,3+40,8-11,-,...": the channels' LEDs in their order, "-" for none; those left out at the end have none. "" is
++// each channel its own LED, 1 to 33; the strip's first LED is 1. Nothing when it is something else.
 +inline std::optional<std::array<std::vector<u8>, kChannels>> ParseLeds(std::string_view text) {
 +    std::array<std::vector<u8>, kChannels> out;
 +    std::string plain;
@@ -819,7 +819,7 @@ index 00000000..9a76ff7c
 +        int n = -1;
 +        while (at < plain.size() && plain[at] >= '0' && plain[at] <= '9') {
 +            n = std::max(n, 0) * 10 + (plain[at++] - '0');
-+            if (n > 255) return -1;
++            if (n > 256) return -1;
 +        }
 +        return n;
 +    };
@@ -832,8 +832,8 @@ index 00000000..9a76ff7c
 +                const int first = number();
 +                int last = first;
 +                if (at < plain.size() && plain[at] == '-') ++at, last = number();
-+                if (first < 0 || last < first) return std::nullopt;
-+                for (int led = first; led <= last; ++led) out[channel].push_back(u8(led));
++                if (first < 1 || last < first) return std::nullopt;
++                for (int led = first; led <= last; ++led) out[channel].push_back(u8(led - 1));  // WLED's first is 0
 +                if (at == plain.size() || plain[at] != '+') break;
 +                ++at;
 +            }
