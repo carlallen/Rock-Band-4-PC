@@ -19,8 +19,9 @@ struct Response {
   bool rate_limited = false;  // GitHub: 403 or 429 with no calls left (x-ratelimit-remaining: 0)
 };
 
-// GET into memory, following redirects. `accept`: the Accept header, or null.
-Response Get(const std::string& url, const char* accept = nullptr);
+// GET into memory, following redirects. `accept`: the Accept header, or null. `seconds`: how long it may take at most
+// (on Windows each step of it), 0 for the usual times.
+Response Get(const std::string& url, const char* accept = nullptr, int seconds = 0);
 
 // GET into `file`, following redirects (GitHub's assets redirect to their storage). `progress` gets the bytes so far
 // and the total (0 if unknown). Stops when `cancel` becomes true. False with `error` set when it did not complete.

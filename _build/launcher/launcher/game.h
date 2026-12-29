@@ -126,7 +126,7 @@ inline constexpr std::array<Language, 0> kLanguages{};
 // drawn there for this game): AMD FSR 1 (rb4_fsr) for a picture smaller than the window.
 // Settings > Game also: the Rock Shop with everything unlocked (rb4_rock_shop_unlocked: the game's own Rock Shop cheat,
 // any piece taken free).
-inline constexpr std::array<Toggle, 13> kToggles{{
+inline constexpr std::array<Toggle, 14> kToggles{{
     {.cvar = "rb4_discord_presence", .default_value = true, .group = ToggleGroup::kGame},
     {.cvar = "rb4_fsr", .default_value = false, .group = ToggleGroup::kUpscaling},
     {.cvar = "rb4_rock_shop_unlocked", .default_value = false, .group = ToggleGroup::kGame},
@@ -145,6 +145,8 @@ inline constexpr std::array<Toggle, 13> kToggles{{
     // RB4.exe's (stage_kit.cpp): a song's lights for lights in the room.
     {.cvar = "rb4_stage_kit_broadcast", .default_value = false, .group = ToggleGroup::kStageKit},
     {.cvar = "rb4_stage_kit_wled", .default_value = false, .group = ToggleGroup::kStageKit},
+    // The launcher's own (App::WledPower): the WLED device on while the game runs.
+    {.cvar = "rb4_wled_power", .default_value = false, .group = ToggleGroup::kStageKit, .needs = "rb4_stage_kit_wled"},
 }};
 inline constexpr bool kHasModPacks = false;
 // The Convert tab: Clone Hero songs made into Rock Band 4 add-on folders by the LibForge fork's ForgeTool

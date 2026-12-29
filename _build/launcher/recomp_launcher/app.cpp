@@ -28,6 +28,7 @@
 #include "launcher_log.h"
 #include "launcher_version.h"
 #include "midi_kit.h"
+#include "net.h"
 #include "resources.h"
 #include "ui/backdrop.h"
 #include "ui/board.h"
@@ -660,6 +661,36 @@ void App::GameStarted() {
     profiles::SaveProfile(store_, *profile);
   }
   BeginSession();
+  WledPower(true);
+}
+
+void App::WledPower(bool on) {
+  if (on) {
+    wled_on_.clear();
+    bool wled = false, power = false;
+    for (size_t i = 0; i < game::kToggles.size(); ++i) {
+      const std::string_view cvar = game::kToggles[i].cvar;
+      if (cvar == "rb4_stage_kit_wled") wled = settings_.o.toggles[i];
+      if (cvar == "rb4_wled_power") power = settings_.o.toggles[i];
+    }
+    if (wled && power) wled_on_ = stage_kit::WithoutSpaces(settings_.o.wled_address);
+  }
+  if (wled_on_.empty()) return;
+  wled_power_ = std::async(std::launch::async, [on, address = wled_on_, before = std::move(wled_power_)] {
+    if (before.valid()) before.wait();
+    // WLED's HTTP API: T=1 is on, at the brightness it had, and T=0 off. Twice, as Wi-Fi may lose one.
+    net::Response answer;
+    for (int i = 0; i < 2 && answer.status != 200; ++i) {
+      answer = net::Get("http://" + address + (on ? "/win&T=1" : "/win&T=0"), nullptr, 3);
+    }
+    if (answer.status == 200) {
+      Log("WLED: %s turned %s", address.c_str(), on ? "on" : "off");
+    } else {
+      Log("WLED: %s not turned %s: %s", address.c_str(), on ? "on" : "off",
+          answer.status ? ("status " + std::to_string(answer.status)).c_str() : answer.error.c_str());
+    }
+  });
+  if (!on) wled_on_.clear();
 }
 
 void App::StartFailed(std::string why, std::string code) {
@@ -673,6 +704,7 @@ void App::GameExited(uint32_t exit_code) {
   game_running_ = false;
   cancel_start_ = false;
   game_exit_code_ = exit_code;
+  WledPower(false);
   // The game's own rows as the game left them in the options file (its in-game menu changes them while it runs).
   ReloadGameRows(settings_);
   CountSession(true);
@@ -717,6 +749,7 @@ void App::WaitForTasks() {
   WaitLogged(data_import_task_, "the data move");
   WaitLogged(achievement_list_copy_, "the achievements' list for the other launchers");
   WaitLogged(update_check_, "the update check");
+  WaitLogged(wled_power_, "the WLED device");
   WaitLogged(iso_check_, "the ISO check");
   WaitLogged(dlc_scan_, "the DLC folder's reading");
   WaitLogged(dlc_freeing_, "the DLC copies' removal");

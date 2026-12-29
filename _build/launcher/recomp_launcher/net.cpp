@@ -70,7 +70,7 @@ struct Request {
   bool rate_limited = false;
   std::string error;
 
-  bool Open(const std::string& url, const char* accept) {
+  bool Open(const std::string& url, const char* accept, int seconds = 0) {
     std::wstring wide_url = Wide(url);
     URL_COMPONENTS parts = {sizeof(parts)};
     wchar_t host[256] = {};
@@ -100,7 +100,11 @@ struct Request {
       error = ErrorText(GetLastError());
       return false;
     }
-    WinHttpSetTimeouts(session.h, 15000, 15000, 30000, 60000);
+    if (const int most = seconds * 1000) {
+      WinHttpSetTimeouts(session.h, most, most, most, most);
+    } else {
+      WinHttpSetTimeouts(session.h, 15000, 15000, 30000, 60000);
+    }
     connection.h = WinHttpConnect(session.h, host, parts.nPort, 0);
     if (!connection.h) {
       error = ErrorText(GetLastError());
@@ -288,10 +292,10 @@ std::vector<std::string> FindGateways() {
 
 }  // namespace
 
-Response Get(const std::string& url, const char* accept) {
+Response Get(const std::string& url, const char* accept, int seconds) {
   Response response;
   Request request;
-  if (!request.Open(url, accept)) {
+  if (!request.Open(url, accept, seconds)) {
     response.error = request.error;
     return response;
   }
