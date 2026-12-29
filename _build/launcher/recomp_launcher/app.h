@@ -664,6 +664,11 @@ class App {
   std::string update_url_;     // game::kReleasesApi, or --launcher_update_url for a test; empty: no updates
   std::string updated_from_;   // --launcher_updated_from: this start follows an update from that version
   std::future<UpdateCheck> update_check_;
+  // Settings > Stage Kit > Automatically turn on/off (Rock Band 4): the WLED device on while the game runs. Told on a
+  // thread of its own, one after the other.
+  void WledPower(bool on);
+  std::string wled_on_;  // the device turned on for the game, to turn off after it
+  std::future<void> wled_power_;
   std::optional<UpdateCheck> updates_;
   Update update_;
   OnlineRun online_;           // the Online tab's switch (Options::online_play)

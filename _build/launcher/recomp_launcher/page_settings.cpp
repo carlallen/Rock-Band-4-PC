@@ -1556,6 +1556,7 @@ void App::SettingsRowsOf(Page page, Options& o, std::vector<OptionRow>& rows) {
               "The address of your WLED device, as its app shows it.",
               &Options::wled_address, "Not set", "192.168.1.20", 100, stage_kit::ValidAddress,
               "An address is four numbers with dots (192.168.1.20) or a name.");
+    stage_switch("rb4_wled_power");
     {
       OptionRow row;
       row.id = "rb4_wled_lights";

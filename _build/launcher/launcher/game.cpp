@@ -22,7 +22,8 @@ const GameTexts& GameTextsFor(uint32_t) {
                   "Swap drum pads and cymbals", "For a drum kit or adapter whose pads play as cymbals.",
                   "Skip the intro", "The game opens on its title screen, without the logo's movie.",
                   "Broadcast on the network", "Stage Kit commands, for StageKitPied and programs like it.",
-                  "WLED", "The game lights a WLED device itself, with no other program."},
+                  "WLED", "The game lights a WLED device itself, with no other program.",
+                  "Automatically turn on/off", "The WLED device on when the game starts, and off when you are back here."},
       .toggle_help = {"While Discord is open on this PC, your profile shows Playing Rock Band 4, with the main menu "
                       "or the song you play (its title, artist and time). Off: Discord shows nothing from the game.",
                       "When the render resolution (Display) is lower than the window or screen, AMD FidelityFX Super "
@@ -54,7 +55,9 @@ const GameTexts& GameTextsFor(uint32_t) {
                       "github.com/Blasteroids/StageKitPied\nSongs with fog cues send those too. Has flashing lights. It applies the next time the game starts.",
                       "On, the game shows the song's lights on LEDs run by WLED, which goes back to its own effect after the "
                       "song. If another program lights the same device, turn that off there. Has "
-                      "flashing lights. It applies the next time the game starts."},
+                      "flashing lights. It applies the next time the game starts.",
+                      "On, the launcher turns your WLED device on when the game starts, and off when the game closes and you "
+                      "are back in the launcher. Between songs it shows its own effect. Off: it stays as you left it."},
       .choices = {"Player 1's instrument", "What the game sees player 1's controller as.",
                   "Player 2's instrument", "What the game sees player 2's controller as.",
                   "Player 3's instrument", "What the game sees player 3's controller as.",
