@@ -36,7 +36,9 @@ namespace launcher {
 enum class Page : int {
   kPlay, kDlc, kAchievements, kModsImport, kModsHighway, kModsGameplay, kModsTiming, kModsStage, kModsSound, kModsTools, kModsPacks,
   kModsCharacters, kModsInstruments, kCustomCharacters, kCustomSongs, kControls,
-  kDisplay, kGraphics, kEffects, kAudio, kGame, kOnline, kUpdates,
+  kDisplay, kGraphics, kEffects, kAudio, kGame, kOnline,
+  kStageKit,  // only when the game has it (game::ToggleGroup::kStageKit)
+  kUpdates,
   // GHWoRRecomp 2026-12-17: Settings > Saves, the saves' backups (save_backups.h); drawn before Updates.
   kSaves,
   kProfiles, kProfile, kProfileGame, kProfileEdit,

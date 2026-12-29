@@ -48,6 +48,7 @@ namespace launcher {
 struct OptionRow;
 }
 #include "settings.h"
+#include "stage_kit.h"
 #include "texts.h"
 #include "ui/ui.h"
 
@@ -1031,6 +1032,13 @@ class App {
   void ProfileGames(const ImRect& window, const ImRect& body);
   void ProfileGamePage(const ImRect& window);
   void ProfileEditPage(const ImRect& window);
+  // Settings > Stage Kit > Colors and LEDs (Rock Band 4; page_wled.cpp): what is typed there, until it is saved.
+  void OpenWledLights();
+  void WledLightsBoard(const ImRect& area);
+  bool wled_lights_open_ = false;
+  bool wled_typing_ = false;  // in a field as the frame began
+  std::array<std::string, stage_kit::kColors> wled_color_fields_;
+  std::array<std::string, stage_kit::kChannels> wled_led_fields_;
   bool profile_games_focused_ = false;  // one of the games' buttons has the focus
   void OpenProfileEdit();
   // The edit page empty, creating another profile.

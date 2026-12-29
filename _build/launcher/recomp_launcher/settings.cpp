@@ -118,6 +118,13 @@ void ResetGraphics(Options& o) {
   ResetToggles(o, {game::ToggleGroup::kUpscaling, game::ToggleGroup::kQuality});
 }
 
+void ResetStageKit(Options& o) {
+  ResetToggles(o, {game::ToggleGroup::kStageKit});
+  for (std::string Options::* text : {&Options::stage_kit_address, &Options::wled_address, &Options::wled_leds, &Options::wled_colors}) {
+    (o.*text).clear();
+  }
+}
+
 void ResetEffects(Options& o) { ResetToggles(o, {game::ToggleGroup::kScreenEffects}); }
 
 void ResetGame(Options& o) {
@@ -790,6 +797,10 @@ Options OptionsFromConfig(const Config& c, unsigned primary_dpi) {
   // Off where the game has no such row (game::kHasLowLatencyAudio), whatever an older launcher left in the file.
   o.audio_exclusive = game::kHasLowLatencyAudio && GetBool(c, "audio_wasapi_exclusive", false);
   o.debug_hotkeys = GetBool(c, "debug_hotkeys", false);
+  o.stage_kit_address = GetEscapedString(c, "rb4_stage_kit_address");
+  o.wled_address = GetEscapedString(c, "rb4_wled_address");
+  o.wled_leds = GetEscapedString(c, "rb4_wled_leds");
+  o.wled_colors = GetEscapedString(c, "rb4_wled_colors");
   o.audio_device = GetEscapedString(c, "audio_output_device");
   if (o.audio_device == "default") o.audio_device.clear();
   {
@@ -1743,6 +1754,11 @@ bool SaveOptions(const Settings& s) {
     f << choice.cvar << " = " << quote << value << quote << "\n";
   }
 #ifdef GAME_PS4_TITLE_ID
+  // Settings > Stage Kit.
+  f << "rb4_stage_kit_address = \"" << Escaped(o.stage_kit_address) << "\"\n";
+  f << "rb4_wled_address = \"" << Escaped(o.wled_address) << "\"\n";
+  f << "rb4_wled_leds = \"" << Escaped(o.wled_leds) << "\"\n";
+  f << "rb4_wled_colors = \"" << Escaped(o.wled_colors) << "\"\n";
   // The current profile's name: player 1's user name in the game (the port's launcher_mode.cpp).
   if (!s.profile_name.empty()) {
     f << "rb4_profile_name = \"" << Escaped(s.profile_name) << "\"\n";
