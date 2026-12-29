@@ -8,8 +8,8 @@ Subject: [PATCH] rb4native: Stage Kit: a song's lighting cues as its commands
  CMakeLists.txt                      |   2 +
  src/rb4native/host/runtime.cpp      |   2 +
  src/rb4native/host/stage_kit.cpp    | 433 ++++++++++++++++++++++++++++
- src/rb4native/host/stage_kit_show.h | 424 +++++++++++++++++++++++++++
- 4 files changed, 861 insertions(+)
+ src/rb4native/host/stage_kit_show.h | 423 +++++++++++++++++++++++++++
+ 4 files changed, 860 insertions(+)
  create mode 100644 src/rb4native/host/stage_kit.cpp
  create mode 100644 src/rb4native/host/stage_kit_show.h
 
@@ -490,7 +490,7 @@ new file mode 100644
 index 00000000..9a76ff7c
 --- /dev/null
 +++ b/src/rb4native/host/stage_kit_show.h
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,423 @@
 +// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -585,7 +585,6 @@ index 00000000..9a76ff7c
 +    constexpr Ring kAll{0xFF, kOn};
 +    constexpr Keyframe kEveryLight{.red = kAll, .green = kAll, .blue = kAll, .yellow = kAll};
 +    constexpr Keyframe kCool{.green = {0x01, kRight1}, .blue = {0x44, kLeft1}};
-+    constexpr Keyframe kCoolKick{.green = {0x01, kRight1}, .blue = {0x44, kLeft1}, .yellow = {0xFF, kKick}};
 +    constexpr Keyframe kWarm{.red = {0x11, kLeft1}, .yellow = {0x10, kRight1}};
 +    constexpr Keyframe kSilhouettes{.green = kAll, .blue = {0xAA, kKick}};
 +    static const std::vector<PresetLook> presets{
@@ -597,7 +596,7 @@ index 00000000..9a76ff7c
 +          {.fade = 120, .yellow = kAll},
 +          {.fade = 120, .yellow = kAll}}},
 +        {"chorus", true, {{.fade = 120, .red = kAll}, {.fade = 120, .blue = kAll}}},
-+        {"manual_cool", true, {kCoolKick}},
++        {"manual_cool", true, {kCool}},
 +        {"manual_warm", true, {kWarm}},
 +        {"loop_cool", false, {kCool}},
 +        {"loop_warm", false, {kWarm}},
