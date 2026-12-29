@@ -1,0 +1,71 @@
+From f9d0e33ee61bf36e1e242cf7e6f12cfe9d8b6686 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 21:41:37 +0100
+Subject: [PATCH] Ray tracing: nothing is built or traced while each of its
+ parts is off
+
+---
+ src/rb4/renderer/gpu.cpp      |  2 +-
+ src/rb4/renderer/raytrace.cpp | 11 +++++++++++
+ src/rb4/renderer/raytrace.h   |  3 +++
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/rb4/renderer/gpu.cpp b/src/rb4/renderer/gpu.cpp
+index e2bf4109..f9bc8245 100644
+--- a/src/rb4/renderer/gpu.cpp
++++ b/src/rb4/renderer/gpu.cpp
+@@ -2779,7 +2779,7 @@ void DrawMesh(const Draw& draw) {
+                                .bones_data = (draw.vertex_type & 3) == 3 ? QuickData(kBones) : nullptr});
+         }
+         // What is cut out of a card by its texture (hair, nets) would be the whole card to a ray.
+-        if (Rt::On() && draw.mesh_vertices && draw.instances && WritesDepth() && !(pixel && pixel->cut_out) &&
++        if (Rt::Wanted() && draw.mesh_vertices && draw.instances && WritesDepth() && !(pixel && pixel->cut_out) &&
+             (draw.vertex_type & 3) >= 2 && std::ranges::any_of(t.colors, [](const Target& c) {
+                 return c.image && c.image->desc.name == "GBuffer Pixel Normals";
+             })) {
+diff --git a/src/rb4/renderer/raytrace.cpp b/src/rb4/renderer/raytrace.cpp
+index 94eaa5cd..665a284c 100644
+--- a/src/rb4/renderer/raytrace.cpp
++++ b/src/rb4/renderer/raytrace.cpp
+@@ -421,6 +421,12 @@ bool On() {
+     return on;
+ }
+ 
++bool Wanted() {
++    const auto& picture = LauncherPicture();
++    return On() && (picture.rt_shadows || (picture.rt_occlusion && picture.ambient_occlusion) ||
++                    picture.rt_bounce || picture.rt_reflections);
++}
++
+ void Capture(const SceneDraw& draw) {
+     if (g_traced) {
+         g_scene.clear();
+@@ -658,6 +664,11 @@ Gpu::ImageRef NewPicture(const char* name, vk::Format format, u32 width, u32 hei
+ 
+ Traced Trace(vk::CommandBuffer commands, const TraceInputs& in) {
+     g_traced = true;
++    if (!Wanted()) {
++        g_scene.clear();
++        g_pictures.old_far = 0.0f; // what they saw is old when they come back
++        return {};
++    }
+     if (g_scene.empty() || !in.camera_data) {
+         return {};
+     }
+diff --git a/src/rb4/renderer/raytrace.h b/src/rb4/renderer/raytrace.h
+index 2f90bf04..9070b2d9 100644
+--- a/src/rb4/renderer/raytrace.h
++++ b/src/rb4/renderer/raytrace.h
+@@ -13,6 +13,9 @@ namespace Rb4::Renderer::Rt {
+ 
+ // Whether it is on and this GPU can: known once the device is.
+ bool On();
++// Whether any of its parts is: they change while the game runs. Without one there is no scene to build and
++// there are no rays to send, and the lit programs find no pictures of them (include/RayTraced.hlsl).
++bool Wanted();
+ 
+ // A draw that is part of the scene. The first after `Trace` begins the next scene.
+ struct SceneDraw {
+-- 
+2.43.0
+

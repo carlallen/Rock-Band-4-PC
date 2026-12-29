@@ -10,7 +10,7 @@
   <a href="https://discord.gg/GzQ2yq6QhM"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Discord: join the server" title="Join the Discord server"></a>
 </p>
 
-**Latest version: 1.4.4**
+**Latest version: 1.4.7**
 
 [Install](#install) · [Graphics](#graphics) · [Instruments](#instruments-and-controls) · [Start menu](#options-in-the-start-menu) · [Online](#online) · [Songs and characters](#songs-and-characters) · [Problems](#found-a-problem) · [Credits](#credits) · [Building](#for-developers)
 
@@ -33,8 +33,7 @@
 4. **Press Play.**
 
 **Updating:** Settings → **Updates** installs new releases in place and keeps your game, add-ons, saves and settings.
-Turn on beta versions there to get the test builds too, from
-[their own page](https://github.com/Jacxpearce/Rock-band-4-PCUE-Test-Builds/releases).
+Turn on **Get beta versions** there to get the test builds too: the releases marked **Pre-release** on this page.
 
 | You need | |
 |---|---|
@@ -101,6 +100,7 @@ Up to **four players**, each with their own controller and instrument. Set them 
 ## Options in the Start menu
 
 Press Start in the game and choose **RB4PC Settings**. These change while you play, without a restart.
+They are in the main menu too: Settings > **RB4PC Settings**.
 
 - **Song speed** from 50% to 200%, and **track speed** in steps of 0.05.
 - **Autoplay** for everyone, or only for guitar, bass, drums or vocals.
@@ -223,6 +223,13 @@ and `launcher_*.log` (the launcher).
   - a smooth launcher while files are chosen ([#39](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/39))
   - the volume of each instrument in a song ([#40](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/40))
   - typing opens the song search, and small letters in band names ([#41](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/41))
+  - the game's sound in streams with SteelSeries Sonar and other virtual sound devices ([#42](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/42))
+  - hard drum hits are loud and soft ones quiet, on every kit ([#43](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/43))
+  - green goes on from the start screen each time ([#44](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/44))
+  - no cost for ray tracing with all its parts off, and no lower frame rate with G-Sync ([#45](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/45))
+  - Overdrive with the voice from a short shout ([#46](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/46))
+  - every RB4PC Settings option in the main menu, and arrows and scroll bars for the mouse ([#47](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/47))
+  - wireless controllers stay on while nobody uses them ([#48](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/48))
 - [carlallen](https://github.com/carlallen): hid Get More Songs
   ([#8](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/8)) and fixed the black screen with sound
   ([#9](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/9)).

@@ -1,0 +1,110 @@
+From 5ca5f54949ad15228b84ec1d7e79b3079d246417 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 23:37:36 +0100
+Subject: [PATCH] A wireless controller stays on while nobody uses it
+
+---
+ src/rb4native/host/lib_pad.cpp | 45 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index 6180b148..b0495833 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -28,6 +28,7 @@
+ #include <SDL3/SDL_gamepad.h>
+ #include <SDL3/SDL_keyboard.h>
+ #include <SDL3/SDL_scancode.h>
++#include <SDL3/SDL_timer.h>
+ 
+ #include "common/thread.h"
+ #include "core/emulator_settings.h"
+@@ -89,6 +90,8 @@ constexpr std::array<std::array<u8, 3>, 4> kPlayerColours{
+ struct Player {
+     SDL_Gamepad* gamepad = nullptr;
+     SDL_JoystickID id = 0;
++    u64 used = 0;   // SDL_GetTicks: when a button or stick of it was last moved, or the game last shook it
++    u64 woken = 0;  // when it was last told to stay on
+ };
+ 
+ struct Handle {
+@@ -152,7 +155,9 @@ void ScanControllers() {
+     for (int i = 0; i < 4; ++i) {
+         Player& p = g_players[size_t(i)];
+         if (p.gamepad && std::find(connected.begin(), connected.end(), p.id) == connected.end()) {
+-            Log("input: player %d's controller is gone", i + 1);
++            const u64 idle = (SDL_GetTicks() - p.used) / 1000;
++            Log("input: player %d's controller is gone (not touched for %llu min %llu s)", i + 1,
++                static_cast<unsigned long long>(idle / 60), static_cast<unsigned long long>(idle % 60));
+             if (SDL_Gamepad* still = SDL_GetGamepadFromID(p.id); still == p.gamepad) {
+                 SDL_CloseGamepad(still);
+             }
+@@ -200,7 +205,7 @@ void ScanControllers() {
+             SDL_CloseGamepad(pad);
+             continue;
+         }
+-        g_players[size_t(slot - 1)] = {pad, id};
++        g_players[size_t(slot - 1)] = {pad, id, SDL_GetTicks()};
+         const auto& c = kPlayerColours[size_t(slot - 1)];
+         SDL_SetGamepadLED(pad, c[0], c[1], c[2]);
+         const char* name = SDL_GetGamepadName(pad);
+@@ -208,6 +213,36 @@ void ScanControllers() {
+     }
+ }
+ 
++// A wireless controller turns itself off when nobody touches it for a while, as when its player sings. One that is
++// told something by the PC now and then has a reason to stay on: a shake too weak and short to feel, only while nobody
++// uses it. Windows has nothing to ask a controller to stay on with. Not for instruments: what shakes a controller is
++// something else to some of them (the lights of the Stage Kit).
++void KeepControllersOn() {
++    static const bool wanted = Option("rb4_keep_controllers_on") != "false";
++    static u64 looked = 0;
++    const u64 now = SDL_GetTicks();
++    if (!wanted || now - looked < 100) return;
++    looked = now;
++    constexpr u64 kUnused = 60'000, kEach = 30'000;  // ms
++    constexpr u16 kWeak = 0x0400;                    // of 0xFFFF: 4 of the 255 that a controller is sent
++    constexpr u32 kShort = 100;                      // ms
++    for (size_t i = 0; i < g_players.size(); ++i) {
++        SDL_Gamepad* pad = LiveGamepad(g_players[i]);
++        if (!pad || SDL_GetJoystickType(SDL_GetGamepadJoystick(pad)) != SDL_JOYSTICK_TYPE_GAMEPAD) continue;
++        Player& p = g_players[i];
++        bool used = false;
++        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && !used; ++b) used = SDL_GetGamepadButton(pad, SDL_GamepadButton(b));
++        // A stick that does not come back to its middle is not somebody.
++        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT && !used; ++a) used = std::abs(int(SDL_GetGamepadAxis(pad, SDL_GamepadAxis(a)))) > 12000;
++        if (used) p.used = now;
++        if (now - p.used < kUnused || now - p.woken < kEach) continue;
++        const bool first = p.woken < p.used;
++        p.woken = now;
++        const bool sent = SDL_RumbleGamepad(pad, kWeak, 0, kShort);
++        if (first) Log("input: player %d's controller is not used: %s", int(i) + 1, sent ? "told to stay on" : "it cannot be told to stay on");
++    }
++}
++
+ // ---- The keyboard, with the launcher's keyboard page's keys
+ 
+ // The cymbals' own keys: bits no pad button has, for ApplyKeyboardDrums only.
+@@ -925,6 +960,7 @@ void SamplePads() {
+         {
+             std::lock_guard lock(g_mutex);
+             ScanControllers();
++            KeepControllersOn();
+             for (int player = 1; player <= 4; ++player) {
+                 auto& latest = g_latest[size_t(player - 1)];
+                 latest = NoController();
+@@ -1100,6 +1136,11 @@ SYSV s32 scePadSetVibration(s32 handle, const OrbisPadVibrationParam* param) {
+     // The PS4 keeps the motors at this strength until it changes; SDL needs a duration.
+     if (SDL_Gamepad* pad = GamepadOf(handle)) {
+         SDL_RumbleGamepad(pad, u16(param->largeMotor * 257), u16(param->smallMotor * 257), 5000);
++        if (param->largeMotor || param->smallMotor) {
++            for (Player& p : g_players) {
++                if (p.gamepad == pad) p.used = SDL_GetTicks();
++            }
++        }
+     }
+     return 0;
+ }
+-- 
+2.43.0
+

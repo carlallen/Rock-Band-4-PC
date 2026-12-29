@@ -1,0 +1,64 @@
+From 06e57ad7de2b31b5f2ec02ad007d4b4d42ed2744 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 15:58:20 -0500
+Subject: [PATCH] input: a hard drum hit is loud and a soft one is not (PR 43,
+ Xyberlix)
+
+---
+ src/input/hid_instrument.cpp    | 4 ++++
+ src/input/instrument_report.cpp | 3 ++-
+ src/input/instrument_report.h   | 2 +-
+ 3 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/input/hid_instrument.cpp b/src/input/hid_instrument.cpp
+index afe77000..707c99e6 100644
+--- a/src/input/hid_instrument.cpp
++++ b/src/input/hid_instrument.cpp
+@@ -243,6 +243,8 @@ static void DecodePs4Drums(const Report& r, OrbisPadData& data) {
+     DrumState state{.kick1 = Bit(r, 6, 0x01), .kick2 = Bit(r, 6, 0x02)};
+     std::copy_n(r.begin() + 43, NumDrumLanes, state.velocities.begin());
+     EncodeDrums(state, data);
++    // The kit's own velocities, which are the game's already.
++    std::copy_n(r.begin() + 43, NumDrumLanes, data.deviceUniqueData);
+     EncodeNavigation(
+         {.hat = static_cast<u8>(r[5] & 0x0F), .start = Bit(r, 6, 0x20), .select = Bit(r, 6, 0x10)},
+         data);
+@@ -272,6 +274,8 @@ static DrumState Ps5DrumsOf(const Report& r) {
+ 
+ static void DecodePs5Drums(const Report& r, OrbisPadData& data) {
+     EncodeDrums(Ps5DrumsOf(r), data);
++    // As the PS4's.
++    std::copy_n(r.begin() + 40, NumDrumLanes, data.deviceUniqueData);
+     EncodeNavigation(
+         {.hat = static_cast<u8>(r[8] & 0x0F), .start = Bit(r, 9, 0x20), .select = Bit(r, 9, 0x10)},
+         data);
+diff --git a/src/input/instrument_report.cpp b/src/input/instrument_report.cpp
+index 827e5099..723829b0 100644
+--- a/src/input/instrument_report.cpp
++++ b/src/input/instrument_report.cpp
+@@ -111,7 +111,8 @@ void EncodeDrums(const DrumState& state, OrbisPadData& data) {
+     for (size_t lane = 0; lane < NumDrumLanes; lane++) {
+         if (state.velocities[lane] != 0) {
+             data.buttons |= LaneButtons[lane];
+-            data.deviceUniqueData[lane] = state.velocities[lane];
++            // The game takes a low one for a hard hit: 1 to 78 (of 255) at full volume, 227 and up 13 dB less.
++            data.deviceUniqueData[lane] = static_cast<u8>(std::max(255 - state.velocities[lane], 1));
+         }
+     }
+     if (state.kick1) {
+diff --git a/src/input/instrument_report.h b/src/input/instrument_report.h
+index 078a55ae..e45b3c52 100644
+--- a/src/input/instrument_report.h
++++ b/src/input/instrument_report.h
+@@ -30,7 +30,7 @@ enum DrumLane : u8 {
+ };
+ 
+ struct DrumState {
+-    std::array<u8, NumDrumLanes> velocities{};
++    std::array<u8, NumDrumLanes> velocities{};  // 0 no hit, 1 the softest, 255 the hardest
+     bool kick1{};
+     bool kick2{};
+ };
+-- 
+2.43.0
+

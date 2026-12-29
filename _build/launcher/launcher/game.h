@@ -38,9 +38,10 @@ inline constexpr const char* kLauncherExecutable = GAME_LAUNCHER GAME_EXE_SUFFIX
 // code in game_code\, and runs that code natively. Windows only.
 inline constexpr const char* kNativeExecutable = GAME_EXE;
 // Files of earlier releases a release no longer has, removed at the launcher's start (CleanUpAfterUpdate):
-// RB4Recomp.exe, the stand-in for launchers up to 0.1.3. (RB4Native.exe stays: since 0.7.3 a stand-in starting RB4.exe,
-// for the launchers of releases up to 0.7.2 to update.)
-inline constexpr const char* kRetiredFiles[] = {"RB4Recomp.exe", "RB4Recomp.exe.old-update"};
+// RB4Recomp.exe and RB4Native.exe, the stand-ins for launchers up to 0.1.3 and 0.7.2, and ForgeTool's 32-bit encoder.
+// Virus scanners took the last two for malware.
+inline constexpr const char* kRetiredFiles[] = {"RB4Recomp.exe", "RB4Recomp.exe.old-update", "RB4Native.exe",
+                                                "RB4Native.exe.old-update", "forgetool/x86/LibForgeVorbis.dll"};
 inline constexpr const char* kNativeCodeCheck = "game_code/eboot.bin";
 inline constexpr const char* kLauncherName = GAME_LAUNCHER;
 inline constexpr const char* kConfigFile = GAME_CONFIG;
@@ -86,10 +87,6 @@ inline constexpr int kFrameHeight = GAME_FRAME_HEIGHT;
 
 inline constexpr const char* kReleasesApi = "https://api.github.com/repos/Jacxpearce/Rock-Band-4-PC/releases";
 inline constexpr const char* kReleasesPage = "https://github.com/Jacxpearce/Rock-Band-4-PC/releases";
-// The betas' (Settings, Updates, "Get beta versions"): every release there is one.
-inline constexpr const char* kBetaReleasesApi =
-    "https://api.github.com/repos/Jacxpearce/Rock-band-4-PCUE-Test-Builds/releases";
-inline constexpr const char* kBetaReleasesPage = "https://github.com/Jacxpearce/Rock-band-4-PCUE-Test-Builds/releases";
 
 // --- Graphics ---
 

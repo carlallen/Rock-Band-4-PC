@@ -7,7 +7,6 @@ Rock Band 4 (PlayStation 4, USA, CUSA02084, update 2.21) on Windows, from your o
   gxnova.dll                 the launcher itself, which Rock Band 4 Launcher.exe opens
   RB4.exe                    Rock Band 4: the game's own code run natively, with the PS4 system and GPU layer
   game_code\                 the game's code from your copy (written by the first run)
-  RB4Native.exe              a stand-in that starts RB4.exe (for launchers before 0.7.3 to update)
   assets\                    the installed game (written by the first run)
   addcont\                   its add-ons, such as the Rivals Expansion Pack (written by the first run)
   user\                      settings, saves and shader cache

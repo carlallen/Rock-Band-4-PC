@@ -226,7 +226,7 @@ const Release* UpdateCheck::Of(const Version& version) const {
   return nullptr;
 }
 
-static UpdateCheck ReleasesOf(const std::string& url, bool betas) {
+UpdateCheck CheckForUpdates(const std::string& url) {
   UpdateCheck check;
   net::Response response = net::Get(url, "application/vnd.github+json");
   if (response.status != 200) {
@@ -245,15 +245,9 @@ static UpdateCheck ReleasesOf(const std::string& url, bool betas) {
   for (const json& item : answer) {
     if (!item.is_object() || item.value("draft", false)) continue;
     Release release;
-    release.prerelease = betas || item.value("prerelease", false);
+    release.prerelease = item.value("prerelease", false);
     release.tag = String(item, "tag_name");
     release.version = Version::Parse(release.tag);
-    if (betas && !release.version.valid) {  // "beta-1.2.6", or the number only in the title
-      for (const std::string& text : {release.tag, String(item, "name")}) {
-        const size_t digit = text.find_first_of("0123456789");
-        if (digit != std::string::npos && !release.version.valid) release.version = Version::Parse(text.substr(digit));
-      }
-    }
     if (!release.version.valid) continue;
     release.name = String(item, "name");
     release.notes = String(item, "body");
@@ -281,16 +275,6 @@ static UpdateCheck ReleasesOf(const std::string& url, bool betas) {
     check.releases.push_back(std::move(release));
   }
   check.ok = true;
-  return check;
-}
-
-UpdateCheck CheckForUpdates(const std::string& url) {
-  UpdateCheck check = ReleasesOf(url, false);
-  if (!check.ok) return check;
-  if (url == game::kReleasesApi) {  // the betas have a repository of their own
-    UpdateCheck betas = ReleasesOf(game::kBetaReleasesApi, true);
-    std::move(betas.releases.begin(), betas.releases.end(), std::back_inserter(check.releases));
-  }
   // Newest first; a final release before a beta of the same number.
   std::stable_sort(check.releases.begin(), check.releases.end(),
                    [](const Release& a, const Release& b) { return b.version < a.version; });

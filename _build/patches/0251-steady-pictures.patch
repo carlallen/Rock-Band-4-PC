@@ -1,0 +1,90 @@
+From 89cafdf5fd06c390be9df1fd60814eec7e19baa1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 21:41:37 +0100
+Subject: [PATCH] Frame pacing: a second picture on its way when each comes a
+ little late (G-Sync, V-Sync off)
+
+---
+ src/rb4/frame_pacing.h | 30 +++++++++++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/src/rb4/frame_pacing.h b/src/rb4/frame_pacing.h
+index 0cef3a36..75540d78 100644
+--- a/src/rb4/frame_pacing.h
++++ b/src/rb4/frame_pacing.h
+@@ -16,6 +16,11 @@ namespace Rb4 {
+ // again now and then, in case only one song or a loading screen was slow. That is seen as a hitch
+ // when it was not (half the pictures until depth 2 is back), so it is only tried after a while
+ // without many late pictures at depth 2, less often each time, and given up after a few pictures.
++// A screen that follows the game (G-Sync, FreeSync, V-Sync off) misses no refresh: when drawing takes a
++// little too long at depth 1, every picture comes a little late, 200 a second instead of 240, and none
++// late enough to count. So the time a picture takes is looked at too, and depth 2 is tried: it is kept if
++// the pictures come faster then. If they do not (the driver's own limit, a graphics card that is not fast
++// enough), depth 1 is back, and depth 2 is tried less often each time.
+ class FramePacing {
+ public:
+     using Clock = std::chrono::steady_clock;
+@@ -36,8 +41,11 @@ public:
+         if (gap > std::chrono::milliseconds{200}) { // the first one, a pause, or a loading screen
+             rest = std::min(rest, kRestAfterGap);
+             left = std::min(left, rest);
++            wait = std::min(wait, kRestAfterGap);
++            wait_left = std::min(wait_left, wait);
+             return;
+         }
++        sum += gap;
+         late += gap > period * 3 / 2;
+         ++count;
+         // Nearly all of them late: every second refresh is missed, no need to see more.
+@@ -51,9 +59,25 @@ public:
+             return;
+         }
+         const bool at_ease = late * 7 <= most_late * 6;
++        const auto each = sum / count;
+         count = late = 0;
++        sum = {};
+         if (depth == 1 && slow) {
+             Deepen();
++        } else if (depth == 1) {
++            if (each > period * 21 / 20 && --wait_left <= 0) {
++                Deepen();
++                before = each;
++            }
++        } else if (before != Clock::duration{}) { // the first window of a try
++            if (each > before * 97 / 100) {
++                depth = 1;
++                wait_left = wait = std::min(wait * 2, kMaxRest);
++            } else {
++                wait = kFirstWait;
++                wait_left = 0;
++            }
++            before = {};
+         } else if (depth == 2 && !at_ease) { // depth 1 would be slower still
+             left = rest;
+         } else if (depth == 2 && --left <= 0) {
+@@ -65,17 +89,21 @@ private:
+     void Deepen() {
+         depth = 2;
+         count = late = 0;
++        sum = before = {};
+         rest = std::min(rest * 2, kMaxRest);
+         left = rest;
+     }
+ 
+     static constexpr int kWindow = 120, kFew = 24;
+-    static constexpr int kMaxRest = 1024, kRestAfterGap = 64;
++    static constexpr int kMaxRest = 1024, kRestAfterGap = 64, kFirstWait = 2;
+     Clock::duration period;
+     int most_late; // in a window
+     Clock::time_point last{};
+     int depth = 1, count = 0, late = 0;
+     int rest = 2, left = 0; // windows at depth 2
++    Clock::duration sum{};    // of a window's gaps
++    Clock::duration before{}; // a picture's time at depth 1, while depth 2 is tried for it
++    int wait = kFirstWait, wait_left = kFirstWait; // slow windows at depth 1 before the next try
+ };
+ 
+ } // namespace Rb4
+-- 
+2.43.0
+

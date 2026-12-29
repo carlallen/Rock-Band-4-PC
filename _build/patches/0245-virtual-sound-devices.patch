@@ -1,0 +1,101 @@
+From 955a471fb3e76641eea296ed4724dc9522fc4b90 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 15:58:15 -0500
+Subject: [PATCH] rb4native: the usual sound period on virtual devices, such as
+ SteelSeries Sonar (PR 42, Xyberlix)
+
+---
+ src/rb4native/host/audio_exclusive.cpp | 32 ++++++++++++++++++--------
+ 1 file changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/src/rb4native/host/audio_exclusive.cpp b/src/rb4native/host/audio_exclusive.cpp
+index 086e3fec..e26e5ee7 100644
+--- a/src/rb4native/host/audio_exclusive.cpp
++++ b/src/rb4native/host/audio_exclusive.cpp
+@@ -50,6 +50,7 @@ constexpr GUID kRenderClient = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0
+ constexpr GUID kPcm = {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+ constexpr GUID kIeeeFloat = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+ constexpr PROPERTYKEY kFriendlyName = {{0xA45C254E, 0xDF1C, 0x4EFD, {0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0}}, 14};
++constexpr PROPERTYKEY kEnumeratorName = {kFriendlyName.fmtid, 24};  // "USB", "HDAUDIO"
+ 
+ template <class T>
+ void Release(T*& object) {
+@@ -63,21 +64,32 @@ u32 NumberOption(const char* key, u32 fallback, u32 low, u32 high) {
+     return std::clamp(u32(std::max(0, std::atoi(text.c_str()))), low, high);
+ }
+ 
+-std::string NameOf(IMMDevice* device) {
++std::string TextOf(IMMDevice* device, const PROPERTYKEY& key) {
+     IPropertyStore* properties = nullptr;
+-    std::string name;
++    std::string found;
+     if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &properties))) {
+         PROPVARIANT value;
+         PropVariantInit(&value);
+-        if (SUCCEEDED(properties->GetValue(kFriendlyName, &value)) && value.vt == VT_LPWSTR && value.pwszVal) {
++        if (SUCCEEDED(properties->GetValue(key, &value)) && value.vt == VT_LPWSTR && value.pwszVal) {
+             char text[512] = {};
+             WideCharToMultiByte(CP_UTF8, 0, value.pwszVal, -1, text, int(sizeof(text)) - 1, nullptr, nullptr);
+-            name = text;
++            found = text;
+         }
+         PropVariantClear(&value);
+         properties->Release();
+     }
+-    return name;
++    return found;
++}
++
++std::string NameOf(IMMDevice* device) {
++    return TextOf(device, kFriendlyName);
++}
++
++// A program's own device, not hardware: SteelSeries Sonar, Voicemeeter, VB-Cable. Windows has their drivers under
++// "ROOT"; the name is for the others.
++bool IsVirtual(IMMDevice* device) {
++    const std::string where = TextOf(device, kEnumeratorName), name = NameOf(device);
++    return _stricmp(where.c_str(), "ROOT") == 0 || name.find("Virtual Audio") != std::string::npos;
+ }
+ 
+ struct Device {
+@@ -279,7 +291,8 @@ bool Open(Device& d, const std::string& wanted, bool log) {
+     return true;
+ }
+ 
+-// Through Windows' mixer, in its own format and in the shortest period it has with this device.
++// Through Windows' mixer, in its own format and in the shortest period it has with this device. The usual period with a
++// virtual one: SteelSeries Sonar takes 2 ms, but what it passes on to a stream was then without the game's sound.
+ bool OpenShared(Device& d, const std::string& wanted, bool log) {
+     WAVEFORMATEX* mixed = nullptr;
+     const auto failed = [&](const char* what, HRESULT result) {
+@@ -309,13 +322,14 @@ bool OpenShared(Device& d, const std::string& wanted, bool log) {
+     if (!CanRemap(d.channels) || !d.rate) return failed("its channels are not known here", E_FAIL);
+ 
+     // The period: Windows 10's drivers can have a shorter one than the usual 10 ms.
++    const bool is_virtual = IsVirtual(d.device);
+     UINT32 usual = 0, step = 0, shortest = 0, longest = 0;
+     IAudioClient3* newer = nullptr;
+     d.frames = 0;
+     if (SUCCEEDED(d.client->QueryInterface(kAudioClient3, reinterpret_cast<void**>(&newer))) && newer) {
+         result = newer->GetSharedModeEnginePeriod(mixed, &usual, &step, &shortest, &longest);
+         if (SUCCEEDED(result) && step && shortest) {
+-            const UINT32 asked = NumberOption("rb4_audio_device_frames", 128, 32, 2048);
++            const UINT32 asked = NumberOption("rb4_audio_device_frames", is_virtual ? usual : 128, 32, 2048);
+             const UINT32 period = std::clamp((asked + step - 1) / step * step, shortest, std::max(shortest, longest));
+             result = newer->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, mixed, nullptr);
+             if (SUCCEEDED(result)) d.frames = period;
+@@ -349,9 +363,9 @@ bool OpenShared(Device& d, const std::string& wanted, bool log) {
+     if (FAILED(result)) return failed("it cannot be started", result);
+     REFERENCE_TIME latency = 0;
+     d.client->GetStreamLatency(&latency);
+-    Log("audio: \"%s\" through Windows' mixer, %u Hz, %u channels; %u frames a period (%.1f ms; its shortest is %.1f ms), "
++    Log("audio: \"%s\"%s through Windows' mixer, %u Hz, %u channels; %u frames a period (%.1f ms; its shortest is %.1f ms), "
+         "%.1f ms by its own account",
+-        d.name.c_str(), d.rate, d.channels, d.frames, d.frames * 1000.0 / d.rate,
++        d.name.c_str(), is_virtual ? " (a virtual device)" : "", d.rate, d.channels, d.frames, d.frames * 1000.0 / d.rate,
+         (shortest ? shortest : d.frames) * 1000.0 / d.rate, double(latency) / 10000);
+     return true;
+ }
+-- 
+2.43.0
+

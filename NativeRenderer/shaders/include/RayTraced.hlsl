@@ -20,6 +20,20 @@ bool LoadRays(uint2 p, float depth, float3 normal, float smoothness)
 {
    uint2 size;
    gRays.GetDimensions(size.x, size.y);
+   if (size.x == 0u)
+   {
+      // No rays were sent: each part of the ray tracing is off (Start > Graphics).
+      for (uint k = 0; k < 4; ++k)
+      {
+         sRayAt[k] = int2(0, 0);
+         sRayShare[k] = 0.0f;
+      }
+      sRayNoOpen = true;
+      sRayOpen = 1.0f;
+      sRayBounce = 0.0f;
+      sRayReflection = 0.0f;
+      return false;
+   }
    // The rays' pixels are 2q + 1.
    float2 at = (float2(p) - 1.0f) * 0.5f;
    int2 first = int2(floor(at));
