@@ -92,7 +92,7 @@ inline bool ValidAddress(std::string_view typed) {
 inline constexpr std::array<const char*, kColors> kDefaultColors{"FF0000", "00FF00", "0000FF", "FFFF00", "FFFFFF"};
 
 // Until it is changed: a strip of 144 LEDs, eight groups of 16 (two of red, green, blue and yellow each, twice), and the
-// strobe between most of them. 17 and 18 show nothing.
+// strobe between them.
 // The game has the same (stage_kit_show.h).
 inline constexpr std::string_view kDefaultLeds =
     "1+2+9+10,3+4+11+12,5+6+13+14,7+8+15+16,"
@@ -103,7 +103,7 @@ inline constexpr std::string_view kDefaultLeds =
     "93+94+101+102,95+96+103+104,97+98+105+106,99+100+107+108,"
     "111+112+119+120,113+114+121+122,115+116+123+124,117+118+125+126,"
     "129+130+137+138,131+132+139+140,133+134+141+142,135+136+143+144,"
-    "35+36+53+54+71+72+73+74+91+92+109+110+127+128";
+    "17+18+35+36+53+54+71+72+73+74+91+92+109+110+127+128";
 
 // A light's LEDs as typed ("1, 2, 8-11", or nothing for none) as they are saved ("1+2+8-11", "-").
 inline std::string SavedLeds(std::string_view typed) {

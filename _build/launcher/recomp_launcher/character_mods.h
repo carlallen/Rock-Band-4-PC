@@ -19,9 +19,12 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "picture.h"
 
 namespace launcher::characters {
 
@@ -71,6 +74,10 @@ std::string CostumeDisplayName(const std::string& costume);
 // the game's index (GameDataRoot): the costumes no ready-made character wears whose model and colour map no other
 // character's costume shares. Characters it changes are saved. False when the game's index could not be read.
 bool AssignCostumes(const std::filesystem::path& exe_dir, Library& library, std::string* error);
+
+// The game's Rock Band 4 logo (its red one, rb4_logo_red_ui), or the Rivals expansion's, from the player's game files,
+// without the clear space around it; nullopt if they are not there or cannot be read.
+std::optional<Rgba> GameLogo(const std::filesystem::path& exe_dir, bool rivals);
 
 // The build (mods\main_ps4.hdr and mods\mods_ps4_0.ark), on a thread of its own. With no character on, the two files
 // are deleted. Each character's error is set by it (empty when built).

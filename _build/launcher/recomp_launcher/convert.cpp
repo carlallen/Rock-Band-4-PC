@@ -44,6 +44,50 @@ std::string Utf8Of(const fs::path& path) {
   return std::string(text.begin(), text.end());
 }
 
+// Windows lets nobody rename a folder while a program has a file or a folder in it open, and an antivirus, the search
+// index or an Explorer window looks into a new one right after it is written: a moment later it can be renamed.
+bool HeldOpen(const std::error_code& ec) {
+#ifdef _WIN32
+  if (ec.value() == ERROR_ACCESS_DENIED || ec.value() == ERROR_SHARING_VIOLATION || ec.value() == ERROR_DIR_NOT_EMPTY) return true;
+#endif
+  return ec == std::errc::permission_denied;
+}
+
+// A finished song's folder `part` to `target`, in place of what is there. Tried for some seconds while something holds
+// one of them open; then copied, which that does not keep from it.
+void MoveIntoPlace(const fs::path& part, const fs::path& target, const std::atomic<bool>& cancel, std::error_code& ec) {
+  constexpr auto kMost = std::chrono::seconds(5);
+  const auto start = std::chrono::steady_clock::now();
+  int tries = 0;
+  for (;;) {
+    ++tries;
+    fs::remove_all(target, ec);
+    if (!ec) fs::rename(part, target, ec);
+    if (!ec) {
+      if (tries > 1) Log("convert: %s was held open by another program: in place after %d tries", Utf8Of(target).c_str(), tries);
+      return;
+    }
+    if (!HeldOpen(ec) || cancel || std::chrono::steady_clock::now() - start > kMost) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(std::min(50 * tries, 500)));
+  }
+  if (!HeldOpen(ec)) return;
+  const std::string why = ec.message();
+  fs::copy(part, target, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+  std::error_code ignored;
+  if (ec) {
+    fs::remove_all(target, ignored);  // no half song
+    return;
+  }
+  // What is still held of it stays for now, but not as an add-on: that is what its param.sfo makes it.
+  fs::remove(part / "sce_sys" / "param.sfo", ignored);
+  for (int i = 0; i < 10; ++i) {
+    fs::remove_all(part, ignored);
+    if (!ignored) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  Log("convert: %s: held open by another program (%s): copied into place", Utf8Of(target).c_str(), why.c_str());
+}
+
 fs::path PathOf(const std::string& utf8) { return fs::path(std::u8string(utf8.begin(), utf8.end())); }
 
 std::string Lower(std::string text) {
@@ -707,12 +751,14 @@ constexpr KnownSourceName kKnownSources[] = {
     {"st", "Stage Tour"},
     {"stdlc", "Stage Tour DLC"},
     {"djh", "DJ Hero"},
+    {"fnfestival", "Fortnite Festival"},
 };
 // Other codes and names community songs have for them, as their letters and digits (song_sources.cpp, PortedCode).
 constexpr KnownSourceName kOtherCodes[] = {
     {"gdrb", "greenday"},     {"rbgd", "greenday"},      {"greendayrb", "greenday"}, {"greendayrockba", "greenday"},
     {"rockbandgreenday", "greenday"}, {"greendayrockband", "greenday"},
     {"bandhero2", "bh2"},     {"bandheroii", "bh2"},     {"lrb", "lego"},
+    {"fnf", "fnfestival"},    {"fortnitefestival", "fnfestival"},
 };
 
 std::string LowerAscii(std::string text) {
@@ -1138,10 +1184,7 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
     part += ".part";
     fs::remove_all(part, ec);
     fs::copy(song, part, fs::copy_options::recursive, ec);
-    if (!ec) {
-      fs::remove_all(target, ec);
-      fs::rename(part, target, ec);
-    }
+    if (!ec) MoveIntoPlace(part, target, cancel_, ec);
     if (ec) {
       std::error_code ignored;
       fs::remove_all(part, ignored);

@@ -1,0 +1,116 @@
+From 64dbeec6809412d91a2e48d83d15534892d0f035 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:20:15 -0800
+Subject: [PATCH] rb4native: Skip Song Outro: from a song's end straight back
+ to the Music Library, without the closing shot
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/rb4native/host/play_options.cpp  |  3 ++-
+ src/rb4native/host/play_options.h    |  1 +
+ src/rb4native/host/settings_page.cpp |  1 +
+ src/rb4native/host/stage.cpp         | 21 +++++++++++++++++++++
+ src/rb4native/host/start_menu.cpp    |  3 ++-
+ 5 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/src/rb4native/host/play_options.cpp b/src/rb4native/host/play_options.cpp
+index 7de7582d..fd523e63 100644
+--- a/src/rb4native/host/play_options.cpp
++++ b/src/rb4native/host/play_options.cpp
+@@ -53,7 +53,8 @@ constexpr u32 kAll = Bit(PlayOption::Count) - 1;
+ constexpr u32 kDefaults = kAll & ~(Bit(PlayOption::PracticeOverdrive) | Bit(PlayOption::SameTrackSpeed) |
+                                    Bit(PlayOption::StartOnExpert) | Bit(PlayOption::PrecisionMode) |
+                                    Bit(PlayOption::FullComboMarker) | Bit(PlayOption::DrunkMode) |
+-                                   Bit(PlayOption::BlackBackground) | Bit(PlayOption::TwoGuitars));
++                                   Bit(PlayOption::BlackBackground) | Bit(PlayOption::TwoGuitars) |
++                                   Bit(PlayOption::SkipSongOutro));
+ 
+ template <typename F>
+ F* Game(u64 at) {
+diff --git a/src/rb4native/host/play_options.h b/src/rb4native/host/play_options.h
+index a9cd4f77..7b770e9f 100644
+--- a/src/rb4native/host/play_options.h
++++ b/src/rb4native/host/play_options.h
+@@ -29,6 +29,7 @@ enum class PlayOption : u32 {
+     StreakPattern,
+     RockudramaDiscSongs,
+     TwoGuitars,
++    SkipSongOutro,
+     Count,
+ };
+ 
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index 8ee5d1ba..30bc631a 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -276,6 +276,7 @@ Category Gameplay() {
+                 OptionRow("Start on Expert", PlayOption::StartOnExpert),
+                 OptionRow("Precision Mode", PlayOption::PrecisionMode),
+                 OptionRow("Rockudrama Disc Songs", PlayOption::RockudramaDiscSongs),
++                OptionRow("Skip Song Outro", PlayOption::SkipSongOutro),
+                 {Row::Header, "Without Scores"},
+                 OptionRow("Two Guitars", PlayOption::TwoGuitars),
+                 OptionRow("Drunk Mode", PlayOption::DrunkMode),
+diff --git a/src/rb4native/host/stage.cpp b/src/rb4native/host/stage.cpp
+index f18324a0..fc49ec8a 100644
+--- a/src/rb4native/host/stage.cpp
++++ b/src/rb4native/host/stage.cpp
+@@ -9,6 +9,7 @@
+ //   101dc29 the choice of the next song's venue (101dc90), which then is asked (101df00) whether it may be: whether the
+ //           player has it and the song's band fits it.
+ //   104a88c the shake of the venue's camera (camera_shake.h)
++//   9fe4c0  the shot that ends a show, "gig_outro": asked for by 973439, 9dd604, a26c26 and a285f0
+ //
+ //   an entity: +0xb0 its objects (+0x08 their list; the first the root), +0x120 its file (+0x08 the path)
+ //   an object: +0x38 and +0x40 its components (24 bytes: address, class, kind) and their number
+@@ -365,6 +366,19 @@ SYSV void Shake(u8* state, const float* max_angles, float* position, float* angl
+     shake.Update(Game<ShakeStep>(kShakeStep), state, max_angles, position, angles, frequency, amplitude, passed, now);
+ }
+ 
++// ---- The closing shot ----
++// Going back to the Music Library after a song waits for a shot of the group "gig_outro", picked at random: of the big club's
++// three one is 4 seconds and two are 13.3. 9fe4c0 asks for it and says whether there is one; without one, the callers that
++// wait for it go straight on (a285f0, online, does not look at the answer). So with Skip Song Outro there is none. Online the
++// others see theirs, so there it is as the game has it.
++constexpr u64 kStartOutro = 0x9FE4C0;
++
++SYSV bool StartOutro() {
++    if (!IsOn(PlayOption::SkipSongOutro) || Online()) return Game<SYSV bool()>(kStartOutro)();
++    Log("stage: no closing shot: straight on");
++    return false;
++}
++
+ // ---- The venue ----
+ SYSV const char* PickVenue(void* select, bool* random) {
+     const char* own = Game<SYSV const char*(void*, bool*)>(kPickVenue)(select, random);
+@@ -478,6 +492,13 @@ void PatchStage() {
+     RedirectCalls("venue", venue);
+     const GameCall shake[] = {{0x104A88C, kShakeStep, reinterpret_cast<void*>(&Shake)}};
+     RedirectCalls("camera shake", shake);
++    // Two call it, two have its address ("lea rax, [rip + ...]": from its third byte on it is as long as a call).
++    void* const outro = reinterpret_cast<void*>(&StartOutro);
++    const GameCall outros[] = {{0x973439, kStartOutro, outro},
++                               {0xA285F0, kStartOutro, outro},
++                               {0x9DD604 + 2, kStartOutro, outro, 0x05},
++                               {0xA26C26 + 2, kStartOutro, outro, 0x05}};
++    RedirectCalls("the closing shot", outros);
+ }
+ 
+ } // namespace rb4
+diff --git a/src/rb4native/host/start_menu.cpp b/src/rb4native/host/start_menu.cpp
+index 525be0c6..4f420b19 100644
+--- a/src/rb4native/host/start_menu.cpp
++++ b/src/rb4native/host/start_menu.cpp
+@@ -164,7 +164,8 @@ SYSV Node* Option(Node* result, Array* command) {
+                                              "Start on Expert", "Precision Mode", "Mute on Miss",
+                                              "Overstrum Sound", "Whammy Bend", "Menu Crowd", "Hit Effects",
+                                              "Track Shine", "Full Combo Marker", "Solo Callouts", "HUD",
+-                                             "Drunk Mode", "Black Background", "Streak Pattern", "Rockudrama Disc Songs", "Two Guitars"};  // the same in the launcher's script
++                                             "Drunk Mode", "Black Background", "Streak Pattern", "Rockudrama Disc Songs", "Two Guitars",
++                                             "Skip Song Outro"};  // the same in the launcher's script
+     static_assert(std::size(kNames) == size_t(PlayOption::Count));
+     const s32 number = command->size > 1 && command->nodes[1].type == kInt ? command->nodes[1].integer : -1;
+     *result = Int(0);
+-- 
+2.43.0
+

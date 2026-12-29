@@ -219,8 +219,11 @@ foreach ($part in 'build', 'launcher\launcher_build', 'online\somp\build', 'onli
 # --- 3. RB4.exe ---
 Step 3 'Compiling RB4.exe (20-60 minutes the first time, then only what changed)'
 $build = Join-Path $Root 'build'
+# AMD FSR 4 needs the headers of AMD's FSR SDK: its folder Kits\FidelityFX. Given each time, as CMake keeps the last one.
+$fsrSdk = "$env:RB4_FSR_SDK".Replace('\', '/')
+if (-not $fsrSdk) { Say 'AMD FSR 4 is left out (RB4_FSR_SDK is not set); FSR 3.1 is in' 'DarkGray' }
 if ((Run $BuildLog 'cmake' @('-S', '.', '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-            '-DCMAKE_C_COMPILER=clang-cl', '-DCMAKE_CXX_COMPILER=clang-cl', '-DENABLE_DISCORD_RPC=OFF')) -ne 0) {
+            '-DCMAKE_C_COMPILER=clang-cl', '-DCMAKE_CXX_COMPILER=clang-cl', '-DENABLE_DISCORD_RPC=OFF', "-DRB4_FSR_SDK:PATH=$fsrSdk")) -ne 0) {
     Finish 30 'the game could not be configured (see build.log)'
 }
 # RB4.exe alone (the RB4Native target): the game's own code run natively, with the renderer. It also installs the game.

@@ -23,6 +23,11 @@ struct Response {
 // (on Windows each step of it), 0 for the usual times.
 Response Get(const std::string& url, const char* accept = nullptr, int seconds = 0);
 
+// One request to a device in the home (a Philips Hue bridge): no proxy, no redirects, a few seconds at most, and over
+// HTTPS its certificate is not checked, as such a device signs its own. `headers`: "Name: value" each.
+Response AskDevice(const std::string& url, const char* method, const std::vector<std::string>& headers = {},
+                   const std::string& body = {});
+
 // GET into `file`, following redirects (GitHub's assets redirect to their storage). `progress` gets the bytes so far
 // and the total (0 if unknown). Stops when `cancel` becomes true. False with `error` set when it did not complete.
 bool Download(const std::string& url, const std::filesystem::path& file,

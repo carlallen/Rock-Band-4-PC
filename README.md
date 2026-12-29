@@ -58,7 +58,10 @@ The game is drawn by this project's own renderer, not by PS4 graphics emulation.
 - **NVIDIA Reflex** for less delay on GeForce cards.
 - **Quality settings:** detail level, shadows, ambient occlusion, fog and light beams, bloom, depth of field,
   antialiasing, texture filtering and sharpness, and HDR (experimental).
-- **AMD FSR 3.1** for the stage, the band and the crowd: finer edges, at the full size (Native) or enlarged to it.
+- **AMD FSR** for the stage, the band and the crowd, the note tracks and the menus' moving backgrounds: finer edges, at
+  the full size (Native) or enlarged to it. The note tracks are always drawn at the full size. It is FSR 3.1, or FSR 4 on
+  the Radeon cards that have it. FSR 4 needs AMD's `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll` in
+  the folder `upscaling\` next to the game, and an `RB4.exe` built with AMD's SDK ([For developers](#for-developers)).
 - **AMD FSR 1**, sharpening and brightness.
 
 ## Instruments and controls
@@ -85,6 +88,8 @@ Up to **four players**, each with their own controller and instrument. Set them 
 
 - **MIDI kits:** turn yours on under Controls → MIDI drums. Most need no setup, and any pad can be assigned by hitting it.
 - Pads can also be menu buttons, and cymbals can have buttons or keys of their own.
+- **Xbox 360, PS3 and Wii Rock Band kits:** each pad, cymbal and pedal can play another lane. Under Controls, choose the
+  lane, then hit the pad.
 - In the menus, hit the green pad again and again (a roll) where the game wants green held, as to ready up online.
 - Each pad can have its own lightest hit, and hits that one pad sets off on another can be ignored.
 - **Expert+:** converted Clone Hero songs with notes for a second kick pedal get an Expert+ row under Expert.
@@ -112,9 +117,13 @@ They are in the main menu too: Settings > **RB4PC Settings**.
 - **HUD:** hide it, or move and hide its parts one by one.
 - **Track:** hit effects, track shine, full combo marker, solo callouts, the blue streak pattern, note colors, and the
   highway: your track skin, black, or a PNG of your own from `highways\`.
-- **Stage:** the venue, its frame rate and filters, a black background, Performance Mode, and the main menu's theme and logo.
+- **Stage:** the venue (Random plays none twice until all have been seen), its frame rate and filters, a black background,
+  Performance Mode, the main menu's theme, and the logo: one of Rock Band 4 PC's five, or the game's own Rock Band 4 or
+  Rivals one.
 - **Graphics:** the settings from the main menu's Settings > Graphics that need no restart.
 - **Lyrics Color:** the color of the karaoke lyrics as they are sung.
+- **Skip Song Outro** (Gameplay > More Options): back to the Music Library at once after a song, without the closing shot.
+  Off by default. Online the shot always plays.
 
 Songs played below 100% speed, with autoplay, in Drunk Mode, or on bass with Two Guitars don't save a score.
 
@@ -131,6 +140,7 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
 - Invisible in Steam? Friends can't find you then, but your PC still joins them. At least one of you has to be visible.
 - One player per PC. Up to three players have been tested together.
 - **Setlist length** (Create Session): one, two or three songs for each player.
+- Everyone sees each player's track in the note colors that player chose. All of you need version 1.4.9 or later for it.
 - Online and offline play share one save and your trophies.
 - It never contacts Sony or Harmonix.
 - Playing over a VPN works too, with the files in `online\`.
@@ -148,16 +158,21 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
   songs, with character moods, camera cuts and lip-sync.
 - **Song sources:** the song list shows where each song comes from, such as Rock Band DLC by game, Rock Band Network,
   Guitar Hero by game, Fortnite Festival, Clone Hero, or a source you choose.
+- **New songs:** sorted by song source, the song list starts with the songs you added last (up to 50), under "Newly
+  Acquired". More than 50 added together go straight under their own source.
 - **Charter:** the chosen song shows who charted it, between the artist and your score.
 - **Song search:** start typing in the song list and the search opens. Backspace deletes, and Enter finishes. Keys that
   play as a controller (Controls > Keyboard) only type once it is open.
 - **Stage Kit** (Settings → Stage Kit): lights in your room follow the song, as a Rock Band Stage Kit does: a WLED device, which
   can turn on and off with the game, or a program that takes its commands from the network, such as [StageKitPied](https://github.com/Blasteroids/StageKitPied).
+  [How to build and set it up](STAGE_KIT.md).
+- **Philips Hue** (Settings → Stage Kit): your Hue lights follow the song too, through their bridge. [How to set it up](PHILIPS_HUE.md).
 - **Lyrics on screen** (Settings → General): karaoke while you play, for songs with vocals.
 - **Song title stays on screen** (Settings → General): the title and artist, for the whole song.
 - **Custom characters:** add Guitar Hero World Tour: Definitive Edition character mods on the **Mods** tab, about ten at
   once. Pick the character's costume in the Rock Shop, then wear head 6 (female) or head 7 (male) and the Messy Short hair.
 - **Rock Shop: everything unlocked** (Settings → General): every outfit piece, instrument and track skin free.
+- **Venues: all unlocked** (Settings → General): the venues that Rockudrama opens, open from the start. On by default.
 
 ## Made for PC
 
@@ -165,7 +180,8 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
 - **Discord status** shows the song and artist you are playing.
 - **Your name in the game** is the launcher's profile name.
 - **On-screen buttons** show the fret colors, or the buttons of your controller.
-- **Main menu:** Quit Game is at the bottom, and Get More Songs is gone, since there is no PlayStation Store on PC.
+- **Main menu:** Quit Game is at the bottom, and Get More Songs is gone, since there is no PlayStation Store on PC. So are
+  Get More Songs in the song list and the DLC suggestions in the results after a song.
 - **Everything of yours** is in `user\` next to the game: saves, characters, online accounts and backups. An older
   version's `userdata\` is moved there. Logs are in `logs\`.
 
@@ -189,7 +205,6 @@ and `launcher_*.log` (the launcher).
   keyboards** are new. If yours isn't seen, send the launcher's log.
 - **Online:** four players and vocals haven't been tested. Leaderboards, crews and the store aren't there.
 - The first songs after an update can stutter while shaders compile again.
-- Moving between some song previews in the song list can crash the game (seen from *Beetlebum* to *Lithium*).
 - Custom characters' hair doesn't swing, and mods that use Guitar Hero's own skeleton (no `.ske.xen`) can't be added.
 
 ## Credits
@@ -234,9 +249,32 @@ and `launcher_*.log` (the launcher).
   - Overdrive with the voice from a short shout ([#46](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/46))
   - every RB4PC Settings option in the main menu, and arrows and scroll bars for the mouse ([#47](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/47))
   - wireless controllers stay on while nobody uses them ([#48](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/48))
-- [carlallen](https://github.com/carlallen): hid Get More Songs, Stage Kit lights ([#49](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/49))
-  ([#8](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/8)) and fixed the black screen with sound
-  ([#9](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/9)).
+  - Philips Hue lights ([#50](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/50))
+  - no stop at the last step of an add-on's conversion ([#51](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/51))
+  - each MIDI pad's hits next to its lightest hit ([#71](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/71))
+- [carlallen](https://github.com/carlallen): hid Get More Songs ([#8](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/8)),
+  fixed the black screen with sound ([#9](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/9)), and the Stage Kit lights
+  and their guide ([#49](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/49)).
+- [Phaedrus88](https://github.com/Phaedrus88):
+  - no crash between some song previews ([#52](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/52))
+  - text as large above 1080p as at it, and sharp ([#53](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/53))
+  - no mixed first picture of a venue ([#54](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/54))
+  - add-ons scanned in under a second ([#55](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/55))
+  - Skip Song Outro ([#56](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/56))
+  - a faster start ([#57](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/57))
+  - no ways to the PlayStation Store in the song list and results ([#58](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/58))
+  - Fortnite Festival's other song codes ([#59](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/59))
+  - PS3 and Wii Rock Band kits in the menus ([#60](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/60))
+  - choosing what each pad of a real kit plays ([#61](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/61))
+  - the newest songs first ([#62](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/62))
+  - your own library as menu music ([#63](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/63))
+  - hiding the activity box ([#64](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/64))
+  - AMD FSR 3.1 for the note tracks and menus ([#65](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/65))
+  - a full skip of the intro ([#66](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/66))
+  - the game's own logos ([#67](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/67))
+  - all venues unlocked ([#68](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/68))
+  - random venues that do not repeat ([#69](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/69))
+  - AMD FSR 4 ([#70](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/70))
 - The players who sent logs, and play tested
 
 **Repositories this project uses**
@@ -255,7 +293,9 @@ Thanks also to the Guitar Hero World Tour: Definitive Edition modding community,
 ## For developers
 
 You need Windows with **Visual Studio 2022 or later Build Tools** (C++, plus the **C++ Clang Compiler for Windows**
-component), CMake, Ninja and Git. Then run `_build\build_all.bat`. The first build takes 20 to 60 minutes. It:
+component), CMake, Ninja and Git. For AMD FSR 4, also unpack AMD's FSR SDK 2.4.0 and set the environment variable
+`RB4_FSR_SDK` to its folder `Kits\FidelityFX`; without it the game is built with FSR 3.1 alone, and the build says so.
+Then run `_build\build_all.bat`. The first build takes 20 to 60 minutes. It:
 
 1. clones [mothership-q/shadPS4-rb4](https://github.com/mothership-q/shadPS4-rb4) (branch `rb4dx`, commit `39e61201`)
    into `_build\src` and applies `_build\patches\` in order;

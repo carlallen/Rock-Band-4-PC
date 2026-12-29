@@ -123,10 +123,12 @@ inline constexpr std::array<Language, 0> kLanguages{};
 // drawn there for this game): AMD FSR 1 (rb4_fsr) for a picture smaller than the window.
 // Settings > Game also: the Rock Shop with everything unlocked (rb4_rock_shop_unlocked: the game's own Rock Shop cheat,
 // any piece taken free).
-inline constexpr std::array<Toggle, 14> kToggles{{
+inline constexpr std::array<Toggle, 17> kToggles{{
     {.cvar = "rb4_discord_presence", .default_value = true, .group = ToggleGroup::kGame},
     {.cvar = "rb4_fsr", .default_value = false, .group = ToggleGroup::kUpscaling},
     {.cvar = "rb4_rock_shop_unlocked", .default_value = false, .group = ToggleGroup::kGame},
+    // RB4.exe's (stage.cpp): the venues that Rockudrama opens, open from the start.
+    {.cvar = "rb4_venues_unlocked", .default_value = true, .group = ToggleGroup::kGame},
     // RB4.exe's (runtime.cpp): the ding of a star earned in a song.
     {.cvar = "rb4_star_sound", .default_value = true, .group = ToggleGroup::kGame},
     // The launcher's own (character_mods.cpp, KeepSongTitle): a changed game file in mods\.
@@ -138,12 +140,17 @@ inline constexpr std::array<Toggle, 14> kToggles{{
     {.cvar = "rb4_lyrics_one_line", .default_value = false, .group = ToggleGroup::kGame, .needs = "rb4_lyrics"},
     // RB4.exe's (input/instrument_report.cpp).
     {.cvar = "rb4_swap_cymbals", .default_value = false, .group = ToggleGroup::kGame},
+    // RB4.exe's (intro.cpp).
     {.cvar = "rb4_skip_intro", .default_value = false, .group = ToggleGroup::kGame},
+    // RB4.exe's (activity_box.cpp), also in the main menu's RB4PC Settings.
+    {.cvar = "rb4_hide_activity", .default_value = false, .group = ToggleGroup::kGame},
     // RB4.exe's (stage_kit.cpp): a song's lights for lights in the room.
     {.cvar = "rb4_stage_kit_broadcast", .default_value = false, .group = ToggleGroup::kStageKit},
     {.cvar = "rb4_stage_kit_wled", .default_value = false, .group = ToggleGroup::kStageKit},
     // The launcher's own (App::WledPower): the WLED device on while the game runs.
     {.cvar = "rb4_wled_power", .default_value = false, .group = ToggleGroup::kStageKit, .needs = "rb4_stage_kit_wled"},
+    // RB4.exe's (hue.cpp): the same lights on a Philips Hue bridge's.
+    {.cvar = "rb4_stage_kit_hue", .default_value = false, .group = ToggleGroup::kStageKit},
 }};
 inline constexpr bool kHasModPacks = false;
 // The Convert tab: Clone Hero songs made into Rock Band 4 add-on folders by the LibForge fork's ForgeTool
@@ -175,9 +182,10 @@ inline constexpr std::array<const char*, 2> kAutoStrumValues{"off", "on"};
 // output's gamma, a step 0.08), and trilinear filtering for the scene's textures. Anisotropic filtering is the
 // launcher's own row (anisotropic_override), which the game reads too.
 inline constexpr std::array<const char*, 4> kSharpeningValues{"off", "low", "medium", "high"};
-// AMD FSR 3.1 for the venue, the band and the crowd (RB4.exe's rb4/renderer/temporal.h), Settings > Graphics too.
+// AMD FSR 3.1 for the venue, the band and the crowd, the menus' background and the note tracks (RB4.exe's
+// rb4/renderer/temporal.h and tracks.h), Settings > Graphics too.
 inline constexpr std::array<const char*, 5> kFsr3Values{"off", "native", "quality", "balanced", "performance"};
-// At most 6 values a row (GameTexts::choice_values).
+// At most 7 values a row (GameTexts::choice_values).
 inline constexpr std::array<const char*, 5> kBrightnessValues{"-2", "-1", "0", "1", "2"};
 inline constexpr std::array<const char*, 2> kTextureFilteringValues{"game", "trilinear"};
 // The keyboard's player (Controls > Keyboard > Player; RB4.exe's pad library gives it the keyboard).
@@ -193,17 +201,19 @@ inline constexpr std::array<const char*, 2> kHdrValues{"off", "on"};
 inline constexpr std::array<const char*, 4> kReflexValues{"auto", "off", "on", "boost"};
 inline constexpr std::array<const char*, 5> kHdrWhiteValues{"100", "150", "200", "250", "300"};
 inline constexpr std::array<const char*, 6> kHdrPeakValues{"400", "600", "800", "1000", "1500", "2000"};
-// Settings > General > Launcher logo: the Home page's (recomp_launcher/resources.h's IDR_LOGO_COLOR and those after it).
-inline constexpr std::array<const char*, 5> kLogoValues{"color", "color_outlined", "black_outlined",
-                                                       "black_white_text", "black"};
+// Settings > General > Launcher logo: the Home page's (App::HomePage): Rock Band 4 PC's (recomp_launcher/resources.h's
+// IDR_LOGO_COLOR and those after it), then the game's own two from the player's files (character_mods.h's GameLogo).
+inline constexpr std::array<const char*, 7> kLogoValues{"color", "color_outlined", "black_outlined",
+                                                       "black_white_text", "black", "rb4", "rivals"};
+inline constexpr int kGameLogoValues = 5;  // where those begin
 // Settings > General > Guitar timing (RB4.exe's guitar_timing.cpp): how guitar and bass notes are judged, the game's
 // way or Clone Hero's.
 inline constexpr std::array<const char*, 2> kGuitarTimingValues{"game", "casual"};
 // Settings > General > Guitar effects switch (RB4.exe's launcher_mode.cpp): the switch of a Rock Band guitar, or one
 // position for every guitar.
 inline constexpr std::array<const char*, 6> kGuitarEffectsValues{"switch", "none", "wah", "echo", "vibe", "chorus"};
-// Settings > General > Menu music (RB4.exe's menu_music.h).
-inline constexpr std::array<const char*, 4> kMenuMusicValues{"game", "original", "rivals", "all"};
+// Settings > General > Menu music (RB4.exe's menu_music.h, and library_music.cpp for "library").
+inline constexpr std::array<const char*, 5> kMenuMusicValues{"game", "original", "rivals", "all", "library"};
 inline constexpr std::array<Choice, 37> kChoices{{
     {.cvar = "rb4_player1_instrument", .values = kInstrumentValues, .default_value = "controller", .group = ToggleGroup::kControlsGlyphs, .quoted = true},
     {.cvar = "rb4_player2_instrument", .values = kInstrumentValues, .default_value = "controller", .group = ToggleGroup::kControlsGlyphs, .quoted = true},
@@ -305,7 +315,7 @@ struct GameTexts {
   std::array<const char*, kToggles.size()> toggle_help{};
   std::array<const char*, kChoices.size() * 2> choices{};
   std::array<const char*, kChoices.size()> choice_help{};
-  std::array<std::array<const char*, 6>, kChoices.size()> choice_values{};
+  std::array<std::array<const char*, 7>, kChoices.size()> choice_values{};
   const char* done_title = nullptr;
   const char* done_text = nullptr;
   const char* dlc_where = nullptr;

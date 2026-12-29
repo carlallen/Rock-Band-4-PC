@@ -72,6 +72,7 @@ private:
         std::optional<uint32_t> show_songs; // their game can vote; how long the shows they lead are
         std::vector<ShowSongs::Known> show_known; // of the songs asked about; empty until answered
         std::optional<size_t> show_vote;
+        NoteColors note_colors; // the game's own until theirs says so
         std::optional<bool> two_guitars; // their switch; empty: a game that does not know the band's
     };
 
@@ -198,8 +199,10 @@ private:
     // Play a Show: show.cpp.
     bool OnTwoGuitars(RakNet::BitStream& data, MemberEntry& member);
     bool band_two_guitars = false;
+    bool OnNoteColors(RakNet::BitStream& data, MemberEntry& member);
     bool OnShowMessage(std::string_view name, RakNet::BitStream& data, MemberEntry& member);
-    void SendNumbers(const char* name, const ShowNumbers& numbers);
+    void SendNumbers(const char* name, const ShowNumbers& numbers); // to the band
+    void SendNumbers(const char* name, const ShowNumbers& numbers, RakNet::RakNetGUID to);
     void StartShow();
     void AskShowSongs();
     void OfferShowSongs();

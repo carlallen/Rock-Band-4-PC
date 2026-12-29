@@ -1,5 +1,6 @@
 #include "messages.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "RakString.h"
@@ -422,6 +423,10 @@ bool Fields(F& f, Is<ShowSongs> auto& m) {
     return true;
 }
 template <class F>
+bool Fields(F& f, Is<NoteColors> auto& m) {
+    return std::all_of(m.lanes.begin(), m.lanes.end(), [&](auto& color) { return f(color); });
+}
+template <class F>
 bool Fields(F& f, Is<ShowVote> auto& m) {
     return All(f, m.vote, m.option);
 }
@@ -540,6 +545,7 @@ SOMP_MESSAGE(PhraseReport)
 SOMP_MESSAGE(BigEndingReport)
 SOMP_MESSAGE(ShowLength)
 SOMP_MESSAGE(ShowSongs)
+SOMP_MESSAGE(NoteColors)
 SOMP_MESSAGE(ShowVote)
 #undef SOMP_MESSAGE
 

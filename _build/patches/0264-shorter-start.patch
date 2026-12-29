@@ -1,0 +1,335 @@
+From 9e5319fa8b37e972f0a596a038bfb0b8356dfe56 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:21:23 -0800
+Subject: [PATCH] rb4: shorter waits while the game starts: the processor's
+ clock, the monitor's modes, files that are not there, the modules and the
+ sound banks
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/common/rdtsc.cpp                   | 50 ++++++--------------
+ src/core/libraries/videoout/driver.cpp |  7 ++-
+ src/rb4native/host/lib_files.cpp       | 65 ++++++++++++++++++++++++++
+ src/rb4native/host/lib_time.cpp        | 15 +++---
+ src/rb4native/host/runtime.cpp         | 17 +++++++
+ src/rb4native/loader/ps4_module.cpp    |  9 +++-
+ src/sdl_window.cpp                     |  8 +++-
+ 7 files changed, 121 insertions(+), 50 deletions(-)
+
+diff --git a/src/common/rdtsc.cpp b/src/common/rdtsc.cpp
+index 48d1b7a4..915b74bf 100644
+--- a/src/common/rdtsc.cpp
++++ b/src/common/rdtsc.cpp
+@@ -1,59 +1,35 @@
+ // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <chrono>
+ #include <thread>
+ #include "common/rdtsc.h"
+ #include "common/uint128.h"
+ 
+-#ifdef _WIN64
+-#include <windows.h>
+-#endif
+-
+ namespace Common {
+ 
+-static constexpr size_t SecondToNanoseconds = 1000000000ULL;
+-
+ template <u64 Nearest>
+ static u64 RoundToNearest(u64 value) {
+     const auto mod = value % Nearest;
+     return mod >= (Nearest / 2) ? (value - mod + Nearest) : (value - mod);
+ }
+ 
+-static u64 GetTimeNs() {
+-#ifdef _WIN64
+-    // GetSystemTimePreciseAsFileTime returns the file time in 100ns units.
+-    static constexpr u64 Multiplier = 100;
+-    // Convert Windows epoch to Unix epoch.
+-    static constexpr u64 WindowsEpochToUnixEpoch = 0x19DB1DED53E8000LL;
+-    FILETIME filetime;
+-    GetSystemTimePreciseAsFileTime(&filetime);
+-    return Multiplier * ((static_cast<u64>(filetime.dwHighDateTime) << 32) +
+-                         static_cast<u64>(filetime.dwLowDateTime) - WindowsEpochToUnixEpoch);
+-#elif defined(__APPLE__)
+-    return clock_gettime_nsec_np(CLOCK_REALTIME);
+-#else
+-    timespec ts;
+-    clock_gettime(CLOCK_REALTIME, &ts);
+-    return ts.tv_sec * SecondToNanoseconds + ts.tv_nsec;
+-#endif
+-}
++// rb4: both clocks as the program starts. The window and the graphics device come before the frequency is asked for, so
++// that the 100 ms it is measured over have usually passed by then.
++static const auto program_time = (FencedRDTSC(), std::chrono::steady_clock::now());
++static const u64 program_tsc = FencedRDTSC();
+ 
+ u64 EstimateRDTSCFrequency() {
+-    // Discard the first result measuring the rdtsc.
+-    FencedRDTSC();
+-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+-    FencedRDTSC();
+-
+-    // Get the current time.
+-    const auto start_time = GetTimeNs();
+-    const u64 tsc_start = FencedRDTSC();
+-    // Wait for 100 milliseconds.
+-    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+-    const auto end_time = GetTimeNs();
++    using Clock = std::chrono::steady_clock;
++    if (const auto passed = Clock::now() - program_time; passed < std::chrono::milliseconds{100}) {
++        std::this_thread::sleep_for(std::chrono::milliseconds{100} - passed);
++    }
++    const auto end_time = Clock::now();
+     const u64 tsc_end = FencedRDTSC();
+     // Calculate differences.
+-    const u64 tsc_diff = tsc_end - tsc_start;
+-    const u64 tsc_freq = MultiplyAndDivide64(tsc_diff, 1000000000ULL, end_time - start_time);
++    const u64 tsc_diff = tsc_end - program_tsc;
++    const u64 tsc_freq = MultiplyAndDivide64(tsc_diff, 1000000000ULL,
++                                             u64(std::chrono::nanoseconds(end_time - program_time).count()));
+     return RoundToNearest<100'000>(tsc_freq);
+ }
+ 
+diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
+index a9661bc7..703cb42c 100644
+--- a/src/core/libraries/videoout/driver.cpp
++++ b/src/core/libraries/videoout/driver.cpp
+@@ -443,8 +443,11 @@ void VideoOutDriver::PresentThreadLowLatency(std::stop_token token,
+         vblank_period = std::chrono::milliseconds{4};
+     }
+     std::chrono::nanoseconds screen_period{};
+-    if (const auto* mode = SDL_GetCurrentDisplayMode(
+-            SDL_GetDisplayForWindow(presenter->GetWindow().GetSDLWindow()));
++    // (Only exclusive full screen changes the monitor's mode, and SDL_GetCurrentDisplayMode lists them all first.)
++    const SDL_DisplayID display = SDL_GetDisplayForWindow(presenter->GetWindow().GetSDLWindow());
++    if (const auto* mode = EmulatorSettings.GetFullScreenMode() == "Fullscreen"
++                               ? SDL_GetCurrentDisplayMode(display)
++                               : SDL_GetDesktopDisplayMode(display);
+         mode && mode->refresh_rate > 0.0f) {
+         screen_period = std::chrono::nanoseconds(s64(1e9 / mode->refresh_rate));
+     }
+diff --git a/src/rb4native/host/lib_files.cpp b/src/rb4native/host/lib_files.cpp
+index 4b0bc888..cffc191f 100644
+--- a/src/rb4native/host/lib_files.cpp
++++ b/src/rb4native/host/lib_files.cpp
+@@ -1,6 +1,7 @@
+ // Files: the PS4's paths (/app0 the game's files, /download0, /temp0, /data...) on folders of
+ // this PC, and the file functions of libkernel (sceKernelOpen...) and POSIX (open, read...).
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cstring>
+ #include <filesystem>
+@@ -8,6 +9,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include <windows.h>
+@@ -126,6 +128,64 @@ fs::path HostPath(const std::string& guest) {
+ }
+ #endif
+ 
++// Whether a file of the game's (/app0/...) is known not to be there. The game asks for nearly everything by name before
++// it looks into its archives, hundreds of times for one screen, and each question was up to five of Windows'. The
++// folders (the game's, its patches' and the mods') are listed once: nothing writes to them while the game runs.
++bool MissingGameFile(const std::string& guest) {
++    constexpr std::string_view kGame = "/app0/";
++    const auto key = [](std::string_view path) {
++        std::string out;
++        for (char c : path) {
++            c = c == '\\' ? '/' : c >= 'A' && c <= 'Z' ? char(c + 32) : c;
++            if (c == '/' && (out.empty() || out.back() == '/')) continue;
++            out += c;
++        }
++        while (!out.empty() && out.back() == '/') out.pop_back();
++        return out;
++    };
++    // Names that Windows would read in another way than letter by letter: it is asked.
++    if (!guest.starts_with(kGame) || guest.find("./") != std::string::npos || guest.find("/.") != std::string::npos ||
++        guest.ends_with('.') || guest.ends_with(' ') || guest.find('~') != std::string::npos ||
++        std::any_of(guest.begin(), guest.end(), [](char c) { return u8(c) >= 0x80; })) {
++        return false;
++    }
++    struct Known {
++        std::unordered_set<std::string> names;
++        bool all = true;
++    };
++    static const Known known = [&] {
++        std::vector<fs::path> folders;
++#ifdef RB4NATIVE_WITH_SHADPS4
++        using Type = Core::FileSys::MntPoints::HostPathType;
++        auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
++        for (const Type type : {Type::Base, Type::Patch, Type::Mod}) {
++            folders.push_back(mnt->GetHostPath("/app0", nullptr, type));
++        }
++#else
++        folders.push_back(g_app0);
++#endif
++        wchar_t exe[MAX_PATH] = {};
++        GetModuleFileNameW(nullptr, exe, MAX_PATH);
++        folders.push_back(fs::path(exe).parent_path() / "mods");
++        Known out;
++        for (const fs::path& folder : folders) {
++            std::error_code ec;
++            if (folder.empty() || !fs::is_directory(folder, ec)) continue;
++            fs::recursive_directory_iterator it(folder, fs::directory_options::follow_directory_symlink, ec), end;
++            for (; !ec && it != end; it.increment(ec)) {
++                const std::u8string name = it->path().lexically_relative(folder).generic_u8string();
++                out.names.insert(key({reinterpret_cast<const char*>(name.data()), name.size()}));
++            }
++            if (ec) out.all = false;
++        }
++        Log("game files: %zu names in the game's folder and the mods'%s", out.names.size(),
++            out.all ? "" : " (not all could be listed: asked one by one)");
++        return out;
++    }();
++    const std::string name = key(std::string_view(guest).substr(kGame.size()));
++    return known.all && !name.empty() && !known.names.contains(name);  // (Empty: the game's folder itself.)
++}
++
+ std::shared_ptr<File> Get(s32 fd) {
+     std::lock_guard lock(g_mutex);
+     auto it = g_files.find(fd);
+@@ -169,6 +229,7 @@ s32 Open(const char* guest_path, s32 flags, s32 mode) {
+     const std::string guest = guest_path ? guest_path : "";
+     // The game's online connection makes its encryption keys from it (and goes on without it).
+     const bool random = guest == "/dev/random" || guest == "/dev/urandom";
++    if (!(flags & O_CREAT) && MissingGameFile(guest)) return -kENOENT;
+     const fs::path host = random ? fs::path{} : HostPath(guest);
+     // Expert+ drums: the song's chart with the second kicks (expert_plus.cpp).
+     const fs::path read = ExpertPlusFile(host);
+@@ -390,6 +451,10 @@ SYSV s64 sceKernelLseek(s32 fd, s64 offset, s32 whence) {
+     return r < 0 ? SceError(s32(-r)) : r;
+ }
+ SYSV s32 sceKernelStat(const char* path, Stat* out) {
++    if (path && MissingGameFile(path)) {
++        std::memset(out, 0, sizeof(*out));
++        return SceError(kENOENT);
++    }
+     const fs::path host = HostPath(path ? path : "");
+     if (host.empty()) return SceError(kENOENT);
+     return Sce(StatPath(ExpertPlusFile(host), out));
+diff --git a/src/rb4native/host/lib_time.cpp b/src/rb4native/host/lib_time.cpp
+index e5a71f4f..e13e595f 100644
+--- a/src/rb4native/host/lib_time.cpp
++++ b/src/rb4native/host/lib_time.cpp
+@@ -42,6 +42,7 @@ u64 CounterFrequency() {
+     return frequency;
+ }
+ const u64 g_start = Counter();
++const u64 g_start_tsc = __rdtsc();
+ 
+ // Microseconds since 1970 (UTC).
+ s64 NowMicroseconds() {
+@@ -66,14 +67,14 @@ SYSV u64 sceKernelGetProcessTimeCounterFrequency() {
+     return CounterFrequency();
+ }
+ SYSV u64 sceKernelGetTscFrequency() {
+-    // The game reads rdtsc itself: measure this CPU's timestamp counter once.
++    // The game reads rdtsc itself: measure this CPU's timestamp counter once, over the time since the program started
++    // (at least 50 ms; it is several times that by the time the game asks).
+     static const u64 frequency = [] {
+-        const u64 c0 = Counter();
+-        const u64 t0 = __rdtsc();
+-        Sleep(50);
+-        const u64 c1 = Counter();
+-        const u64 t1 = __rdtsc();
+-        return (t1 - t0) * CounterFrequency() / (c1 - c0);
++        const u64 passed = (Counter() - g_start) * 1000 / CounterFrequency();
++        if (passed < 50) Sleep(DWORD(50 - passed));
++        const u64 counts = Counter() - g_start;
++        const u64 ticks = __rdtsc() - g_start_tsc;
++        return u64(double(ticks) * double(CounterFrequency()) / double(counts));
+     }();
+     return frequency;
+ }
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 3e77a868..d1e01e19 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -740,6 +740,20 @@ fs::path EbootFile(const fs::path& game_folder) {
+     return CodeFolder(game_folder, fs::path(exe).parent_path()) / "eboot.bin";
+ }
+ 
++// FMOD Studio's flush (ffce0) sleeps until its update thread has gone round twice. That thread waits for the mixer to
++// wake it, a block of sound at a time, and the flush wakes it itself only when 51 ms went by since it last did
++// ("cmp ecx, 51"). Each sound bank is loaded with two of these, about 0.4 s of sleep before the title screen. It wakes
++// the thread after 1 ms instead: the same work, one round after the other.
++void PatchSoundBankWaits(unsigned char* base) {
++    unsigned char* code = base + 0xFFD4C;
++    const unsigned char expected[] = {0x83, 0xF9, 0x33, 0x7C, 0x1A};
++    if (std::memcmp(code, expected, sizeof(expected)) != 0) {
++        Log("sound banks: the game's FMOD Studio is not version 2.21's; loaded as they were");
++        return;
++    }
++    code[2] = 1;
++}
++
+ void PrepareImage(const fs::path& game_folder) {
+     char exe[MAX_PATH] = {};
+     GetModuleFileNameA(nullptr, exe, MAX_PATH);
+@@ -800,6 +814,9 @@ void PrepareImage(const fs::path& game_folder) {
+         if (fs::path(p.module.path).filename() == "libfmod.prx") {
+             PatchMixerBlocks(reinterpret_cast<unsigned char*>(p.base));
+         }
++        if (fs::path(p.module.path).filename() == "libfmodstudio.prx") {
++            PatchSoundBankWaits(reinterpret_cast<unsigned char*>(p.base));
++        }
+     }
+     PatchBot();
+     PatchSounds();
+diff --git a/src/rb4native/loader/ps4_module.cpp b/src/rb4native/loader/ps4_module.cpp
+index 329c550f..20f6e41c 100644
+--- a/src/rb4native/loader/ps4_module.cpp
++++ b/src/rb4native/loader/ps4_module.cpp
+@@ -54,8 +54,13 @@ std::optional<Module> ReadModule(const std::string& path, std::string& error) {
+         error = "cannot open " + path;
+         return std::nullopt;
+     }
+-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)),
+-                               std::istreambuf_iterator<char>());
++    file.seekg(0, std::ios::end);
++    std::vector<uint8_t> bytes(size_t(std::max<std::streamoff>(file.tellg(), 0)));
++    file.seekg(0);
++    if (!file.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size()))) {
++        error = "cannot read " + path;
++        return std::nullopt;
++    }
+ 
+     // A fake SELF: a header, a table of segments (each with the program header it belongs to),
+     // then the ELF header and program headers. A plain ELF starts with the ELF header.
+diff --git a/src/sdl_window.cpp b/src/sdl_window.cpp
+index 2f64fbc8..8d9ac34d 100644
+--- a/src/sdl_window.cpp
++++ b/src/sdl_window.cpp
+@@ -161,7 +161,10 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
+         error = true;
+     }
+     const SDL_DisplayMode* displayMode;
+-    if ((displayMode = SDL_GetCurrentDisplayMode(displayIndex)) == 0) {
++    // rb4: the desktop's, which is the current one here. (SDL_GetCurrentDisplayMode and
++    // SDL_GetClosestFullscreenDisplayMode list every mode the monitor has, about 0.4 s: only for
++    // exclusive full screen.)
++    if ((displayMode = SDL_GetDesktopDisplayMode(displayIndex)) == 0) {
+         LOG_ERROR(Frontend, "Error getting display mode: {}", SDL_GetError());
+         error = true;
+     }
+@@ -172,7 +175,8 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
+         const SDL_DisplayMode* fullscreen_mode = displayMode;
+         SDL_DisplayMode render_mode{};
+         const auto [render_w, render_h] = Rb4::LauncherRenderSize();
+-        if (SDL_GetClosestFullscreenDisplayMode(displayIndex, render_w, render_h,
++        if (EmulatorSettings.GetFullScreenMode() == "Fullscreen" &&
++            SDL_GetClosestFullscreenDisplayMode(displayIndex, render_w, render_h,
+                                                 displayMode->refresh_rate, false, &render_mode)) {
+             fullscreen_mode = &render_mode;
+         }
+-- 
+2.43.0
+

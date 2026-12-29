@@ -1,4 +1,4 @@
-From 16410159fbbeee903ce2002dcf42abde6e110217 Mon Sep 17 00:00:00 2001
+From a0e771435a9913683daa32abb381b35b60caf9ec Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 21:39:12 +0000
 Subject: [PATCH] rb4native: Stage Kit: a song's lighting cues as its commands
@@ -6,11 +6,12 @@ Subject: [PATCH] rb4native: Stage Kit: a song's lighting cues as its commands
 
 ---
  CMakeLists.txt                      |   2 +
- src/rb4native/host/runtime.cpp      |   2 +
+ src/rb4native/host/quit_prompt.cpp  |   4 +
+ src/rb4native/host/runtime.cpp      |   4 +
  src/rb4native/host/stage.cpp        |   4 +
- src/rb4native/host/stage_kit.cpp    | 445 +++++++++++++++++++++++
+ src/rb4native/host/stage_kit.cpp    | 482 +++++++++++++++++++++++++
  src/rb4native/host/stage_kit_show.h | 526 ++++++++++++++++++++++++++++
- 5 files changed, 979 insertions(+)
+ 6 files changed, 1022 insertions(+)
  create mode 100644 src/rb4native/host/stage_kit.cpp
  create mode 100644 src/rb4native/host/stage_kit_show.h
 
@@ -27,11 +28,41 @@ index f3f2de48..d8023489 100644
      src/rb4native/host/camera_shake.h
      src/rb4native/host/stage.h
      src/rb4native/host/visuals.h
+diff --git a/src/rb4native/host/quit_prompt.cpp b/src/rb4native/host/quit_prompt.cpp
+index 88c40aa4..b40605f6 100644
+--- a/src/rb4native/host/quit_prompt.cpp
++++ b/src/rb4native/host/quit_prompt.cpp
+@@ -39,6 +39,9 @@
+ #include "sysv.h"
+ 
+ namespace rb4 {
++
++void StageKitOff();  // stage_kit.cpp
++
+ namespace {
+ 
+ using PadData = Libraries::Pad::OrbisPadData;
+@@ -114,6 +117,7 @@ bool OnMainMenu() {
+ 
+ void Quit() {
+     Log("quit prompt: quitting");
++    StageKitOff();
+     ExitProcess(0);
+ }
+ 
 diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
-index 107f8b3d..020b9242 100644
+index 107f8b3d..e577064d 100644
 --- a/src/rb4native/host/runtime.cpp
 +++ b/src/rb4native/host/runtime.cpp
-@@ -91,6 +91,7 @@ void PatchVocalOverdrive();     // vocal_overdrive.cpp
+@@ -84,6 +84,7 @@ std::vector<LoadedModule>& Modules() {
+     return modules;
+ }
+ 
++void StageKitOff();       // stage_kit.cpp
+ void PatchSongSources();  // song_sources.cpp
+ void PatchStartMenu();    // start_menu.cpp
+ void PatchInstrumentVolumes();  // instrument_volumes.cpp
+@@ -91,6 +92,7 @@ void PatchVocalOverdrive();     // vocal_overdrive.cpp
  void PatchSettingsPage();  // settings_page.cpp
  void PatchQuitItem();  // quit_prompt.cpp
  void PatchLyrics();       // lyrics.cpp
@@ -39,7 +70,15 @@ index 107f8b3d..020b9242 100644
  void PatchVisuals();      // visuals.cpp
  void PatchTitleScreen();  // title_screen.cpp
  void PatchSearchTyping();  // search_typing.cpp
-@@ -806,6 +807,7 @@ void PrepareImage(const fs::path& game_folder) {
+@@ -683,6 +685,7 @@ void PatchDrumNavigation() {
+ 
+ SYSV void GameExit() {
+     Log("the game called its exit function");
++    StageKitOff();
+     ExitProcess(0);
+ }
+ 
+@@ -806,6 +809,7 @@ void PrepareImage(const fs::path& game_folder) {
      PatchQuitItem();
      PatchPlayOptions();
      PatchLyrics();
@@ -71,10 +110,10 @@ index 7c1f7050..f65adac5 100644
          if (name.starts_with("ui/background")) return DrawMenuBackground(result, drawer, entity, params, previous);
 diff --git a/src/rb4native/host/stage_kit.cpp b/src/rb4native/host/stage_kit.cpp
 new file mode 100644
-index 00000000..fd3c5f62
+index 00000000..5d937fe9
 --- /dev/null
 +++ b/src/rb4native/host/stage_kit.cpp
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,482 @@
 +// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -116,6 +155,7 @@ index 00000000..fd3c5f62
 +#include <atomic>
 +#include <chrono>
 +#include <condition_variable>
++#include <cstdlib>
 +#include <cstring>
 +#include <iterator>
 +#include <mutex>
@@ -155,6 +195,8 @@ index 00000000..fd3c5f62
 +std::condition_variable g_changed;
 +Lights g_lights;
 +u64 g_moved_at = 0;  // NowMs when the song last went on; 0: not yet
++bool g_sending = false;  // there is a sender
++bool g_quitting = false, g_quit = false;  // the game closes; the sender has turned the lights off for it
 +
 +std::array<std::vector<Note>, kInstruments> g_chart;  // the last chart the game loaded
 +bool g_new_chart = false;
@@ -366,11 +408,21 @@ index 00000000..fd3c5f62
 +        while (true) {
 +            Lights lights;
 +            u64 moved_at = 0;
++            bool quitting = false;
 +            {
 +                std::unique_lock lock(g_mutex);
-+                g_changed.wait_for(lock, std::chrono::milliseconds(Wait()), [this] { return m_playing && g_lights != m_lights; });
++                g_changed.wait_for(lock, std::chrono::milliseconds(Wait()),
++                                   [this] { return g_quitting || (m_playing && g_lights != m_lights); });
++                quitting = g_quitting;
 +                lights = g_lights;
 +                moved_at = g_moved_at;
++            }
++            if (quitting) {
++                TurnOff();
++                std::lock_guard lock(g_mutex);
++                g_quit = true;
++                g_changed.notify_all();
++                return;
 +            }
 +            const u64 now = NowMs();
 +            // Paused, over or left: another screen, or its clock stands (for longer than a frame that stutters).
@@ -399,6 +451,18 @@ index 00000000..fd3c5f62
 +    Wled m_device;
 +
 +private:
++    // The game closes in a song, or just after one: everything off, a few times as a packet may be lost.
++    void TurnOff() {
++        if (!m_playing && (m_playing_at == 0 || NowMs() - m_playing_at >= 5000)) return;
++        const std::vector<u8> dark = WledPacket(m_device, {}, false);
++        for (int i = 0; i < 3; ++i) {
++            if (i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
++            SendAll(Packet(PacketType::kState, std::string_view("\0", 1)));
++            SendAll(Packet(PacketType::kStageKit, std::string_view("\0\xFF", 2)));  // kAllOff
++            for (Receiver& device : m_wled) Send(device, dark);
++        }
++    }
++
 +    // Until something may have to be sent without a cue.
 +    u64 Wait() const {
 +        if (!m_playing || !m_lights.strobe) return 50;
@@ -486,6 +550,16 @@ index 00000000..fd3c5f62
 +    }
 +}
 +
++// The game closes: the lights off first. By the sender, so nothing of the song is sent after it. Not waited for long: it
++// may be looking for a device's name.
++void StageKitOff() {
++    std::unique_lock lock(g_mutex);
++    if (!g_sending || g_quitting) return;
++    g_quitting = true;
++    g_changed.notify_all();
++    g_changed.wait_for(lock, std::chrono::milliseconds(300), [] { return g_quit; });
++}
++
 +// Called with the game's image mapped and still writable.
 +void PatchStageKit() {
 +    const bool broadcast = Option("rb4_stage_kit_broadcast") == "true";
@@ -515,14 +589,16 @@ index 00000000..fd3c5f62
 +    const GameCall calls[] = {{kValueCall, kValueAt, reinterpret_cast<void*>(&ValueAt)},
 +                              {kChartLoadedCall, kChartLoaded, reinterpret_cast<void*>(&ChartLoaded)}};
 +    if (!RedirectCalls("stage kit", calls)) return;
++    g_sending = true;
 +    std::thread([] { g_sender.Run(); }).detach();
++    std::at_quick_exit([] { StageKitOff(); });  // the window closed
 +    Log("stage kit: sent to %zu receivers and %zu WLED devices", g_sender.m_broadcast.size(), g_sender.m_wled.size());
 +}
 +
 +} // namespace rb4
 diff --git a/src/rb4native/host/stage_kit_show.h b/src/rb4native/host/stage_kit_show.h
 new file mode 100644
-index 00000000..89d0257f
+index 00000000..1d550bd3
 --- /dev/null
 +++ b/src/rb4native/host/stage_kit_show.h
 @@ -0,0 +1,526 @@
@@ -929,7 +1005,7 @@ index 00000000..89d0257f
 +};
 +
 +// Until it is changed: a strip of 144 LEDs, eight groups of 16 (two of red, green, blue and yellow each, twice), and the
-+// strobe between most of them. 17 and 18 show nothing.
++// strobe between them.
 +// The launcher has the same (recomp_launcher/stage_kit.h).
 +inline constexpr std::string_view kDefaultLeds =
 +    "1+2+9+10,3+4+11+12,5+6+13+14,7+8+15+16,"
@@ -940,7 +1016,7 @@ index 00000000..89d0257f
 +    "93+94+101+102,95+96+103+104,97+98+105+106,99+100+107+108,"
 +    "111+112+119+120,113+114+121+122,115+116+123+124,117+118+125+126,"
 +    "129+130+137+138,131+132+139+140,133+134+141+142,135+136+143+144,"
-+    "35+36+53+54+71+72+73+74+91+92+109+110+127+128";
++    "17+18+35+36+53+54+71+72+73+74+91+92+109+110+127+128";
 +
 +// "1,2,3+40,8-11,-,...": the channels' LEDs in their order, "-" for none; those left out at the end have none. "" is
 +// kDefaultLeds; the strip's first LED is 1. Nothing when it is something else.

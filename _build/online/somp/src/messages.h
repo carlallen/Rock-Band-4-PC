@@ -429,6 +429,11 @@ struct ShowVote {
     uint32_t vote = 0;
     uint32_t option = 0;
 };
+// The colors this player chose for the notes: green, red, yellow, blue, orange, each 0xRRGGBB, or kGameColor.
+constexpr uint32_t kGameColor = 0xffffffff;
+struct NoteColors {
+    std::array<uint32_t, 5> lanes{kGameColor, kGameColor, kGameColor, kGameColor, kGameColor};
+};
 // To the games, which read them themselves: numbers only, so all of them are plain big-endian ones.
 using ShowNumbers = std::vector<uint32_t>;
 inline constexpr const char* kOwnMessages[] = {
@@ -437,6 +442,7 @@ inline constexpr const char* kOwnMessages[] = {
     "RB4PC_ShowSongs",
     "RB4PC_ShowMore", // read as a ShowLength: 1, this game knows the vote's "More"
     "RB4PC_ShowVote",
+    "RB4PC_NoteColors",
     "RB4PC_PlayerState",
     "RB4PC_Save",
     "RB4PC_Phrase",

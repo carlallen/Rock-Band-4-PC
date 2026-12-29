@@ -13,6 +13,7 @@ const GameTexts& GameTextsFor(uint32_t) {
       .toggles = {"Discord status", "Show the song you play on your Discord profile.",
                   "AMD FSR 1", "Sharper enlarging when the render resolution is below your screen's.",
                   "Rock Shop: everything unlocked", "Every outfit piece, instrument and track skin free in the Rock Shop.",
+                  "Venues: all unlocked", "The venues that Rockudrama opens, open from the start.",
                   "Star sound", "The ding each time the band earns a star in a song.",
                   "Song title stays on screen", "The song's title and artist, for the whole song.",
                   "Lyrics", "The song's words at the top of the screen while you play, as karaoke.",
@@ -20,10 +21,12 @@ const GameTexts& GameTextsFor(uint32_t) {
                   "Box behind the lyrics", "A black box behind the words, so they are easier to read.",
                   "Only the current line", "The line being sung, without the next one under it.",
                   "Swap drum pads and cymbals", "For a drum kit or adapter whose pads play as cymbals.",
-                  "Skip the intro", "The game opens on its title screen, without the logo's movie.",
+                  "Skip the intro", "The game opens on its title screen, without the rating, notices and logo.",
+                  "Hide the activity box", "The box at the top right of the main menu.",
                   "Broadcast on the network", "Stage Kit commands, for StageKitPied and programs like it.",
                   "WLED", "The game lights a WLED device itself, with no other program.",
-                  "Automatically turn on/off", "The WLED device on when the game starts, and off when you are back here."},
+                  "Automatically turn on/off", "The WLED device on when the game starts, and off when you are back here.",
+                  "Philips Hue", "Your Hue lights follow the song, through their bridge."},
       .toggle_help = {"While Discord is open on this PC, your profile shows Playing Rock Band 4, with the main menu "
                       "or the song you play (its title, artist and time). Off: Discord shows nothing from the game.",
                       "When the render resolution (Display) is lower than the window or screen, AMD FidelityFX Super "
@@ -32,6 +35,9 @@ const GameTexts& GameTextsFor(uint32_t) {
                       "nothing: the picture is then scaled down, which smooths its edges (supersampling).",
                       "The game's own Rock Shop cheat: any piece, locked by the campaign or not, can be taken free "
                       "(the shop marks it CHEAT! (UNLOCKED)). Off: the shop as the game has it.",
+                      "On, the venues that Rockudrama opens chapter by chapter all count as opened, so Random picks from "
+                      "them too. The ones that came with Rivals need Rivals. Your save stays as it is, and online it is as "
+                      "in the game. Off: only those you have opened count. It applies the next time the game starts.",
                       "On, a sound plays each time the band's score earns another star during a song. Off: the "
                       "stars still fill on screen, silently, as in Practice.",
                       "On, the title and artist shown when a song starts stay until it ends. Off: they fade out after "
@@ -48,8 +54,11 @@ const GameTexts& GameTextsFor(uint32_t) {
                       "On, a hit that the kit calls a cymbal is a pad, and the other way round. The kick pedals and the kit's "
                       "buttons stay as they are. For kits that the PC sees as a controller, such as with some Xbox 360 MIDI "
                       "Pro Adapters. It applies the next time the game starts.",
-                      "On, the game goes from the rating to its title screen as soon as it has loaded what it "
-                      "needs, without the Harmonix logo's movie. Off: as on the console.",
+                      "On, the game shows its title screen as soon as it can: no rating, no notices and no Harmonix logo. "
+                      "What the title screen does not need loads behind it, and it takes no presses until that is there. "
+                      "Off: as on the console. It applies the next time the game starts.",
+                      "On, the main menu is without the box of news and messages at its top right, and without its button at "
+                      "the bottom. The activity feed's own screen is still there. Off: as on the console.",
                       "On, the game sends the lights of the song you play over your network, as commands of the Rock Band "
                       "Stage Kit (UDP port 21070), for a program such as StageKitPied:\n"
                       "github.com/Blasteroids/StageKitPied\nSongs with fog cues send those too. Has flashing lights. It applies the next time the game starts.",
@@ -57,7 +66,11 @@ const GameTexts& GameTextsFor(uint32_t) {
                       "song. If another program lights the same device, turn that off there. Has "
                       "flashing lights. It applies the next time the game starts.",
                       "On, the launcher turns your WLED device on when the game starts, and off when the game closes and you "
-                      "are back in the launcher. Between songs it shows its own effect. Off: it stays as you left it."},
+                      "are back in the launcher. Between songs it shows its own effect. Off: it stays as you left it.",
+                      "On, the game shows the song's lights on the lights of a Hue entertainment area, and gives them back "
+                      "after the song. Make the area in the Hue app first, and close Hue Sync: the bridge takes one "
+                      "program at a time. If the lights come late or early, change Lights Ahead in the song's Start menu: "
+                      "RB4PC Settings > Visuals > Graphics > Picture. Has flashing lights. It applies the next time the game starts."},
       .choices = {"Player 1's instrument", "What the game sees player 1's controller as.",
                   "Player 2's instrument", "What the game sees player 2's controller as.",
                   "Player 3's instrument", "What the game sees player 3's controller as.",
@@ -68,7 +81,7 @@ const GameTexts& GameTextsFor(uint32_t) {
                   "Player 2's auto strum", "Playing guitar, the frets play notes without strumming.",
                   "Player 3's auto strum", "Playing guitar, the frets play notes without strumming.",
                   "Player 4's auto strum", "Playing guitar, the frets play notes without strumming.",
-                  "AMD FSR 3.1 (stage)", "Smoother edges on the stage and the band. For any graphics card.",
+                  "AMD FSR", "Smoother edges on the stage, the band, the note tracks and the menus' backgrounds.",
                   "Sharpening", "AMD CAS-style sharpening (RCAS) of the whole picture.",
                   "Brightness", "Lighter or darker than the game's own picture.",
                   "Texture filtering", "How smoothly textures blend into the distance.",
@@ -113,8 +126,10 @@ const GameTexts& GameTextsFor(uint32_t) {
           nullptr, nullptr, nullptr,
           "The stage, the band and the crowd are made from several pictures, for finer edges that crawl less. Native draws "
           "them at the render resolution: the best picture, and the most work for the graphics card. Quality, Balanced and "
-          "Performance draw them 1.5, 1.7 and 2 times smaller and enlarge them, which is faster than Native. The highway and "
-          "the notes stay as sharp as they are. It can change while the game runs (Settings, RB4PC Settings).",
+          "Performance draw them 1.5, 1.7 and 2 times smaller and enlarge them, which is faster than Native. The same goes "
+          "for the menus' moving backgrounds. The note tracks get the finer edges too, but are always drawn at the render "
+          "resolution, and the text stays as it is. FSR 4 does it on the graphics cards that have it, with AMD's two files in "
+          "the folder upscaling next to the game; else FSR 3.1. It can change while the game runs (Settings, RB4PC Settings).",
           "Sharpens the final picture with AMD's Robust Contrast Adaptive Sharpening, at any render resolution, with "
           "AMD FSR 1 or without it. Low is subtle; High is strong and can show halos on the highway's edges.",
           "The picture's gamma: each step a little lighter or darker than the game's own (the middle). For a dark "
@@ -154,8 +169,8 @@ const GameTexts& GameTextsFor(uint32_t) {
           "Colors: the game shows green, red, yellow, blue and orange without letters, the launcher your controller's "
           "buttons. Automatic: both show the buttons of the controller you used last. The others always show that "
           "controller's buttons. In the game it applies the next time it starts.",
-          "The logo on the launcher's Home page. The one on the game's main menu is chosen in the game: the Start menu's "
-          "RB4PC Settings, Visuals, Menu Logo.",
+          "The logo on the launcher's Home page. The one on the game's title screen and main menu is chosen in the game: "
+          "the Start menu's RB4PC Settings, Visuals, Logo.",
           "Rock Band 4: the game's own. Casual: close to Clone Hero, and easier. Fast notes keep a window of 140 ms (the "
           "game shrinks it to the gap between two notes), a HOPO's fret can be pressed any time after the note before it "
           "(infinite front end), a wrong fret does not spoil the next HOPO, and a strum waits a little longer for its "
@@ -165,7 +180,9 @@ const GameTexts& GameTextsFor(uint32_t) {
           "the Guitar Hero X-plorer. Tilting for Overdrive still works. It applies the next time the game starts.",
           "Original: 11 songs from the game's launch. Rivals: 21 songs by the bands that came with the Rivals expansion. "
           "Shuffle all: both. With these, the songs come in a random order. Game's own: the game's own order. The title "
-          "screen keeps its music. It applies the next time the game starts."},
+          "screen keeps its music.\nYour library: random songs of your own, on the title screen too, each from where its preview "
+          "starts. Songs you rated 1 star are left out. Volume Controls > Background Music in the game sets how loud they "
+          "are.\nIt applies the next time the game starts."},
       .choice_values = {{{"Vocals", "Guitar", "Drums"},
                          {"Vocals", "Guitar", "Drums"},
                          {"Vocals", "Guitar", "Drums"},
@@ -199,10 +216,10 @@ const GameTexts& GameTextsFor(uint32_t) {
                          {},
                          {},
                          {"Colors", "Automatic", "Xbox", "PlayStation", "Steam Deck", "Nintendo Switch"},
-                         {"Color", "Color outlined", "Black outlined", "Black, white text", "Black"},
+                         {"Color", "Color outlined", "Black outlined", "Black, white text", "Black", "Rock Band 4", "Rivals"},
                          {"Rock Band 4", "Casual"},
                          {"The guitar's own", "No effect", "Wah-wah", "Echo", "Vibe", "Chorus"},
-                         {"Game's own", "Original", "Rivals", "Shuffle all"}}},
+                         {"Game's own", "Original", "Rivals", "Shuffle all", "Your library"}}},
       .extracting_title = "Installing the game",
       .extracting_text =
           "RB4.exe installs the game, its update and its add-ons from your packages. This takes 10 to 30 "

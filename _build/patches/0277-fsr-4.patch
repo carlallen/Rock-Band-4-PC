@@ -1,0 +1,783 @@
+From dd13e2c9861f0e20315b66438e9c283de1d8ece7 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 09:46:35 -0800
+Subject: [PATCH] rb4native: AMD FSR 4 in the place of FSR 3.1 on the graphics
+ cards that have it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |   8 +
+ src/rb4/launcher_mode.h                       |   2 +-
+ src/rb4/renderer/fsr4.cpp                     | 267 ++++++++++++++++++
+ src/rb4/renderer/fsr4.h                       |  46 +++
+ src/rb4/renderer/gpu.cpp                      |   3 +
+ src/rb4/renderer/gpu.h                        |   1 +
+ src/rb4/renderer/temporal.cpp                 | 105 +++++--
+ src/rb4/renderer/temporal.h                   |   2 +-
+ src/rb4native/host/settings_page.cpp          |   4 +-
+ src/video_core/host_shaders/CMakeLists.txt    |   1 +
+ src/video_core/host_shaders/rb4_motion.comp   |   6 +
+ .../renderer_vulkan/vk_instance.cpp           |  48 +++-
+ 12 files changed, 472 insertions(+), 21 deletions(-)
+ create mode 100644 src/rb4/renderer/fsr4.cpp
+ create mode 100644 src/rb4/renderer/fsr4.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3bbc7683..0bd1aa2d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -978,6 +978,8 @@ set(SHADPS4_OBJECT_SOURCES
+     src/rb4/renderer/look.h
+     src/rb4/renderer/stage.cpp
+     src/rb4/renderer/stage.h
++    src/rb4/renderer/fsr4.cpp
++    src/rb4/renderer/fsr4.h
+     src/rb4/renderer/temporal.cpp
+     src/rb4/renderer/temporal.h
+     src/rb4/renderer/tracks.cpp
+@@ -1310,6 +1312,12 @@ get_target_property(link_options shadps4 LINK_OPTIONS)
+ if(link_options)
+     set_property(TARGET RB4Native APPEND PROPERTY LINK_OPTIONS ${link_options})
+ endif()
++# FSR 4 (src/rb4/renderer/fsr4.h): only when it is given, AMD's unpacked SDK.
++set(RB4_FSR_SDK "$ENV{RB4_FSR_SDK}" CACHE PATH "AMD's FSR SDK: its folder Kits/FidelityFX")
++if(WIN32 AND RB4_FSR_SDK)
++    set_property(SOURCE src/rb4/renderer/fsr4.cpp APPEND PROPERTY COMPILE_DEFINITIONS RB4_FSR4=1)
++    set_property(SOURCE src/rb4/renderer/fsr4.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${RB4_FSR_SDK}")
++endif()
+ if(WIN32)
+     target_sources(RB4Native PRIVATE src/dist/shadps4.rc)
+     target_link_libraries(RB4Native PRIVATE bcrypt)  # /dev/random
+diff --git a/src/rb4/launcher_mode.h b/src/rb4/launcher_mode.h
+index e3b60737..0aa958b0 100644
+--- a/src/rb4/launcher_mode.h
++++ b/src/rb4/launcher_mode.h
+@@ -101,7 +101,7 @@ struct LauncherGraphics {
+     // rb4_fsr3: AMD FSR 3.1 smooths the venue, the band and the crowd, the menus' background (rb4/renderer/temporal.h)
+     // and the note tracks (rb4/renderer/tracks.h) from several pictures; "native": drawn in the picture's size;
+     // "quality", "balanced" and "performance": in one 1.5, 1.7 and 2 times smaller, which it enlarges (fsr3_scale), but
+-    // for the note tracks, which are always drawn in the picture's.
++    // for the note tracks, which are always drawn in the picture's. Where there is FSR 4 (rb4/renderer/fsr4.h), by that.
+     // rb4_fsr3_sharpness, 0 to 1: how much of what that softens is sharpened again.
+     bool fsr3 = false;
+     float fsr3_scale = 1.0f;
+diff --git a/src/rb4/renderer/fsr4.cpp b/src/rb4/renderer/fsr4.cpp
+new file mode 100644
+index 00000000..d7c9e8a8
+--- /dev/null
++++ b/src/rb4/renderer/fsr4.cpp
+@@ -0,0 +1,267 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "rb4/renderer/fsr4.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <filesystem>
++#include <type_traits>
++#include <utility>
++#include <vector>
++#include <fmt/format.h>
++#include "common/logging/log.h"
++
++#ifdef RB4_FSR4
++#include <windows.h>
++#include <api/include/ffx_api.h>
++#include <api/include/ffx_api_types.h>
++#include <api/include/vk/ffx_api_vk.h>
++#include <upscalers/include/ffx_upscale.h>
++#endif
++
++namespace Rb4::Renderer::Fsr4 {
++
++#ifdef RB4_FSR4
++namespace {
++
++struct Library {
++    bool there = false;
++    std::string name;
++    PfnFfxCreateContext create = nullptr;
++    PfnFfxDestroyContext destroy = nullptr;
++    PfnFfxQuery query = nullptr;
++    PfnFfxDispatch dispatch = nullptr;
++};
++
++struct Slot {
++    ffxContext context = nullptr;
++    u32 width = 0, height = 0, output_width = 0, output_height = 0;
++    bool used = false;
++    bool failed = false;
++};
++std::array<Slot, size_t(Pass::Count)> g_slots;
++
++VkDeviceContext& DeviceContext() {
++    static VkDeviceContext context{Gpu::GetDevice().device, Gpu::GetDevice().physical,
++                                   VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr};
++    return context;
++}
++
++Library Load() {
++    Library l;
++    const auto none = [&](std::string why) {
++        l.name = std::move(why);
++        LOG_INFO(Render_Vulkan, "rb4 FSR 4: not here: {}", l.name);
++        return l;
++    };
++    wchar_t path[MAX_PATH]{};
++    GetModuleFileNameW(nullptr, path, MAX_PATH);
++    const auto file = std::filesystem::path(path).parent_path() / L"upscaling" / L"amd_fidelityfx_loader_vk.dll";
++    // It looks for the other beside itself.
++    const HMODULE library =
++        LoadLibraryExW(file.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++    if (!library) {
++        return none("no upscaling\\amd_fidelityfx_loader_vk.dll");
++    }
++    const auto get = [&](auto& function, const char* name) {
++        function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(GetProcAddress(library, name));
++        return function != nullptr;
++    };
++    if (!get(l.create, "ffxCreateContext") || !get(l.destroy, "ffxDestroyContext") || !get(l.query, "ffxQuery") ||
++        !get(l.dispatch, "ffxDispatch")) {
++        return none("the library is another");
++    }
++    // The versions this card has, the one it would take first.
++    u64 count = 0;
++    ffxQueryDescGetVersions query{};
++    query.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
++    query.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
++    query.device = &DeviceContext();
++    query.outputCount = &count;
++    if (l.query(nullptr, &query.header) != FFX_API_RETURN_OK || count == 0) {
++        return none("the library has nothing for this graphics card");
++    }
++    std::vector<u64> ids(count);
++    std::vector<const char*> names(count);
++    query.versionIds = ids.data();
++    query.versionNames = names.data();
++    if (l.query(nullptr, &query.header) != FFX_API_RETURN_OK || count == 0 || !names[0]) {
++        return none("the library has nothing for this graphics card");
++    }
++    l.name = names[0];
++    if (!l.name.starts_with("4.")) { // FSR 3.1 is in the game already
++        return none(fmt::format("the library has {} for this graphics card", l.name));
++    }
++    l.there = true;
++    LOG_INFO(Render_Vulkan, "rb4 FSR 4: {}", l.name);
++    return l;
++}
++const Library& TheLibrary() {
++    static const Library library = Load();
++    return library;
++}
++
++bool Failed(Pass pass) {
++    g_slots[size_t(pass)].failed = true;
++    LOG_ERROR(Render_Vulkan, "rb4 FSR 4: left off: FSR 3.1 goes on");
++    return false;
++}
++
++void OnMessage(u32 type, const wchar_t* message) {
++    std::string text;
++    for (; message && *message; ++message) {
++        text += char(*message);
++    }
++    LOG_WARNING(Render_Vulkan, "rb4 FSR 4: {}: {}", type, text);
++}
++
++void ReleaseSlot(Slot& slot) {
++    if (slot.context) {
++        Gpu::Later([context = std::exchange(slot.context, nullptr), destroy = TheLibrary().destroy]() mutable {
++            destroy(&context, nullptr);
++        });
++    }
++    slot = {};
++}
++
++bool Make(Pass pass, u32 width, u32 height, u32 output_width, u32 output_height) {
++    const auto& l = TheLibrary();
++    Slot& slot = g_slots[size_t(pass)];
++    if (slot.context && slot.width == width && slot.height == height && slot.output_width == output_width &&
++        slot.output_height == output_height) {
++        return true;
++    }
++    ReleaseSlot(slot);
++    slot.width = width, slot.height = height;
++    slot.output_width = output_width, slot.output_height = output_height;
++    ffxCreateBackendVKDesc backend{};
++    backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
++    backend.deviceContext = DeviceContext();
++    ffxCreateContextDescUpscaleVersion version{};
++    version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
++    version.header.pNext = &backend.header;
++    version.version = FFX_UPSCALER_VERSION;
++    ffxCreateContextDescUpscale create{};
++    create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
++    create.header.pNext = &version.header;
++    create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
++    // The venue's light can be of any strength; the tracks' picture is finished, its white 1.
++    create.flags |= pass == Pass::Venue ? FFX_UPSCALE_ENABLE_AUTO_EXPOSURE : FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
++    create.maxRenderSize = {width, height};
++    create.maxUpscaleSize = {output_width, output_height};
++    create.fpMessage = OnMessage;
++    const auto began = std::chrono::steady_clock::now();
++    if (const auto result = l.create(&slot.context, &create.header, nullptr); result != FFX_API_RETURN_OK) {
++        LOG_ERROR(Render_Vulkan, "rb4 FSR 4: {}x{} to {}x{}: {}", width, height, output_width, output_height, result);
++        slot.context = nullptr;
++        return Failed(pass);
++    }
++    LOG_INFO(Render_Vulkan, "rb4 FSR 4: on{}, from {}x{} to {}x{}, made in {} ms",
++             pass == Pass::Tracks ? " for the note tracks" : "", width, height, output_width, output_height,
++             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count());
++    return true;
++}
++
++FfxApiResource Resource(const Gpu::ImageRef& image, bool written) {
++    const auto& desc = Gpu::DescOf(image);
++    FfxApiResourceDescription description{};
++    description.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
++    description.format = ffxApiGetSurfaceFormatVK(VkFormat(desc.format));
++    description.width = desc.width;
++    description.height = desc.height;
++    description.depth = 1;
++    description.mipCount = 1;
++    description.usage = written ? FFX_API_RESOURCE_USAGE_UAV : FFX_API_RESOURCE_USAGE_READ_ONLY;
++    return ffxApiGetResourceVK(static_cast<VkImage>(Gpu::ImageHandleOf(image)), description,
++                               written ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS : FFX_API_RESOURCE_STATE_COMPUTE_READ);
++}
++
++} // namespace
++
++bool Available() {
++    return TheLibrary().there;
++}
++std::string Name() {
++    return TheLibrary().name;
++}
++bool On(Pass pass) {
++    return Available() && !g_slots[size_t(pass)].failed;
++}
++
++void Prepare(Pass pass, u32 width, u32 height) {
++    if (On(pass)) {
++        Make(pass, width, height, width, height);
++    }
++}
++
++bool Run(Pass pass, const Inputs& in) {
++    const bool changes = in.most_width != 0;
++    if (!On(pass) || !Make(pass, changes ? in.most_width : in.width, changes ? in.most_height : in.height,
++                           changes ? in.most_width : in.output_width, changes ? in.most_height : in.output_height)) {
++        return false;
++    }
++    Slot& slot = g_slots[size_t(pass)];
++    // To the state each is used in.
++    for (const auto& image : {in.color, in.depth, in.motion}) {
++        (void)Gpu::ReadView(image);
++    }
++    (void)Gpu::WriteView(in.output);
++    Gpu::OrderPass();
++    ffxDispatchDescUpscale upscale{};
++    upscale.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
++    upscale.commandList = static_cast<VkCommandBuffer>(Gpu::EndPass());
++    upscale.color = Resource(in.color, false);
++    upscale.depth = Resource(in.depth, false);
++    upscale.motionVectors = Resource(in.motion, false);
++    upscale.output = Resource(in.output, true);
++    upscale.jitterOffset = {in.jitter[0], in.jitter[1]};
++    upscale.motionVectorScale = {float(slot.width), float(slot.height)}; // they are in parts of the picture
++    upscale.renderSize = {in.width, in.height};
++    upscale.upscaleSize = {in.output_width, in.output_height};
++    upscale.enableSharpening = in.sharpness > 0.0f;
++    upscale.sharpness = in.sharpness;
++    upscale.frameTimeDelta = std::clamp(in.milliseconds, 1.0f, 100.0f);
++    upscale.preExposure = 1.0f;
++    upscale.reset = !std::exchange(slot.used, true) || in.reset;
++    upscale.cameraNear = in.nearest;
++    upscale.cameraFar = in.farthest;
++    upscale.cameraFovAngleVertical = 2.0f * std::atan(in.tan_half_height);
++    upscale.viewSpaceToMetersFactor = 1.0f;
++    const auto result = TheLibrary().dispatch(&slot.context, &upscale.header);
++    Gpu::OrderPass();
++    if (result != FFX_API_RETURN_OK) {
++        LOG_ERROR(Render_Vulkan, "rb4 FSR 4: {}", result);
++        ReleaseSlot(slot);
++        return Failed(pass);
++    }
++    return true;
++}
++
++void Release() {
++    for (auto& slot : g_slots) {
++        ReleaseSlot(slot);
++    }
++}
++
++#else
++
++bool Available() {
++    return false;
++}
++std::string Name() {
++    return "not in this build";
++}
++bool On(Pass) {
++    return false;
++}
++bool Run(Pass, const Inputs&) {
++    return false;
++}
++void Prepare(Pass, u32, u32) {}
++void Release() {}
++
++#endif
++
++} // namespace Rb4::Renderer::Fsr4
+diff --git a/src/rb4/renderer/fsr4.h b/src/rb4/renderer/fsr4.h
+new file mode 100644
+index 00000000..4303a60b
+--- /dev/null
++++ b/src/rb4/renderer/fsr4.h
+@@ -0,0 +1,46 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <string>
++#include "rb4/renderer/gpu.h"
++
++// AMD FSR 4 in the place of FSR 3.1's programs (temporal.h, tracks.h): by itself, when the player turns FSR on (rb4_fsr3)
++// and the graphics card has it; else, and when it fails, FSR 3.1 runs. It comes only as AMD's own libraries:
++// amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll of the FSR SDK, in the folder "upscaling" beside the
++// game. In a build that is given that SDK for its headers (CMake's RB4_FSR_SDK).
++//
++// On the thread the engine renders on, but for Available and Name.
++namespace Rb4::Renderer::Fsr4 {
++
++// Whether this build, this folder and this graphics card have it.
++bool Available();
++// Its version, "4.1.2"; why not, when it is not there.
++std::string Name();
++
++// Each has pictures before of its own.
++enum class Pass : u32 { Venue, Tracks, Count };
++// Whether it is there and did not fail.
++bool On(Pass pass);
++
++struct Inputs {
++    Gpu::ImageRef color, depth, motion, output; // as temporal.cpp's for FSR 3.1, but the depth is a color image
++    u32 width = 0, height = 0;                  // of the first three
++    u32 output_width = 0, output_height = 0;
++    // The largest they come in, when they change from picture to picture; 0: these.
++    u32 most_width = 0, most_height = 0;
++    std::array<float, 2> jitter{};
++    float milliseconds = 0;
++    bool reset = false;
++    float nearest = 0, farthest = 0, tan_half_height = 0;
++    float sharpness = 0;
++};
++// Makes the output. False: it failed, and is not On any more.
++bool Run(Pass pass, const Inputs& in);
++// What takes a while, for pictures of this size to come.
++void Prepare(Pass pass, u32 width, u32 height);
++void Release();
++
++} // namespace Rb4::Renderer::Fsr4
+diff --git a/src/rb4/renderer/gpu.cpp b/src/rb4/renderer/gpu.cpp
+index 3b1163d0..5ec11a58 100644
+--- a/src/rb4/renderer/gpu.cpp
++++ b/src/rb4/renderer/gpu.cpp
+@@ -1802,6 +1802,9 @@ vk::CommandBuffer EndPass() {
+ void OrderPass() {
+     OrderPasses();
+ }
++vk::Image ImageHandleOf(const ImageRef& image) {
++    return image->handle;
++}
+ vk::ImageView DepthTestView(const ImageRef& image) {
+     Require(*image, Use::DepthRead);
+     return image->View(vk::ImageViewType::e2D, Aspects(image->desc.format), false, 0, 1, 1);
+diff --git a/src/rb4/renderer/gpu.h b/src/rb4/renderer/gpu.h
+index 5781a983..11deb918 100644
+--- a/src/rb4/renderer/gpu.h
++++ b/src/rb4/renderer/gpu.h
+@@ -98,6 +98,7 @@ vk::CommandBuffer EndPass();
+ void OrderPass();
+ void DumpPicture(const ImageRef& image, const char* what); // while a frame is written to files
+ void EndSmaller(); // the venue has been drawn: all in its own size again
++vk::Image ImageHandleOf(const ImageRef& image); // for fsr4.cpp
+ vk::ImageView DepthTestView(const ImageRef& image); // for tracks.cpp: to test against alone (eDepthStencilReadOnlyOptimal)
+ 
+ // For stage.cpp: a picture of the player's as an image, what an image is, whether our programs can write it, and one
+diff --git a/src/rb4/renderer/temporal.cpp b/src/rb4/renderer/temporal.cpp
+index 3828974a..d7cb6f97 100644
+--- a/src/rb4/renderer/temporal.cpp
++++ b/src/rb4/renderer/temporal.cpp
+@@ -16,6 +16,7 @@
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "rb4/launcher_mode.h"
++#include "rb4/renderer/fsr4.h"
+ #include "video_core/host_shaders/fsr3_accumulate_comp.h"
+ #include "video_core/host_shaders/fsr3_luma_instability_comp.h"
+ #include "video_core/host_shaders/fsr3_luma_pyramid_comp.h"
+@@ -25,6 +26,7 @@
+ #include "video_core/host_shaders/fsr3_shading_change_comp.h"
+ #include "video_core/host_shaders/fsr3_shading_change_pyramid_comp.h"
+ #include "video_core/host_shaders/rb4_motion_comp.h"
++#include "video_core/host_shaders/rb4_motion_depth_comp.h"
+ #include "video_core/host_shaders/rb4_motion_frag.h"
+ #include "video_core/host_shaders/rb4_motion_skinned_vert.h"
+ #include "video_core/host_shaders/rb4_motion_vert.h"
+@@ -425,6 +427,7 @@ std::vector<Type> Types(u32 read, u32 written, u32 constants) {
+ 
+ struct Programs {
+     Compute motion = MakeCompute(RB4_MOTION_COMP, {kRead, kWritten}, sizeof(MotionPush));
++    Compute motion_depth = MakeCompute(RB4_MOTION_DEPTH_COMP, {kRead, kWritten, kWritten}, sizeof(MotionPush));
+     MotionDraws draws;
+     // AMD's, in their order; the bindings are those of the sources in host_shaders/fsr3.
+     Compute inputs = MakeCompute(FSR3_PREPARE_INPUTS_COMP, Types(3, 5, 1));
+@@ -461,7 +464,8 @@ struct SpdConstants {
+ struct Pictures {
+     u32 width = 0, height = 0;         // the venue's
+     u32 big_width = 0, big_height = 0; // the picture's
+-    Gpu::ImageRef motion;
++    bool fsr4 = false;                 // for that (fsr4.h): the motion, the plain depth and the output alone
++    Gpu::ImageRef motion, plain_depth;
+     Gpu::ImageRef accumulation[2], luma[2], luma_history[2], smooth[2];
+     Gpu::ImageRef half_float, shading_change, new_locks, mips, farthest_mip, reactive_masks, lanczos;
+     Gpu::ImageRef none, info, atomic, dilated_depth, dilated_motion, depth_before, output;
+@@ -469,8 +473,14 @@ struct Pictures {
+     u32 odd = 0;
+ } g_pictures, g_part; // the scene's, and the note tracks' (SmoothPart)
+ 
+-void MakePictures(Pictures& p, u32 width, u32 height, u32 big_width, u32 big_height) {
+-    p = {.width = width, .height = height, .big_width = big_width, .big_height = big_height};
++// Whether they are of these sizes already.
++bool Fit(const Pictures& p, u32 width, u32 height, u32 big_width, u32 big_height, bool fsr4) {
++    return p.width == width && p.height == height && p.big_width == big_width && p.big_height == big_height &&
++           p.fsr4 == fsr4;
++}
++
++void MakePictures(Pictures& p, u32 width, u32 height, u32 big_width, u32 big_height, bool fsr4) {
++    p = {.width = width, .height = height, .big_width = big_width, .big_height = big_height, .fsr4 = fsr4};
+     const auto make = [](const char* name, F format, u32 w, u32 h, u32 mips = 1, bool target = false) {
+         return Gpu::CreateImage(
+             {.name = name, .format = format, .width = w, .height = h, .mips = mips, .target = target, .writable = true},
+@@ -480,6 +490,13 @@ void MakePictures(Pictures& p, u32 width, u32 height, u32 big_width, u32 big_hei
+     if (&p != &g_part) { // (that is given its own)
+         p.motion = make("FSR 3 Motion", F::eR16G16Sfloat, width, height, 1, true);
+     }
++    p.output = make("FSR 3 Output", F::eR16G16B16A16Sfloat, big_width, big_height);
++    if (fsr4) {
++        if (&p != &g_part) {
++            p.plain_depth = make("FSR 4 Depth", F::eR32Sfloat, width, height);
++        }
++        return;
++    }
+     for (u32 i = 0; i < 2; ++i) {
+         p.accumulation[i] = make("FSR 3 Accumulation", F::eR8Unorm, width, height);
+         p.luma[i] = make("FSR 3 Luma", F::eR16Sfloat, width, height);
+@@ -499,7 +516,6 @@ void MakePictures(Pictures& p, u32 width, u32 height, u32 big_width, u32 big_hei
+     p.dilated_depth = make("FSR 3 Dilated Depth", F::eR32Sfloat, width, height);
+     p.dilated_motion = make("FSR 3 Dilated Motion", F::eR16G16Sfloat, width, height);
+     p.depth_before = make("FSR 3 Depth Before", F::eR32Uint, width, height);
+-    p.output = make("FSR 3 Output", F::eR16G16B16A16Sfloat, big_width, big_height);
+     // The Lanczos filter's table: not read by the programs as they are compiled, but bound.
+     p.lanczos = make("FSR 3 Lanczos", F::eR16Sfloat, 1, 1);
+ 
+@@ -604,7 +620,11 @@ void DrawMotion(vk::CommandBuffer commands, const Gpu::ImageRef& depth, const Vi
+             }
+         }
+     }
+-    Run(commands, programs.motion, {ReadDepth(depth), Write(p.motion)}, (p.width + 7) / 8, (p.height + 7) / 8, &push,
++    std::vector<Bound> bound{ReadDepth(depth), Write(p.motion)};
++    if (p.fsr4) {
++        bound.push_back(Write(p.plain_depth));
++    }
++    Run(commands, p.fsr4 ? programs.motion_depth : programs.motion, bound, (p.width + 7) / 8, (p.height + 7) / 8, &push,
+         sizeof(push));
+     if (g_scene.moving.empty()) {
+         return;
+@@ -680,6 +700,7 @@ void Begin(bool menus) {
+     if (!LauncherPicture().fsr3) {
+         g_before.valid = false;
+         g_missed = {};
++        Fsr4::Release();
+         return;
+     }
+     g_scene.active = g_missed[g_scene.kind] < 3;
+@@ -848,10 +869,12 @@ Gpu::ImageRef Resolve(const Gpu::ImageRef& light, u32 width, u32 height) {
+             buffer = Gpu::CreateMemory(Gpu::BufferUse::Storage, u64(kMaxSkeletons) * kBonesBytes);
+         }
+     }
+-    if (g_pictures.width != desc.width || g_pictures.height != desc.height || g_pictures.big_width != width ||
+-        g_pictures.big_height != height) {
+-        LOG_INFO(Render_Vulkan, "rb4 FSR 3: on, from {}x{} to {}x{}", desc.width, desc.height, width, height);
+-        MakePictures(g_pictures, desc.width, desc.height, width, height);
++    const bool fsr4 = Fsr4::On(Fsr4::Pass::Venue);
++    if (!Fit(g_pictures, desc.width, desc.height, width, height, fsr4)) {
++        if (!fsr4) {
++            LOG_INFO(Render_Vulkan, "rb4 FSR 3: on, from {}x{} to {}x{}", desc.width, desc.height, width, height);
++        }
++        MakePictures(g_pictures, desc.width, desc.height, width, height, fsr4);
+         g_before.valid = false;
+     }
+ 
+@@ -866,8 +889,30 @@ Gpu::ImageRef Resolve(const Gpu::ImageRef& light, u32 width, u32 height) {
+     }
+     const bool reset = !g_before.valid || g_before.kind != s.kind || milliseconds > 250.0f || moved > 1.0 || turned < 0.95;
+     DrawMotion(commands, s.depth, view, reset ? view : g_before.view, s.jitter_clip);
+-    Smooth(commands, g_pictures, light, s.depth, view, s.jitter, s.phases, reset ? 16.7f : milliseconds, reset,
+-           LauncherPicture().fsr3_sharpness);
++    if (!fsr4) {
++        Smooth(commands, g_pictures, light, s.depth, view, s.jitter, s.phases, reset ? 16.7f : milliseconds, reset,
++               LauncherPicture().fsr3_sharpness);
++    } else if (Fsr4::Run(Fsr4::Pass::Venue, {.color = light,
++                                             .depth = g_pictures.plain_depth,
++                                             .motion = g_pictures.motion,
++                                             .output = g_pictures.output,
++                                             .width = desc.width,
++                                             .height = desc.height,
++                                             .output_width = width,
++                                             .output_height = height,
++                                             .jitter = s.jitter,
++                                             .milliseconds = reset ? 16.7f : milliseconds,
++                                             .reset = reset,
++                                             .nearest = view.nearest,
++                                             .farthest = view.farthest,
++                                             .tan_half_height = view.tan_half_height,
++                                             .sharpness = LauncherPicture().fsr3_sharpness})) {
++        Fsr4::Prepare(Fsr4::Pass::Tracks, width, height); // now, and not as a song's first track comes
++    } else {
++        g_before.valid = false;
++        Gpu::Mark(Gpu::Moment::Smoothed);
++        return nullptr;
++    }
+     KeepSkeletons(commands);
+     Gpu::OrderPass();
+     Gpu::Mark(Gpu::Moment::Smoothed);
+@@ -899,12 +944,39 @@ Gpu::ImageRef SmoothPart(const Part& part) {
+     const auto& desc = Gpu::DescOf(part.color);
+     const auto commands = Gpu::EndPass();
+     bool reset = part.reset;
+-    if (g_part.width != desc.width || g_part.height != desc.height) {
+-        LOG_INFO(Render_Vulkan, "rb4 FSR 3: on for the note tracks, {}x{}", desc.width, desc.height);
+-        MakePictures(g_part, desc.width, desc.height, desc.width, desc.height);
+-        reset = true;
++    const auto make = [&](bool fsr4) {
++        if (!Fit(g_part, desc.width, desc.height, desc.width, desc.height, fsr4)) {
++            if (!fsr4) {
++                LOG_INFO(Render_Vulkan, "rb4 FSR 3: on for the note tracks, {}x{}", desc.width, desc.height);
++            }
++            MakePictures(g_part, desc.width, desc.height, desc.width, desc.height, fsr4);
++            reset = true;
++        }
++        g_part.motion = part.motion;
++    };
++    if (Fsr4::On(Fsr4::Pass::Tracks)) {
++        make(true);
++        if (Fsr4::Run(Fsr4::Pass::Tracks, {.color = part.color,
++                                           .depth = part.depth,
++                                           .motion = part.motion,
++                                           .output = g_part.output,
++                                           .width = desc.width,
++                                           .height = desc.height,
++                                           .output_width = desc.width,
++                                           .output_height = desc.height,
++                                           .most_width = part.whole_width,
++                                           .most_height = part.whole_height,
++                                           .jitter = part.jitter,
++                                           .milliseconds = part.milliseconds,
++                                           .reset = reset,
++                                           .nearest = part.nearest,
++                                           .farthest = part.farthest,
++                                           .tan_half_height = part.tan_half_height,
++                                           .sharpness = LauncherPicture().fsr3_sharpness})) {
++            return g_part.output;
++        }
+     }
+-    g_part.motion = part.motion;
++    make(false);
+     const View view{.nearest = part.nearest, .farthest = part.farthest, .tan_half_height = part.tan_half_height};
+     Smooth(commands, g_part, part.color, part.depth, view, part.jitter, part.phases, reset ? 16.7f : part.milliseconds,
+            reset, LauncherPicture().fsr3_sharpness,
+@@ -915,6 +987,7 @@ Gpu::ImageRef SmoothPart(const Part& part) {
+ 
+ void ReleasePart() {
+     g_part = {};
++    Fsr4::Release(); // (Begin does not come while a picture is in the venue's place)
+ }
+ 
+ } // namespace Rb4::Renderer::Temporal
+diff --git a/src/rb4/renderer/temporal.h b/src/rb4/renderer/temporal.h
+index be178a86..1fc1b550 100644
+--- a/src/rb4/renderer/temporal.h
++++ b/src/rb4/renderer/temporal.h
+@@ -17,7 +17,7 @@
+ // Between Begin and the program that turns the venue's light into a picture, each draw's camera is shifted by a part of
+ // a pixel, another one each time (Camera), and what may move is kept (Capture). Resolve then works out how far each
+ // pixel's part of the venue has moved since the picture before (host_shaders/rb4_motion.*) and runs AMD's programs
+-// (host_shaders/fsr3, version 3.1.4 of the FidelityFX SDK, 1.1.4).
++// (host_shaders/fsr3, version 3.1.4 of the FidelityFX SDK, 1.1.4), or its FSR 4 where that is (fsr4.h).
+ //
+ // All of it on the thread the engine renders on.
+ namespace Rb4::Renderer::Temporal {
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index d8b04163..4bcd05fd 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -373,7 +373,7 @@ const std::vector<Category>& Categories() {
+                  {Row::Choice, "Sharpening", "rb4_sharpening",
+                   {{"off", "Off"}, {"low", "Low"}, {"medium", "Medium"}, {"high", "High"}}, "off"},
+                  {Row::Toggle, "AMD FSR 1 Upscaling", "rb4_fsr", kFalseTrue, "false"},
+-                 {Row::Choice, "AMD FSR 3.1", "rb4_fsr3",
++                 {Row::Choice, "AMD FSR", "rb4_fsr3",
+                   {{"off", "Off"}, {"native", "Native"}, {"quality", "Quality"}, {"balanced", "Balanced"},
+                    {"performance", "Performance"}},
+                   "off"},
+@@ -878,7 +878,7 @@ const std::vector<PauseRow> kPauseRows[] = {
+     {{"rb4_brightness", "Brightness"},
+      {"rb4_sharpening", "Sharpening"},
+      {"rb4_fsr", "FSR 1 Upscaling"},
+-     {"rb4_fsr3", "FSR 3.1"},
++     {"rb4_fsr3", "FSR"},
+      {"rb4_reflex", "Reflex"},
+      {"rb4_hue_lead", "Lights Ahead"}},  // with Philips Hue on: changed in a song, where it is seen
+     {{"rb4_quality_level", "Detail Level"},
+diff --git a/src/video_core/host_shaders/CMakeLists.txt b/src/video_core/host_shaders/CMakeLists.txt
+index f62ddec4..68de4767 100644
+--- a/src/video_core/host_shaders/CMakeLists.txt
++++ b/src/video_core/host_shaders/CMakeLists.txt
+@@ -43,6 +43,7 @@ add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
+ add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(rb4_motion.comp rb4_motion_comp)
++add_host_shader(rb4_motion.comp rb4_motion_depth_comp PLAIN_DEPTH=1)
+ add_host_shader(rb4_motion.vert rb4_motion_vert)
+ add_host_shader(rb4_motion.vert rb4_motion_skinned_vert SKINNED=1)
+ add_host_shader(rb4_motion.frag rb4_motion_frag)
+diff --git a/src/video_core/host_shaders/rb4_motion.comp b/src/video_core/host_shaders/rb4_motion.comp
+index c0d17fb4..a31857f9 100644
+--- a/src/video_core/host_shaders/rb4_motion.comp
++++ b/src/video_core/host_shaders/rb4_motion.comp
+@@ -13,6 +13,9 @@ layout(local_size_x = 8, local_size_y = 8) in;
+ 
+ layout(binding = 0) uniform texture2D depth_buffer;
+ layout(binding = 1, rg16f) uniform writeonly image2D motion;
++#ifdef PLAIN_DEPTH
++layout(binding = 2, r32f) uniform writeonly image2D plain_depth; // the same depth, for FSR 4
++#endif
+ 
+ layout(push_constant) uniform Push {
+     mat4 to_before; // from the picture's (x, y up, depth) to the clip space of the one before; its columns
+@@ -27,6 +30,9 @@ void main() {
+         return;
+     }
+     const float depth = texelFetch(depth_buffer, at, 0).r;
++#ifdef PLAIN_DEPTH
++    imageStore(plain_depth, at, vec4(depth));
++#endif
+     const vec2 uv = (vec2(at) + 0.5) / vec2(size);
+     const vec2 now = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+     const vec4 before = to_before * vec4(now, depth, 1.0);
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index 9cb0ffc8..e2320994 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -218,7 +218,7 @@ bool Instance::CreateDevice() {
+         return false;
+     }
+ 
+-    boost::container::static_vector<const char*, 56> enabled_extensions;
++    boost::container::static_vector<const char*, 64> enabled_extensions;
+     const auto add_extension = [&](std::string_view extension) -> bool {
+         const auto result =
+             std::find_if(available_extensions.begin(), available_extensions.end(),
+@@ -363,6 +363,29 @@ bool Instance::CreateDevice() {
+         add_extension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+         add_extension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+         add_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME);
++    // rb4: for FSR 4 (rb4/renderer/fsr4.h), so that it can be chosen while the game runs.
++    constexpr u32 kAmd = 0x1002;
++    vk::PhysicalDeviceShaderFloat8FeaturesEXT float8{};
++    vk::PhysicalDeviceCooperativeMatrixFeaturesKHR matrices{.pNext = &float8};
++    vk::PhysicalDeviceCooperativeMatrix2FeaturesNV matrix_conversions{};
++    vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{};
++    {
++        vk::PhysicalDeviceFeatures2 has{.pNext = &derivatives};
++        physical_device.getFeatures2(&has);
++    }
++    if (properties.vendorID == kAmd) {
++        float8.pNext = &matrix_conversions;
++        vk::PhysicalDeviceFeatures2 has{.pNext = &matrices};
++        physical_device.getFeatures2(&has);
++    }
++    const bool cooperative_matrix =
++        matrices.cooperativeMatrix && add_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
++    const bool shader_float8 =
++        cooperative_matrix && float8.shaderFloat8 && add_extension(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
++    const bool matrix_conversion = cooperative_matrix && matrix_conversions.cooperativeMatrixConversions &&
++                                   add_extension(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
++    const bool compute_derivatives = derivatives.computeDerivativeGroupLinear &&
++                                     add_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+     const bool calibrated_timestamps =
+         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
+ 
+@@ -439,6 +462,8 @@ bool Instance::CreateDevice() {
+         },
+         vk::PhysicalDeviceVulkan11Features{
+             .storageBuffer16BitAccess = vk11_features.storageBuffer16BitAccess,
++            .variablePointersStorageBuffer = vk11_features.variablePointersStorageBuffer, // for FSR 4
++            .variablePointers = vk11_features.variablePointers,                           // for FSR 4
+             .shaderDrawParameters = vk11_features.shaderDrawParameters,
+         },
+         vk::PhysicalDeviceVulkan12Features{
+@@ -455,6 +480,8 @@ bool Instance::CreateDevice() {
+             .hostQueryReset = vk12_features.hostQueryReset,
+             .timelineSemaphore = vk12_features.timelineSemaphore,
+             .bufferDeviceAddress = vk12_features.bufferDeviceAddress,
++            .vulkanMemoryModel = vk12_features.vulkanMemoryModel,                       // for FSR 4
++            .vulkanMemoryModelDeviceScope = vk12_features.vulkanMemoryModelDeviceScope, // for FSR 4
+             .shaderOutputLayer = vk12_features.shaderOutputLayer,
+         },
+         vk::PhysicalDeviceVulkan13Features{
+@@ -463,6 +490,7 @@ bool Instance::CreateDevice() {
+             .subgroupSizeControl = vk13_features.subgroupSizeControl,
+             .synchronization2 = vk13_features.synchronization2,
+             .dynamicRendering = vk13_features.dynamicRendering,
++            .shaderIntegerDotProduct = vk13_features.shaderIntegerDotProduct, // for FSR 4
+             .maintenance4 = vk13_features.maintenance4,
+         },
+         // Extensions
+@@ -617,6 +645,24 @@ bool Instance::CreateDevice() {
+         device_chain.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
+     }
+ 
++    if (shader_float8) {
++        float8.pNext = const_cast<void*>(device_chain.get().pNext);
++        device_chain.get().pNext = &float8;
++    }
++    if (cooperative_matrix) {
++        matrices.pNext = const_cast<void*>(device_chain.get().pNext);
++        device_chain.get().pNext = &matrices;
++    }
++    if (matrix_conversion) {
++        // (Of all it can, only what FSR 4 uses.)
++        matrix_conversions = {.pNext = const_cast<void*>(device_chain.get().pNext), .cooperativeMatrixConversions = true};
++        device_chain.get().pNext = &matrix_conversions;
++    }
++    if (compute_derivatives) {
++        derivatives = {.pNext = const_cast<void*>(device_chain.get().pNext), .computeDerivativeGroupLinear = true};
++        device_chain.get().pNext = &derivatives;
++    }
++
+     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
+     if (device_result != vk::Result::eSuccess) {
+         LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
+-- 
+2.43.0
+

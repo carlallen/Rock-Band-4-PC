@@ -1,0 +1,186 @@
+From fa3fe1a3ca1a4f55178715f825b43f5238f24390 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:20:28 -0800
+Subject: [PATCH] rb4native: PS3 and Wii Rock Band kits: their pads count as
+ hits in the menus, and without their own report they are read as what they
+ are
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/input/hid_instrument.cpp   | 30 ++++++++++++++++++++
+ src/input/hid_instrument.h     |  5 +++-
+ src/input/instruments.cpp      | 51 +++++++++++++++++++++++-----------
+ src/rb4native/host/lib_pad.cpp |  3 +-
+ 4 files changed, 71 insertions(+), 18 deletions(-)
+
+diff --git a/src/input/hid_instrument.cpp b/src/input/hid_instrument.cpp
+index 2369ff87..7766904f 100644
+--- a/src/input/hid_instrument.cpp
++++ b/src/input/hid_instrument.cpp
+@@ -203,6 +203,8 @@ static std::unique_ptr<Device> OpenDevice(const std::string& path, std::optional
+              path);
+     device->handle = handle;
+     device->format = *format;
++    // A MIDI Pro Adapter flags every hit: a color without one is its own button, before its first hit too.
++    device->has_drum_flags = *format == Format::Ps3RockBandDrums && (info->product_id == 0x0218 || info->product_id == 0x3138);
+     device->reader = std::jthread(ReadReports, device.get());
+     return device;
+ }
+@@ -613,6 +615,10 @@ bool IsPs3Guitar(SDL_JoystickID id) {
+     return format && IsPs3Guitar(*format);
+ }
+ 
++bool IsPs3Drums(SDL_JoystickID id) {
++    return FormatOf(id) == Format::Ps3RockBandDrums;
++}
++
+ bool IsKnownGuitar(SDL_JoystickID id) {
+     const auto format = FormatOf(id);
+     return format && !IsDrums(*format);
+@@ -712,8 +718,32 @@ static bool HasDrums(const Device& device) {
+     return device.report_size != 0 && (least == 0 || (device.report_size >= least && device.report[0] == 0x01));
+ }
+ 
++// IsPadHit for a PS3 or Wii kit: by the flags its hits have and its own buttons do not. SDL's word, as the buttons this is
++// asked about are SDL's too: the kit's own report may be a moment older or newer. A color that came with a hit stays the
++// hit's until it is let go, should it outlast the flag.
++static bool IsPs3PadHit(SDL_Gamepad* gamepad) {
++    static std::mutex mutex;
++    static std::unordered_map<SDL_JoystickID, u8> hit_colors;
++    std::scoped_lock lock{mutex};
++    u8 colors = 0;
++    for (const auto face : {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH}) {
++        colors |= SDL_GetGamepadButton(gamepad, face) ? 1 << face : 0;
++    }
++    const bool flag = SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_LEFT_STICK) ||
++                      SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
++    u8& of_hit = hit_colors[SDL_GetGamepadID(gamepad)];
++    // (Still one as its color is let go: the buttons asked about were read just before.)
++    const bool hit = flag || of_hit != 0;
++    of_hit = flag ? colors : of_hit & colors;
++    return hit;
++}
++
+ bool IsPadHit(SDL_Gamepad* gamepad) {
+     const auto format = FormatOf(SDL_GetGamepadID(gamepad));
++    if (format == Format::Ps3RockBandDrums) {
++        DeviceOf(gamepad); // open before its first hit
++        return IsPs3PadHit(gamepad);
++    }
+     if (format != Format::Ps4Drums && format != Format::Ps5Drums) {
+         return false;
+     }
+diff --git a/src/input/hid_instrument.h b/src/input/hid_instrument.h
+index 78912b59..50b0b68f 100644
+--- a/src/input/hid_instrument.h
++++ b/src/input/hid_instrument.h
+@@ -39,7 +39,10 @@ std::optional<OwnGuitar> ReadGuitar(SDL_Gamepad* gamepad);
+ // The same for a drum kit of the PS3, Wii, PS4 or PS5, or a Santroller one: its hits and how hard they were go into `data`.
+ // False for another controller, or until its first report.
+ bool ApplyDrums(SDL_Gamepad* gamepad, Libraries::Pad::OrbisPadData& data);
+-// Whether a pad or a cymbal of a PS4 or PS5 kit is hit now: its buttons say the same of a hit and of its own buttons.
++// Whether it is a PS3 or Wii Rock Band kit or MIDI Pro Adapter: its pads' flag is the left stick's click, its cymbals' the
++// right one's, and R1 its second kick.
++bool IsPs3Drums(SDL_JoystickID id);
++// Whether a pad or a cymbal of a PS3, Wii, PS4 or PS5 kit is hit now: its buttons say the same of a hit and of its own buttons.
+ bool IsPadHit(SDL_Gamepad* gamepad);
+ // The last report of a kit that ApplyDrums reads, in hex, for a log; empty for another controller.
+ std::string DrumReport(SDL_Gamepad* gamepad);
+diff --git a/src/input/instruments.cpp b/src/input/instruments.cpp
+index ec363392..94e8d5fa 100644
+--- a/src/input/instruments.cpp
++++ b/src/input/instruments.cpp
+@@ -334,7 +334,8 @@ static void ApplyLayoutToKit(SDL_Gamepad* gamepad, const ControllerState& contro
+ 
+ // Xbox 360 Rock Band drums: pads on the face buttons with pad (right stick click) and cymbal
+ // (right bumper) flags, kicks on the left bumper and left stick click, and velocities on the
+-// sticks.
++// sticks. A PS3 or Wii kit whose own report is not read has the flags on the left and right stick click, the second kick
++// on the right bumper, and its velocities where SDL's PS3 driver has the face buttons' pressures.
+ static void ApplyControllerRockBandDrums(s32 player, const ControllerState& controller,
+                                          OrbisPadData& data) {
+     static std::array<bool, 4> kit_flags{};
+@@ -344,26 +345,41 @@ static void ApplyControllerRockBandDrums(s32 player, const ControllerState& cont
+     const bool kit = SDL_GetJoystickType(SDL_GetGamepadJoystick(controller.Gamepad())) ==
+                      SDL_JOYSTICK_TYPE_DRUM_KIT;
+     bool& has_flags = kit ? kit_flags[player - 1] : gamepad_flags;
++    SDL_Gamepad* const gamepad = controller.Gamepad();
++    const bool ps3 = HidInstrument::IsPs3Drums(SDL_GetGamepadID(gamepad));
++    // A MIDI Pro Adapter flags every hit (hid_instrument.cpp, OpenDevice).
++    if (const u16 product = SDL_GetGamepadProduct(gamepad); ps3 && (product == 0x0218 || product == 0x3138)) {
++        has_flags = true;
++    }
++    // (A layout of the player's own would move a PS3 kit's flags too: Apply has it move the hits, after this.)
++    const auto button = [&](SDL_GamepadButton b) { return ps3 ? SDL_GetGamepadButton(gamepad, b) : controller.Button(b); };
+     const u8 hits =
+-        DecodeFourLaneHits({.red = controller.Button(SDL_GAMEPAD_BUTTON_EAST),
+-                            .yellow = controller.Button(SDL_GAMEPAD_BUTTON_NORTH),
+-                            .blue = controller.Button(SDL_GAMEPAD_BUTTON_WEST),
+-                            .green = controller.Button(SDL_GAMEPAD_BUTTON_SOUTH),
+-                            .pad = controller.Button(SDL_GAMEPAD_BUTTON_RIGHT_STICK),
+-                            .cymbal = controller.Button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER),
+-                            .dpad_up = controller.Button(SDL_GAMEPAD_BUTTON_DPAD_UP),
+-                            .dpad_down = controller.Button(SDL_GAMEPAD_BUTTON_DPAD_DOWN)},
++        DecodeFourLaneHits({.red = button(SDL_GAMEPAD_BUTTON_EAST),
++                            .yellow = button(SDL_GAMEPAD_BUTTON_NORTH),
++                            .blue = button(SDL_GAMEPAD_BUTTON_WEST),
++                            .green = button(SDL_GAMEPAD_BUTTON_SOUTH),
++                            .pad = button(ps3 ? SDL_GAMEPAD_BUTTON_LEFT_STICK : SDL_GAMEPAD_BUTTON_RIGHT_STICK),
++                            .cymbal = button(ps3 ? SDL_GAMEPAD_BUTTON_RIGHT_STICK : SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER),
++                            .dpad_up = button(SDL_GAMEPAD_BUTTON_DPAD_UP),
++                            .dpad_down = button(SDL_GAMEPAD_BUTTON_DPAD_DOWN)},
+                            has_flags);
+     // The 15 bit velocities are inverted, the hardest hit is zero. The Y axes are inverted as
+-    // well, which SDL undoes.
+-    const auto velocity = [&controller](SDL_GamepadAxis axis) {
++    // well, which SDL undoes. (A PS3 kit's come after the six axes, in the order of SDL's buttons, inverted too.)
++    SDL_Joystick* const joystick = SDL_GetGamepadJoystick(gamepad);
++    const bool pressures = SDL_GetNumJoystickAxes(joystick) >= 16;
++    const auto velocity = [&](SDL_GamepadAxis axis, SDL_GamepadButton face) {
++        if (ps3) {
++            const int raw = pressures ? (SDL_GetJoystickAxis(joystick, 6 + face) + 32768) / 257 : 0;
++            return static_cast<u8>(std::max(255 - raw, 1));
++        }
+         return static_cast<u8>(std::max((0x7FFF - (controller.Axis(axis) & 0x7FFF)) >> 7, 1));
+     };
+-    DrumState state =
+-        FourLaneDrums(hits, velocity(SDL_GAMEPAD_AXIS_LEFTX), velocity(SDL_GAMEPAD_AXIS_LEFTY),
+-                      velocity(SDL_GAMEPAD_AXIS_RIGHTX), velocity(SDL_GAMEPAD_AXIS_RIGHTY));
+-    state.kick1 = controller.Button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+-    state.kick2 = controller.Button(SDL_GAMEPAD_BUTTON_LEFT_STICK);
++    DrumState state = FourLaneDrums(hits, velocity(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_BUTTON_EAST),
++                                    velocity(SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_BUTTON_NORTH),
++                                    velocity(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_BUTTON_WEST),
++                                    velocity(SDL_GAMEPAD_AXIS_RIGHTY, SDL_GAMEPAD_BUTTON_SOUTH));
++    state.kick1 = button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
++    state.kick2 = button(ps3 ? SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER : SDL_GAMEPAD_BUTTON_LEFT_STICK);
+     ClearInstrumentButtons(data);
+     EncodeDrums(state, data);
+     // Cymbal hits also press the d-pad, which only navigates when nothing is hit.
+@@ -449,6 +465,9 @@ void Apply(s32 player, SDL_Gamepad* gamepad, OrbisPadData& data) {
+             ApplyControllerGuitarHeroDrums(controller, data);
+         } else {
+             ApplyControllerRockBandDrums(player, controller, data);
++            if (HidInstrument::IsPs3Drums(SDL_GetGamepadID(gamepad)) && Rb4::Remap::HasLayout(gamepad)) {
++                ApplyLayoutToKit(gamepad, controller, data);
++            }
+         }
+         LogKit(player, gamepad, Rb4::Remap::HasLayout(gamepad) ? "a controller with a layout of the player's" : "a controller",
+                data);
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index b0495833..acf41b31 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -540,7 +540,8 @@ bool ApplyMenuDrums(int player, SDL_Gamepad* pad, OrbisPadData& data) {
+     if (!pad || Input::Instruments::HasInstrumentDevice(player) || !InMenus()) return false;
+     const u32 b = static_cast<u32>(data.buttons);
+     const bool kit = SDL_GetJoystickType(SDL_GetGamepadJoystick(pad)) == SDL_JOYSTICK_TYPE_DRUM_KIT;
+-    if (kit && ((b & (0x4 | 0x800)) || Input::HidInstrument::IsPadHit(pad))) return false;
++    const bool ps3 = Input::HidInstrument::IsPs3Drums(SDL_GetGamepadID(pad));  // there R1 is the second pedal
++    if (kit && ((!ps3 && (b & (0x4 | 0x800))) || Input::HidInstrument::IsPadHit(pad))) return false;
+     data.buttons = static_cast<Buttons>(b & kHubButtons);
+     Input::InstrumentReport::EncodeDrums({}, data);
+     Input::Instruments::LogKit(player, pad, "a controller, in the menus", data);
+-- 
+2.43.0
+

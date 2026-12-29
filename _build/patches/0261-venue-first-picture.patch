@@ -1,0 +1,199 @@
+From b4b252a3e892fc0660e11594f1bb205cbed645ec Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:21:19 -0800
+Subject: [PATCH] rb4: a venue's first picture, mixed with the loading
+ screen's, is left out
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/rb4/renderer/backend.cpp | 21 +++++++++++++++++++++
+ src/rb4/renderer/gpu.cpp     | 14 ++++++++++++++
+ src/rb4/renderer/gpu.h       |  2 ++
+ src/rb4/renderer/stage.h     |  4 ++++
+ src/rb4native/host/stage.cpp | 34 +++++++++++++++++++++++++++++++++-
+ 5 files changed, 74 insertions(+), 1 deletion(-)
+
+diff --git a/src/rb4/renderer/backend.cpp b/src/rb4/renderer/backend.cpp
+index 2f7d341e..8238658a 100644
+--- a/src/rb4/renderer/backend.cpp
++++ b/src/rb4/renderer/backend.cpp
+@@ -962,6 +962,8 @@ void PS4_SYSV_ABI ResetFrame(void*) {
+     Gpu::ResetState();
+ }
+ 
++bool g_repeat = false; // RepeatPicture
++
+ void PS4_SYSV_ABI SubmitFrame(void*) {
+     // This frame's back buffer, if it has one. The last picture in it must be off the screen (OffScreen).
+     Gpu::ImageRef picture;
+@@ -986,6 +988,17 @@ void PS4_SYSV_ABI SubmitFrame(void*) {
+         shown->waiting = true;
+         shown->picture.begun = g_begun;
+     }
++    if (picture) {
++        static Gpu::ImageRef last;
++        // (Never twice in a row: whatever asks for it, the game goes on.)
++        static bool repeated = false;
++        repeated = std::exchange(g_repeat, false) && !repeated && last && last != picture &&
++                   Gpu::SameShape(last, Gpu::DescOf(picture));
++        if (repeated) {
++            Gpu::CopyImage(last, picture);
++        }
++        last = picture;
++    }
+     Gpu::EndFrame(picture);
+ #ifndef RB4_RENDERER_TEST
+     // The game's own thread flips when the PS4's GPU says the frame is done; the picture's commands
+@@ -1277,6 +1290,14 @@ std::optional<Picture> PictureAt(VAddr address) {
+     return it->second.picture;
+ }
+ 
++void RepeatPicture() {
++    g_repeat = true;
++}
++
++u64 FrameNumber() {
++    return g_frames_begun;
++}
++
+ void OffScreen(VAddr address) {
+     {
+         std::scoped_lock lock{g_shown_mutex};
+diff --git a/src/rb4/renderer/gpu.cpp b/src/rb4/renderer/gpu.cpp
+index f9bc8245..c3d6cc92 100644
+--- a/src/rb4/renderer/gpu.cpp
++++ b/src/rb4/renderer/gpu.cpp
+@@ -3043,6 +3043,20 @@ void CopyToMemory(const ImageRef& image, std::vector<u8>& pixels) {
+     std::memcpy(pixels.data(), buffer->mapped, pixels.size());
+ }
+ 
++void CopyImage(const ImageRef& from, const ImageRef& to) {
++    const auto commands = Commands();
++    EndRendering();
++    Require(*from, Use::CopyFrom);
++    Require(*to, Use::CopyTo);
++    constexpr vk::ImageSubresourceLayers layer{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1};
++    commands.copyImage(from->handle, vk::ImageLayout::eTransferSrcOptimal, to->handle, vk::ImageLayout::eTransferDstOptimal,
++                       vk::ImageCopy{.srcSubresource = layer,
++                                     .dstSubresource = layer,
++                                     .extent{to->desc.width, to->desc.height, 1}});
++    Require(*from, Use::Sampled);
++    Require(*to, Use::Sampled);
++}
++
+ bool Dumping() {
+     return g_dump.active;
+ }
+diff --git a/src/rb4/renderer/gpu.h b/src/rb4/renderer/gpu.h
+index f911b8ac..5ce611e5 100644
+--- a/src/rb4/renderer/gpu.h
++++ b/src/rb4/renderer/gpu.h
+@@ -45,6 +45,8 @@ ImageRef CreateImage(ImageDesc desc, const std::vector<Pixels>& pixels);
+ void UpdateImage(const ImageRef& image, const std::vector<Pixels>& pixels);
+ // Whether an image has the format and sizes of `desc`.
+ bool SameShape(const ImageRef& image, const ImageDesc& desc);
++// All of a color image with one mip and layer to another of its shape.
++void CopyImage(const ImageRef& from, const ImageRef& to);
+ bool IsDepth(vk::Format format);
+ // The bytes of a mip of an image of this format.
+ size_t MipBytes(vk::Format format, u32 width, u32 height, u32 depth, u32 mip);
+diff --git a/src/rb4/renderer/stage.h b/src/rb4/renderer/stage.h
+index 9fcb0a53..4136c8d6 100644
+--- a/src/rb4/renderer/stage.h
++++ b/src/rb4/renderer/stage.h
+@@ -30,5 +30,9 @@ bool ShowPicture(const void* texture, const std::shared_ptr<const Bitmap>& pictu
+ // Around the drawing of the venue, for AMD FSR 3.1 (temporal.h).
+ void VenueBegins();
+ void VenueEnds();
++// The picture being drawn is not to be seen: the screen keeps the one before it.
++void RepeatPicture();
++// Of the frame being drawn: each is one more than the last.
++u64 FrameNumber();
+ 
+ } // namespace Rb4::Renderer
+diff --git a/src/rb4native/host/stage.cpp b/src/rb4native/host/stage.cpp
+index f65adac5..f18324a0 100644
+--- a/src/rb4native/host/stage.cpp
++++ b/src/rb4native/host/stage.cpp
+@@ -14,7 +14,8 @@
+ //   an object: +0x38 and +0x40 its components (24 bytes: address, class, kind) and their number
+ //   a scene ("Scene" of the root): +0x150 its drawer, +0x188 its clock ("Timelines"), or null: +0x50 0 drawn every
+ //            frame, 1 every second one
+-//   what to draw to: +0x00 the buffers, +0x08 how many, +0x44 the first scene of the screen, +0x45 the last
++//   what to draw to: +0x00 the buffers, +0x08 how many, +0x44 the first scene of the screen, +0x45 the last, +0x70 of
++//                    the scene only its part of the "Scene Mask"
+ //   buffers: +0x178 the two textures the scenes are drawn to by turns
+ 
+ #include <algorithm>
+@@ -185,7 +186,10 @@ struct DrawParams {
+     u64 num_buffers;
+     u8 unk_10[0x34];
+     bool first, last;
++    u8 unk_46[0x2A];
++    bool only_mask;
+ };
++static_assert(offsetof(DrawParams, only_mask) == 0x70);
+ static_assert(offsetof(DrawParams, first) == 0x44 && offsetof(DrawParams, last) == 0x45);
+ 
+ using DrawScene = SYSV Targets*(Targets* result, void* drawer, u8* entity, DrawParams* params, const Targets* previous);
+@@ -255,8 +259,33 @@ void SetRate(u8* entity, const void* drawer, bool full) {
+     *rate = full ? 0 : g_clock.own_rate;
+ }
+ 
++// Whether a venue or menu background comes to the screen: it is not the last one that was, or there was none for some
++// frames (a loading screen, with the same venue after it). Frames and not time, so that a stall in a song is not one; more
++// than a few, as a scene may be drawn only in every second one.
++bool Begins(const void* entity, const DrawParams* params) {
++    constexpr u64 kSomeFrames = 10;
++    static const void* on_screen = nullptr;
++    static u64 last = 0;
++    if (params->only_mask) return false;
++    const u64 now = Rb4::Renderer::FrameNumber();
++    const bool none = now - std::exchange(last, now) > kSomeFrames;
++    return std::exchange(on_screen, entity) != entity || none;
++}
++
++// The engine draws a scene's first picture in two textures, one of them still with the picture of the screen before it
++// (the loading screen's): the two come out mixed, with the outlines of both. The screen keeps the picture before it
++// instead, for this one frame. True when this was such a picture.
++// (A scene drawn by halves, its clock's 1, has two textures in its other frames too, but both with its own picture.)
++bool LeaveOutFirst(bool begins, u8* entity, const Targets* result) {
++    if (!begins || !result->size || !result->data[0].result) return false;
++    Rb4::Renderer::RepeatPicture();
++    Log("stage: %s begins: its first picture is left out", At<const char*>(At<void*>(entity, 0x120), 0x08));
++    return true;
++}
++
+ Targets* DrawVenue(Targets* result, void* drawer, u8* entity, DrawParams* params, const Targets* previous) {
+     auto* draw = Game<DrawScene>(kDrawScene);
++    const bool begins = Begins(entity, params);
+     const int fps = kRates[g_rate];
+     const bool limited = fps != 0 && fps != kUncapped;
+     const Filter filter = kFilters[g_filter].filter;
+@@ -275,6 +304,7 @@ Targets* DrawVenue(Targets* result, void* drawer, u8* entity, DrawParams* params
+     draw(result, drawer, entity, params, previous);
+     Rb4::Renderer::VenueEnds();
+     g_clock.scene = nullptr;
++    if (LeaveOutFirst(begins, entity, result)) return result;  // (Nor is it to be shown again.)
+     if ((!limited && filter == Filter::Off) || result->size != 1) return result;
+     const void* texture = TextureOf(params, result->data[0].drawn);
+     static bool logged = false;
+@@ -291,6 +321,7 @@ Targets* DrawVenue(Targets* result, void* drawer, u8* entity, DrawParams* params
+ 
+ Targets* DrawMenuBackground(Targets* result, void* drawer, u8* entity, DrawParams* params, const Targets* previous) {
+     auto* draw = Game<DrawScene>(kDrawScene);
++    const bool begins = Begins(entity, params);
+     std::unique_lock lock(g_theme_mutex);
+     const auto picture = g_theme_picture;
+     const Filter filter = g_theme_filter;
+@@ -301,6 +332,7 @@ Targets* DrawMenuBackground(Targets* result, void* drawer, u8* entity, DrawParam
+         if (Rb4::Renderer::ShowPicture(TextureOf(params, before), picture)) return StayAt(result, previous);
+     }
+     draw(result, drawer, entity, params, previous);
++    LeaveOutFirst(begins, entity, result);
+     if (filter == Filter::Off || result->size != 1) return result;
+     const void* texture = TextureOf(params, result->data[0].drawn);
+     g_clock.scene = nullptr;
+-- 
+2.43.0
+

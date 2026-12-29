@@ -56,7 +56,32 @@ bool Room::OnTwoGuitars(RakNet::BitStream& data, MemberEntry& member) {
     return true;
 }
 
+// Every game draws all of the band's tracks, each in its own player's colors. Told to the others whenever a game says its
+// own (every few seconds), so that a place in the band that has changed is right again soon.
+bool Room::OnNoteColors(RakNet::BitStream& data, MemberEntry& member) {
+    NoteColors message;
+    if (!Read(data, message)) {
+        return false;
+    }
+    member.note_colors = message;
+    for (const MemberEntry* to : Band()) {
+        ShowNumbers others;
+        for (const MemberEntry* each : Band()) {
+            if (each == to) {
+                continue;
+            }
+            others.push_back(PlayerOf(*each)->slot);
+            others.insert(others.end(), each->note_colors.lanes.begin(), each->note_colors.lanes.end());
+        }
+        SendNumbers("RB4PC_BandNoteColors", others, to->peer);
+    }
+    return true;
+}
+
 bool Room::OnShowMessage(std::string_view name, RakNet::BitStream& data, MemberEntry& member) {
+    if (name == "RB4PC_NoteColors") {
+        return OnNoteColors(data, member);
+    }
     if (name == "RB4PC_TwoGuitars") {
         return OnTwoGuitars(data, member);
     }
@@ -107,15 +132,19 @@ bool Room::OnShowMessage(std::string_view name, RakNet::BitStream& data, MemberE
 }
 
 // Each number as four bytes, the first one the highest: the game's side reads them without the game's code.
-void Room::SendNumbers(const char* name, const ShowNumbers& numbers) {
+void Room::SendNumbers(const char* name, const ShowNumbers& numbers, RakNet::RakNetGUID to) {
     RakNet::BitStream data;
     for (const uint32_t number : numbers) {
         const unsigned char bytes[]{static_cast<unsigned char>(number >> 24), static_cast<unsigned char>(number >> 16),
                                     static_cast<unsigned char>(number >> 8), static_cast<unsigned char>(number)};
         data.WriteBits(bytes, 32, true);
     }
+    rpc.Signal(name, &data, HIGH_PRIORITY, RELIABLE_ORDERED, 0, to, false, false);
+}
+
+void Room::SendNumbers(const char* name, const ShowNumbers& numbers) {
     for (const MemberEntry* member : Band()) {
-        rpc.Signal(name, &data, HIGH_PRIORITY, RELIABLE_ORDERED, 0, member->peer, false, false);
+        SendNumbers(name, numbers, member->peer);
     }
 }
 

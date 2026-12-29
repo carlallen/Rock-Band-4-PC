@@ -89,6 +89,9 @@ struct ControlRow {
 
   // kLevel: the level in dB (-60 to 0).
   float db = -100.0f;
+  float threshold = 0.0f; // a MIDI drum pad choice: fraction of MIDI's 1-127 range
+  float live_hit = 0.0f;  // fraction of MIDI's 1-127 range; zero means no recent hit
+  bool live_hit_below_threshold = false;
 };
 
 // A device in the Controls tab's list.

@@ -598,6 +598,22 @@ void App::ControlsBoard(const ImRect& window) {
           x -= gap + Px(8.0f);
           row_draw->AddCircleFilled(ImVec2(x + Px(4.0f), cy), Px(4.0f), col::kAccent, 16);
         }
+        if (row.id.starts_with("midi_velocity_")) {
+          const float w = std::min(Px(112.0f), r.GetWidth() * 0.30f);
+          const float track_x = r.GetCenter().x - w * 0.5f;
+          const float h = Px(5.0f);
+          const ImRect threshold(ImVec2(track_x, cy - Px(7.0f)), ImVec2(track_x + w, cy - Px(1.0f)));
+          FillRect(threshold, Hex(0x20A957), h * 0.5f);
+          FillRect(ImRect(threshold.Min, ImVec2(threshold.Min.x + threshold.GetWidth() * std::clamp(row.threshold, 0.0f, 1.0f), threshold.Max.y)),
+                   Hex(0xD7193F), h * 0.5f);
+          const ImRect live(ImVec2(track_x, cy + Px(2.0f)), ImVec2(track_x + w, cy + Px(8.0f)));
+          FillRect(live, Hex(0xFFFFFF, 24), h * 0.5f);
+          if (row.live_hit > 0.0f) {
+            FillRect(ImRect(live.Min, ImVec2(live.Min.x + live.GetWidth() * std::clamp(row.live_hit, 0.0f, 1.0f), live.Max.y)),
+                     row.live_hit_below_threshold ? Hex(0xD7193F) : Hex(0x20A957), h * 0.5f);
+          }
+          x = std::min(x, track_x - Px(12.0f));
+        }
         x -= Px(12.0f);
         break;
       }

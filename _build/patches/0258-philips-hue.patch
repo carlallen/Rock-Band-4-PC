@@ -1,0 +1,946 @@
+From a31fa746275f76d931bcbd4cf7e1d5b099c05944 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 13:10:15 +0100
+Subject: [PATCH] Stage Kit: Philips Hue lights, through their bridge
+
+The song's lights go to the lights of one of the bridge's entertainment areas, from the left to the right, 50 times a
+second. They are borrowed when a song starts and given back after it. The launcher gets the bridge's keys (hue.cpp there).
+The lights are sent ahead of the song, as the bridge and the lamps take time (Lights Ahead, 100 ms), and strobes go with its
+beat. WLED and the broadcast are as they were.
+---
+ CMakeLists.txt                       |   3 +
+ src/rb4native/host/hue.cpp           | 252 ++++++++++++++
+ src/rb4native/host/hue.h             |  20 ++
+ src/rb4native/host/hue_stream.h      | 488 +++++++++++++++++++++++++++
+ src/rb4native/host/settings_page.cpp |  18 +-
+ src/rb4native/host/stage_kit.cpp     |  21 +-
+ 6 files changed, 797 insertions(+), 5 deletions(-)
+ create mode 100644 src/rb4native/host/hue.cpp
+ create mode 100644 src/rb4native/host/hue.h
+ create mode 100644 src/rb4native/host/hue_stream.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fcf4d134..2a8b03da 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1268,6 +1268,9 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/visuals.cpp
+     src/rb4native/host/settings_page.cpp
+     src/rb4native/host/stage.cpp
++    src/rb4native/host/hue.cpp
++    src/rb4native/host/hue.h
++    src/rb4native/host/hue_stream.h
+     src/rb4native/host/stage_kit.cpp
+     src/rb4native/host/stage_kit_show.h
+     src/rb4native/host/camera_shake.h
+diff --git a/src/rb4native/host/hue.cpp b/src/rb4native/host/hue.cpp
+new file mode 100644
+index 00000000..0a5af4e3
+--- /dev/null
++++ b/src/rb4native/host/hue.cpp
+@@ -0,0 +1,252 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The launcher's Settings > Stage Kit > Philips Hue: the Stage Kit's lights (stage_kit.cpp) on Hue lights in the room.
++//   rb4_hue_address:    the bridge's address
++//   rb4_hue_key, rb4_hue_client_key: what the bridge gave the launcher when its button was pressed
++//   rb4_hue_area:       the entertainment area's name in the Hue app; "" is the bridge's first
++//   rb4_hue_lead:       how many ms ahead of the song the lights are sent, "" is 100
++//
++// The bridge lends an area's lights to one program at a time: asked by HTTPS, then a stream of colours. They are asked
++// for when a song starts and given back when none is played, so that the room's own light is there between songs.
++// Everything here is on a thread of its own: the bridge takes a second or two to answer.
++
++#include "rb4native/host/hue_stream.h"
++
++#include <httplib.h>
++#include <nlohmann/json.hpp>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdlib>
++#include <mutex>
++#include <optional>
++#include <thread>
++
++#include "rb4native/host/hue.h"
++#include "rb4native/host/log.h"
++#include "rb4native/host/options.h"
++
++namespace rb4 {
++namespace {
++
++using namespace Hue;
++using Json = nlohmann::json;
++using Clock = std::chrono::steady_clock;
++
++struct Shown {
++    bool playing = false, strobe_lit = false;
++    StageKit::Lights lights;
++};
++std::mutex g_mutex;
++std::condition_variable g_changed;
++Shown g_shown;  // g_mutex
++std::atomic<float> g_lead = 100.0f;
++
++double Since(Clock::time_point t) {
++    return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
++}
++
++class Bridge {
++public:
++    std::string m_address, m_key, m_area_name;
++    Bytes m_client_key;
++
++    void Run() {
++        std::optional<Clock::time_point> stopped_at, failed_at;
++        auto shown_at = Clock::now();
++        while (true) {
++            Shown now;
++            {
++                std::unique_lock lock(g_mutex);
++                g_changed.wait_for(lock, std::chrono::milliseconds(m_dtls.IsOpen() ? kFrameMs : 100),
++                                   [&] { return !m_dtls.IsOpen() && g_shown.playing && !failed_at; });
++                now = g_shown;
++            }
++            if (now.playing) {
++                stopped_at.reset();
++            } else if (!stopped_at) {
++                stopped_at = Clock::now();
++            }
++            if (!m_dtls.IsOpen()) {
++                if (m_lent && !now.playing) GiveBack();
++                if (failed_at && Since(*failed_at) > 15000) failed_at.reset();
++                if (!now.playing || failed_at) continue;
++                if (!Borrow()) failed_at = Clock::now();
++                for (Channel& c : m_channels) c.color = {};
++                shown_at = Clock::now();
++                continue;
++            }
++            if (stopped_at && Since(*stopped_at) > 4000) {
++                m_dtls.Close();
++                GiveBack();
++                continue;
++            }
++            // Always sent, changed or not: some get lost, and the bridge takes its lights back after 10 s without.
++            const float ms = float(Since(shown_at));
++            shown_at = Clock::now();
++            std::vector<std::pair<u8, Color>> colors;
++            for (size_t i = 0; i < m_channels.size(); ++i) {
++                Channel& c = m_channels[i];
++                const Color wanted = now.playing ? ColorOf(now.lights, now.strobe_lit, PlacesOf(i, m_channels.size())) : Color{};
++                c.color = now.lights.strobe ? wanted : Faded(c.color, wanted, ms);
++                colors.push_back({c.id, c.color});
++            }
++            if (!m_dtls.Send(Packet(m_area, m_sequence++, colors)) && !m_dtls.IsOpen()) {
++                Log("hue: the stream stopped: %s", m_dtls.Error().c_str());
++                failed_at = Clock::now();
++            }
++        }
++    }
++
++private:
++    static constexpr int kFrameMs = 20;
++    struct Channel {
++        u8 id;
++        double x;
++        Color color;
++    };
++
++    // The status, 0 without an answer.
++    int Ask(const char* method, const std::string& path, const std::string& body, std::string* answer, std::string* id = nullptr) {
++        httplib::SSLClient client(m_address, 443);
++        // The bridge's certificate is its own, for its serial number and not its address.
++        client.enable_server_certificate_verification(false);
++        client.set_connection_timeout(3);
++        client.set_read_timeout(5);
++        const httplib::Headers headers{{"hue-application-key", m_key}};
++        const auto result = std::string_view(method) == "PUT" ? client.Put(path, headers, body, "application/json") : client.Get(path, headers);
++        if (!result) {
++            m_why = httplib::to_string(result.error());
++            return 0;
++        }
++        if (answer) *answer = result->body;
++        if (id) *id = result->get_header_value("hue-application-id");
++        return result->status;
++    }
++
++    bool SetStreaming(bool on) {
++        std::string answer;
++        const int status = Ask("PUT", std::string(kAreas) + "/" + m_area, on ? R"({"action":"start"})" : R"({"action":"stop"})", &answer);
++        if (status != 200) Log("hue: the area could not be %s: status %d %s", on ? "started" : "stopped", status, Why(status, answer).c_str());
++        return status == 200;
++    }
++    // What the bridge says is wrong, never more than that of its answer.
++    std::string Why(int status, const std::string& answer) const {
++        if (!status) return m_why;
++        const Json json = Json::parse(answer, nullptr, false);
++        if (json.is_object() && json.contains("errors") && json["errors"].is_array() && !json["errors"].empty()) {
++            return json["errors"][0].value("description", "");
++        }
++        return {};
++    }
++
++    bool FindArea() {
++        std::string answer;
++        const int status = Ask("GET", kAreas, {}, &answer);
++        if (status != 200) {
++            Log("hue: the bridge at %s did not answer: status %d %s", m_address.c_str(), status, Why(status, answer).c_str());
++            return false;
++        }
++        const Json json = Json::parse(answer, nullptr, false);
++        m_area.clear(), m_channels.clear();
++        if (json.is_object() && json.contains("data") && json["data"].is_array()) {
++            for (const Json& area : json["data"]) {
++                std::string name = area.contains("metadata") ? area["metadata"].value("name", "") : "";
++                if (!m_area_name.empty() && name != m_area_name) continue;
++                m_area = area.value("id", "");
++                for (const Json& c : area.value("channels", Json::array())) {
++                    const double x = c.contains("position") ? c["position"].value("x", 0.0) : 0.0;
++                    m_channels.push_back({u8(c.value("channel_id", 0)), x, {}});
++                }
++                std::ranges::stable_sort(m_channels, {}, &Channel::x);
++                if (m_channels.size() > 20) m_channels.resize(20);
++                Log("hue: the area \"%s\" with %zu lights", name.c_str(), m_channels.size());
++                break;
++            }
++        }
++        if (m_area.size() != 36 || m_channels.empty()) {
++            Log("hue: the bridge has no entertainment area%s%s", m_area_name.empty() ? "" : " named ", m_area_name.c_str());
++            return false;
++        }
++        return true;
++    }
++
++    bool Borrow() {
++        try {
++            if (!FindArea()) return false;
++            std::string id;
++            Ask("GET", "/auth/v1", {}, nullptr, &id);
++            if (!SetStreaming(true)) return false;
++            m_lent = true;
++            // The bridge knows the key by its application id; older ones by the key's own name.
++            for (const std::string& who : {id, m_key}) {
++                if (!who.empty() && m_dtls.Open(m_address, 2100, who, m_client_key, 5000)) {
++                    Log("hue: the lights follow the song");
++                    return true;
++                }
++            }
++            Log("hue: no stream to the bridge: %s", m_dtls.Error().c_str());
++        } catch (const std::exception& e) {
++            Log("hue: an answer of the bridge cannot be read: %s", e.what());
++        }
++        return false;
++    }
++
++    void GiveBack() {
++        m_lent = false;
++        try {
++            if (SetStreaming(false)) Log("hue: the lights are the room's again");
++        } catch (const std::exception&) {
++        }
++    }
++
++    static constexpr const char* kAreas = "/clip/v2/resource/entertainment_configuration";
++    Dtls m_dtls;
++    std::string m_area, m_why;
++    std::vector<Channel> m_channels;
++    u8 m_sequence = 0;
++    bool m_lent = false;
++};
++Bridge g_bridge;
++
++} // namespace
++
++bool StartHue() {
++    if (Option("rb4_stage_kit_hue") != "true") return false;
++    g_bridge.m_address = Option("rb4_hue_address");
++    g_bridge.m_key = Option("rb4_hue_key");
++    g_bridge.m_client_key = FromHex(Option("rb4_hue_client_key"));
++    g_bridge.m_area_name = Option("rb4_hue_area");
++    if (g_bridge.m_address.empty() || g_bridge.m_key.empty() || g_bridge.m_client_key.empty()) {
++        Log("hue: on, but not connected to a bridge in the launcher");
++        return false;
++    }
++    ReadHueLead();
++    std::thread([] { g_bridge.Run(); }).detach();
++    Log("hue: the songs' lights go to the bridge at %s", g_bridge.m_address.c_str());
++    return true;
++}
++
++void HuePlaying(bool playing) {
++    std::lock_guard lock(g_mutex);
++    g_shown.playing = playing;
++    if (playing) g_changed.notify_one();
++}
++
++void ShowOnHue(const StageKit::Lights& lights, bool strobe_lit) {
++    std::lock_guard lock(g_mutex);
++    g_shown.lights = lights;
++    g_shown.strobe_lit = strobe_lit;
++}
++
++float HueLead() {
++    return g_lead;
++}
++
++void ReadHueLead() {
++    const std::string lead = Option("rb4_hue_lead");
++    g_lead = lead.empty() ? 100.0f : std::clamp(float(std::atoi(lead.c_str())), 0.0f, 500.0f);
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/hue.h b/src/rb4native/host/hue.h
+new file mode 100644
+index 00000000..55774e18
+--- /dev/null
++++ b/src/rb4native/host/hue.h
+@@ -0,0 +1,20 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "rb4native/host/stage_kit_show.h"
++
++namespace rb4 {
++
++bool StartHue();  // whether the launcher has it on and connected
++// Neither waits for anything.
++void HuePlaying(bool playing);  // a song goes on
++void ShowOnHue(const StageKit::Lights& lights, bool strobe_lit);
++
++// How long before its time a light is sent, in ms: the bridge and the lamps take about that (rb4_hue_lead; Stage and
++// Menus > Lights Ahead).
++float HueLead();
++void ReadHueLead();
++
++} // namespace rb4
+diff --git a/src/rb4native/host/hue_stream.h b/src/rb4native/host/hue_stream.h
+new file mode 100644
+index 00000000..9655283a
+--- /dev/null
++++ b/src/rb4native/host/hue_stream.h
+@@ -0,0 +1,488 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Philips Hue without the game (hue.cpp): the colours of a few lights for the Stage Kit's 33, the packet that carries
++// them, and the connection it goes over. A Hue Bridge takes a stream only over DTLS 1.2 with a key agreed on before
++// (PSK) and one cipher, TLS_PSK_WITH_AES_128_GCM_SHA256, which LibreSSL no longer has. So the handshake is here, for
++// that one cipher, with LibreSSL's AES, SHA and random numbers.
++
++#pragma once
++
++#ifdef _WIN32
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#else
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <sys/select.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#endif
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <map>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include <openssl/evp.h>
++#include <openssl/hmac.h>
++#include <openssl/rand.h>
++#include <openssl/sha.h>
++
++#include "common/types.h"
++#include "rb4native/host/stage_kit_show.h"
++
++namespace rb4::Hue {
++
++using Bytes = std::vector<u8>;
++
++// ---- Colours ----
++
++struct Color {
++    float r = 0, g = 0, b = 0;  // 0 to 1
++};
++
++// How fast a song goes, by the beats its frames are at.
++class Tempo {
++public:
++    void At(float beat, u64 ms) {
++        if (beat < m_beat || ms - m_ms > 1000) {  // another place of the song, or it stood
++            m_beat = beat, m_ms = ms;
++        } else if (ms - m_ms >= 200) {
++            const float a_ms = (beat - m_beat) / float(ms - m_ms);
++            if (a_ms > 0.0003f && a_ms < 0.01f) m_beats_a_ms = a_ms;  // 18 to 600 beats a minute
++            m_beat = beat, m_ms = ms;
++        }
++    }
++    float BeatsAMs() const { return m_beats_a_ms; }
++
++private:
++    float m_beat = 0, m_beats_a_ms = 0.002f;
++    u64 m_ms = 0;
++};
++
++// What Hue lights show at a beat: the Stage Kit's lights, but its strobe in time with the song. A few lamps that flash on
++// a clock of their own look late or early to who hears the beat. A flash is lit for half of 1/4, 1/2, 1, 2 or 4 beats,
++// whichever is the strobe's own time or the next longer one, from the beat of its cue.
++class Show {
++public:
++    struct Now {
++        StageKit::Lights lights;
++        bool strobe_lit = false;
++    };
++    Now At(const StageKit::Cues& cues, StageKit::Venue venue, float beat, float beats_a_ms) {
++        const StageKit::Shown shown = StageKit::PresetAt(cues.presets, beat);
++        // The clubs' strobes come and go in a time of their own; an arena's stays.
++        if (shown.name.starts_with("strobe_")) venue = StageKit::kArena;
++        Now now{StageKit::LightsAt(cues, venue, beat)};
++        const u8 strobe = now.lights.strobe;
++        if (!strobe) {
++            m_strobe = 0;
++            return now;
++        }
++        if (strobe != m_strobe || shown.from != m_from) {  // one time for all of it, however the tempo is measured
++            const float cycle = 2.0f * float(StageKit::StrobeHalfMs(strobe)) * beats_a_ms;
++            m_beats = std::clamp(std::exp2(std::ceil(std::log2(cycle) - 0.1f)), 0.25f, 4.0f);
++            m_strobe = strobe, m_from = shown.from;
++        }
++        now.strobe_lit = std::fmod(std::max(beat - shown.from, 0.0f), m_beats) < m_beats / 2;
++        return now;
++    }
++
++private:
++    u8 m_strobe = 0;
++    float m_from = 0, m_beats = 1;
++};
++
++// Which of the ring's eight places a light shows, of `count` from the left to the right: neighbours together, so what
++// goes around the ring goes from light to light. With more than eight lights they share.
++inline u8 PlacesOf(size_t light, size_t count) {
++    if (count == 0) return 0;
++    if (count >= 8) return u8(1u << (light * 8 / count));
++    u8 places = 0;
++    for (size_t place = 0; place < 8; ++place) {
++        if (place * count / 8 == light) places |= u8(1u << place);
++    }
++    return places;
++}
++
++// A light's colour: those lit in its places together, as bright as a colour can be.
++inline Color ColorOf(const StageKit::Lights& lights, bool strobe_lit, u8 places) {
++    if (lights.strobe && strobe_lit) return {1, 1, 1};
++    static constexpr std::array<Color, StageKit::kColors> kColor{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0.75f, 0}}};
++    Color sum;
++    for (size_t c = 0; c < StageKit::kColors; ++c) {
++        const float n = float(std::popcount(u8(lights.leds[c] & places)));
++        sum.r += kColor[c].r * n, sum.g += kColor[c].g * n, sum.b += kColor[c].b * n;
++    }
++    const float most = std::max({sum.r, sum.g, sum.b});
++    if (most > 0) sum.r /= most, sum.g /= most, sum.b /= most;
++    return sum;
++}
++
++// A light goes on at once and fades out, over about this long: few lights that only blink are hard on the eyes.
++inline constexpr float kFadeMs = 110.0f;
++inline Color Faded(Color shown, Color wanted, float ms) {
++    const float left = std::exp(-ms / kFadeMs);
++    const auto part = [left](float now, float to) { return to >= now ? to : to + (now - to) * left; };
++    return {part(shown.r, wanted.r), part(shown.g, wanted.g), part(shown.b, wanted.b)};
++}
++
++// HueStream 2: the area's id (36 letters) and a colour for each of its channels, 20 at most.
++inline Bytes Packet(std::string_view area, u8 sequence, const std::vector<std::pair<u8, Color>>& channels) {
++    Bytes out{'H', 'u', 'e', 'S', 't', 'r', 'e', 'a', 'm', 2, 0, sequence, 0, 0, 0 /* RGB */, 0};
++    out.insert(out.end(), area.begin(), area.end());
++    for (const auto& [id, color] : channels) {
++        out.push_back(id);
++        for (const float part : {color.r, color.g, color.b}) {
++            const u16 value = u16(std::clamp(part, 0.0f, 1.0f) * 65535.0f + 0.5f);
++            out.push_back(u8(value >> 8)), out.push_back(u8(value));
++        }
++    }
++    return out;
++}
++
++// "00a1ff..." as its bytes; none when it is something else.
++inline Bytes FromHex(std::string_view text) {
++    const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; };
++    if (text.size() % 2) return {};
++    Bytes out;
++    for (size_t i = 0; i < text.size(); i += 2) {
++        const int high = digit(text[i]), low = digit(text[i + 1]);
++        if (high < 0 || low < 0) return {};
++        out.push_back(u8(high * 16 + low));
++    }
++    return out;
++}
++
++// ---- The connection ----
++
++class Dtls {
++public:
++#ifdef _WIN32
++    using Socket = SOCKET;
++    static constexpr Socket kNone = INVALID_SOCKET;
++#else
++    using Socket = int;
++    static constexpr Socket kNone = -1;
++#endif
++
++    Dtls() = default;
++    Dtls(const Dtls&) = delete;
++    Dtls& operator=(const Dtls&) = delete;
++    ~Dtls() { Close(); }
++
++    // Why it did not open or was closed.
++    const std::string& Error() const { return m_error; }
++    bool IsOpen() const { return m_done; }
++
++    // Up to `most_ms`.
++    bool Open(const std::string& address, u16 port, std::string_view identity, const Bytes& key, int most_ms) {
++        Close();
++        m_error.clear();
++        m_identity = identity, m_key = key;
++        sockaddr_in to{};
++        to.sin_family = AF_INET;
++        to.sin_port = htons(port);
++        if (inet_pton(AF_INET, address.c_str(), &to.sin_addr) != 1) return Fail("not an address");
++        m_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++        if (m_socket == kNone || connect(m_socket, reinterpret_cast<sockaddr*>(&to), sizeof(to)) != 0) return Fail("no socket");
++        m_next = m_awaited = 0;
++        m_sequence = {};
++        m_parts.clear(), m_flight.clear(), m_said.clear(), m_theirs.clear(), m_master.clear();
++        m_changed = m_done = false;
++        if (RAND_bytes(m_random.data(), int(m_random.size())) != 1) return Fail("no random numbers");
++        SayHello({});
++
++        using Clock = std::chrono::steady_clock;
++        const auto end = Clock::now() + std::chrono::milliseconds(most_ms);
++        int wait_ms = 500;
++        auto again = Clock::now() + std::chrono::milliseconds(wait_ms);
++        while (!m_done && m_error.empty()) {
++            const auto now = Clock::now();
++            if (now >= end) return Fail("no answer");
++            if (now >= again) {  // a packet was lost, ours or theirs
++                SendFlight();
++                wait_ms = std::min(wait_ms * 2, 2000);
++                again = now + std::chrono::milliseconds(wait_ms);
++            }
++            const auto left = std::min(end, again) - now;
++            Receive(int(std::chrono::duration_cast<std::chrono::milliseconds>(left).count()) + 1);
++        }
++        return m_done;
++    }
++
++    bool Send(const Bytes& data) {
++        if (!m_done) return false;
++        while (m_done && Receive(0)) {}  // it may say that it closes
++        return m_done && SendRecord(1, kData, data);
++    }
++
++    void Close() {
++        if (m_done) SendRecord(1, kAlert, {1, 0});
++        m_done = false;
++        if (m_socket == kNone) return;
++#ifdef _WIN32
++        closesocket(m_socket);
++#else
++        close(m_socket);
++#endif
++        m_socket = kNone;
++    }
++
++private:
++    enum : u8 { kChange = 20, kAlert = 21, kHandshake = 22, kData = 23 };
++    enum : u8 { kClientHello = 1, kServerHello = 2, kVerifyRequest = 3, kServerKey = 12, kServerDone = 14, kClientKey = 16, kFinished = 20 };
++
++    struct Record {
++        u16 epoch;
++        u8 type;
++        Bytes data;
++    };
++    struct Part {  // a message, whole once all of its bytes came
++        u8 type;
++        Bytes data;
++        std::vector<bool> has;
++    };
++
++    bool Fail(std::string why) {
++        if (m_error.empty()) m_error = std::move(why);
++        m_done = false;
++        return false;
++    }
++
++    static void Put(Bytes& out, u64 value, int bytes) {
++        while (bytes-- > 0) out.push_back(u8(value >> (bytes * 8)));
++    }
++    static u64 Take(const u8* at, int bytes) {
++        u64 value = 0;
++        while (bytes-- > 0) value = value << 8 | *at++;
++        return value;
++    }
++
++    static Bytes Hmac(const Bytes& key, const Bytes& data) {
++        Bytes out(32);
++        unsigned size = 32;
++        HMAC(EVP_sha256(), key.data(), int(key.size()), data.data(), data.size(), out.data(), &size);
++        return out;
++    }
++    // TLS 1.2's: P_SHA256.
++    static Bytes Prf(const Bytes& secret, std::string_view label, const Bytes& seed, size_t size) {
++        Bytes start(label.begin(), label.end());
++        start.insert(start.end(), seed.begin(), seed.end());
++        Bytes out, a = start;
++        while (out.size() < size) {
++            a = Hmac(secret, a);
++            Bytes data = a;
++            data.insert(data.end(), start.begin(), start.end());
++            const Bytes more = Hmac(secret, data);
++            out.insert(out.end(), more.begin(), more.end());
++        }
++        out.resize(size);
++        return out;
++    }
++    Bytes Said() const {  // the hash of all messages so far
++        Bytes out(32);
++        SHA256(m_said.data(), m_said.size(), out.data());
++        return out;
++    }
++
++    // Seals (or opens) `data` with AES-128-GCM; the tag is its last 16 bytes when sealed.
++    static bool Gcm(bool seal, const Bytes& key, const u8* nonce, const Bytes& extra, const Bytes& data, Bytes& out) {
++        if (!seal && data.size() < 16) return false;
++        const int size = int(data.size()) - (seal ? 0 : 16);
++        out.assign(size_t(size) + (seal ? 16 : 0), 0);
++        EVP_CIPHER_CTX* c = EVP_CIPHER_CTX_new();
++        u8 spare[16];
++        int n = 0;
++        bool good = c && EVP_CipherInit_ex(c, EVP_aes_128_gcm(), nullptr, key.data(), nonce, seal) == 1 &&
++                    EVP_CipherUpdate(c, nullptr, &n, extra.data(), int(extra.size())) == 1 &&
++                    (size == 0 || EVP_CipherUpdate(c, out.data(), &n, data.data(), size) == 1);
++        if (good && !seal) {
++            good = EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, const_cast<u8*>(data.data() + size)) == 1;
++        }
++        good = good && EVP_CipherFinal_ex(c, spare, &n) == 1;
++        if (good && seal) good = EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, out.data() + size) == 1;
++        EVP_CIPHER_CTX_free(c);
++        return good;
++    }
++
++    bool SendRecord(u16 epoch, u8 type, const Bytes& data) {
++        Bytes number;
++        Put(number, epoch, 2), Put(number, m_sequence[epoch]++, 6);
++        Bytes body = data;
++        if (epoch) {
++            Bytes extra = number, nonce = m_our_iv, sealed;
++            Put(extra, type, 1), Put(extra, 0xFEFD, 2), Put(extra, data.size(), 2);
++            nonce.insert(nonce.end(), number.begin(), number.end());
++            if (!Gcm(true, m_our_key, nonce.data(), extra, data, sealed)) return Fail("cannot encrypt");
++            body = number;
++            body.insert(body.end(), sealed.begin(), sealed.end());
++        }
++        Bytes out{type, 0xFE, 0xFD};
++        out.insert(out.end(), number.begin(), number.end());
++        Put(out, body.size(), 2);
++        out.insert(out.end(), body.begin(), body.end());
++        return send(m_socket, reinterpret_cast<const char*>(out.data()), int(out.size()), 0) == int(out.size());
++    }
++    void SendFlight() {
++        for (const Record& r : m_flight) SendRecord(r.epoch, r.type, r.data);
++    }
++
++    // One of our messages, for the next flight.
++    void Say(u16 epoch, u8 type, const Bytes& body, bool said = true) {
++        Bytes out{type};
++        Put(out, body.size(), 3), Put(out, m_next++, 2), Put(out, 0, 3), Put(out, body.size(), 3);
++        out.insert(out.end(), body.begin(), body.end());
++        if (said) m_said.insert(m_said.end(), out.begin(), out.end());
++        m_flight.push_back({epoch, kHandshake, std::move(out)});
++    }
++
++    void SayHello(const Bytes& cookie) {
++        Bytes body{0xFE, 0xFD};
++        body.insert(body.end(), m_random.begin(), m_random.end());
++        body.push_back(0);  // no session to go on with
++        body.push_back(u8(cookie.size()));
++        body.insert(body.end(), cookie.begin(), cookie.end());
++        Put(body, 4, 2), Put(body, 0x00A8, 2), Put(body, 0x00FF, 2);  // the cipher; no renegotiation
++        Put(body, 0x0100, 2);                                         // no compression
++        m_flight.clear(), m_said.clear();
++        Say(0, kClientHello, body);
++        SendFlight();
++    }
++
++    // The keys, and the last things to say.
++    void Finish() {
++        Bytes premaster;
++        Put(premaster, m_key.size(), 2);
++        premaster.insert(premaster.end(), m_key.size(), 0);
++        Put(premaster, m_key.size(), 2);
++        premaster.insert(premaster.end(), m_key.begin(), m_key.end());
++        Bytes both(m_random.begin(), m_random.end());
++        both.insert(both.end(), m_theirs.begin(), m_theirs.end());
++        m_master = Prf(premaster, "master secret", both, 48);
++        both = m_theirs;
++        both.insert(both.end(), m_random.begin(), m_random.end());
++        const Bytes keys = Prf(m_master, "key expansion", both, 40);
++        m_our_key.assign(keys.begin(), keys.begin() + 16), m_their_key.assign(keys.begin() + 16, keys.begin() + 32);
++        m_our_iv.assign(keys.begin() + 32, keys.begin() + 36), m_their_iv.assign(keys.begin() + 36, keys.end());
++
++        m_flight.clear();
++        Bytes who;
++        Put(who, m_identity.size(), 2);
++        who.insert(who.end(), m_identity.begin(), m_identity.end());
++        Say(0, kClientKey, who);
++        m_flight.push_back({0, kChange, {1}});
++        Say(1, kFinished, Prf(m_master, "client finished", Said(), 12));
++        SendFlight();
++    }
++
++    void Hear(u8 type, const Bytes& body) {
++        if (type == kVerifyRequest) {
++            if (body.size() < 3 || body.size() < size_t(3) + body[2]) return void(Fail("a bad cookie"));
++            return SayHello(Bytes(body.begin() + 3, body.begin() + 3 + body[2]));
++        }
++        if (type == kFinished) {
++            if (!m_changed || body != Prf(m_master, "server finished", Said(), 12)) return void(Fail("the keys do not match"));
++            m_done = true;
++            return;
++        }
++        Bytes whole{type};  // as if it came in one piece
++        Put(whole, body.size(), 3), Put(whole, m_awaited, 2), Put(whole, 0, 3), Put(whole, body.size(), 3);
++        whole.insert(whole.end(), body.begin(), body.end());
++        m_said.insert(m_said.end(), whole.begin(), whole.end());
++        if (type == kServerHello) {
++            const size_t at = body.size() > 34 ? size_t(35) + body[34] : 0;
++            if (!at || body.size() < at + 3 || Take(&body[at], 2) != 0x00A8) return void(Fail("another cipher"));
++            m_theirs.assign(body.begin() + 2, body.begin() + 34);
++        } else if (type == kServerDone) {
++            if (m_theirs.empty()) return void(Fail("out of order"));
++            Finish();
++        } else if (type != kServerKey) {  // a hint at which key, not needed
++            Fail("a message that is not known");
++        }
++    }
++
++    void TakeMessages(const Bytes& data) {
++        for (size_t at = 0; at + 12 <= data.size() && m_error.empty();) {
++            const u8 type = data[at];
++            const size_t size = Take(&data[at + 1], 3), from = Take(&data[at + 6], 3), here = Take(&data[at + 9], 3);
++            const u16 number = u16(Take(&data[at + 4], 2));
++            at += 12;
++            if (here > data.size() - at || from + here > size || size > 0x4000) return;
++            // The answer to our second hello may be its message 0 or 1.
++            if (type == kServerHello && m_theirs.empty() && number >= m_awaited) m_awaited = number;
++            if (number >= m_awaited && number < m_awaited + 8) {
++                Part& part = m_parts[number];
++                if (part.data.size() != size || part.type != type) part = {type, Bytes(size), std::vector<bool>(size)};
++                std::copy_n(data.begin() + long(at), here, part.data.begin() + long(from));
++                std::fill_n(part.has.begin() + long(from), here, true);
++            }
++            at += here;
++            for (auto it = m_parts.find(m_awaited); it != m_parts.end() && m_error.empty(); it = m_parts.find(m_awaited)) {
++                if (std::ranges::find(it->second.has, false) != it->second.has.end()) break;
++                const Part part = std::move(it->second);
++                m_parts.erase(it);
++                Hear(part.type, part.data);
++                ++m_awaited;
++            }
++        }
++    }
++
++    // A datagram, waited for up to `ms`; whether one came.
++    bool Receive(int ms) {
++        fd_set set;
++        FD_ZERO(&set);
++        FD_SET(m_socket, &set);
++        timeval most{ms / 1000, (ms % 1000) * 1000};
++        if (select(int(m_socket) + 1, &set, nullptr, nullptr, &most) <= 0) return false;
++        std::array<u8, 4096> buffer;
++        const auto got = recv(m_socket, reinterpret_cast<char*>(buffer.data()), int(buffer.size()), 0);
++        if (got <= 0) return false;  // nobody at that port yet: said again later
++        for (size_t at = 0; at + 13 <= size_t(got);) {
++            const u8 type = buffer[at];
++            const u64 number = Take(&buffer[at + 3], 8);
++            const size_t size = Take(&buffer[at + 11], 2);
++            at += 13;
++            if (size > size_t(got) - at) break;
++            Bytes data(buffer.begin() + long(at), buffer.begin() + long(at + size));
++            at += size;
++            const bool sealed = number >> 48 != 0;
++            if (sealed) {
++                if (!m_changed || data.size() < 24) continue;
++                Bytes nonce = m_their_iv, extra, open;
++                nonce.insert(nonce.end(), data.begin(), data.begin() + 8);
++                Put(extra, number, 8), Put(extra, type, 1), Put(extra, 0xFEFD, 2), Put(extra, data.size() - 24, 2);
++                if (!Gcm(false, m_their_key, nonce.data(), extra, Bytes(data.begin() + 8, data.end()), open)) continue;
++                data = std::move(open);
++            }
++            if (m_done && !sealed) continue;  // anybody can send those
++            if (type == kHandshake) {
++                if (!m_done) TakeMessages(data);
++            } else if (type == kChange) {
++                if (!m_master.empty()) m_changed = true;
++            } else if (type == kAlert && data.size() >= 2 && (data[0] == 2 || data[1] == 0)) {
++                Fail(data[1] == 0 ? "closed by the bridge" : "refused by the bridge (" + std::to_string(data[1]) + ")");
++            }
++        }
++        return true;
++    }
++
++    Socket m_socket = kNone;
++    std::string m_identity, m_error;
++    Bytes m_key, m_said, m_theirs, m_master, m_our_key, m_their_key, m_our_iv, m_their_iv;
++    std::array<u8, 32> m_random{};
++    std::array<u64, 2> m_sequence{};
++    std::map<u16, Part> m_parts;
++    std::vector<Record> m_flight;
++    u16 m_next = 0, m_awaited = 0;
++    bool m_changed = false, m_done = false;
++};
++
++} // namespace rb4::Hue
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index d4e9fbd0..8ee5d1ba 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -38,6 +38,7 @@
+ #include <vector>
+ 
+ #include "rb4/launcher_mode.h"
++#include "rb4native/host/hue.h"
+ #include "rb4native/host/instrument_volumes.h"
+ #include "rb4native/host/online_show.h"
+ #include "rb4native/host/options.h"
+@@ -307,7 +308,8 @@ Category Track() {
+ }
+ 
+ Category StageAndMenus() {
+-    return {"Stage and Menus",
++    Category category = {
++            "Stage and Menus",
+             {
+                 {Row::Header, "Stage"},
+                 StageRow(StageChoice::Venue),
+@@ -320,7 +322,16 @@ Category StageAndMenus() {
+                 StageRow(StageChoice::MenuTheme),
+                 NamedRow("Menu Logo", MenuLogoName, NextMenuLogo),
+                 {Row::Reset, "Reset to Default"},
+-            }};
++            },
++            [] { ReadHueLead(); }};
++    if (Option("rb4_stage_kit_hue") == "true") {
++        // Heard and seen in a song, so it is here and not in the launcher.
++        const Row rows[] = {{Row::Header, "Philips Hue"},
++                            {Row::Slider, "Lights Ahead", "rb4_hue_lead",
++                             Numbers(0, 300, 20, [](int ms) { return std::to_string(ms) + " ms"; }), "100"}};
++        category.rows.insert(category.rows.end() - 1, std::begin(rows), std::end(rows));
++    }
++    return category;
+ }
+ 
+ // The parts of the ray tracing, once it runs.
+@@ -862,7 +873,8 @@ const std::vector<PauseRow> kPauseRows[] = {
+      {"rb4_sharpening", "Sharpening"},
+      {"rb4_fsr", "FSR 1 Upscaling"},
+      {"rb4_fsr3", "FSR 3.1"},
+-     {"rb4_reflex", "Reflex"}},
++     {"rb4_reflex", "Reflex"},
++     {"rb4_hue_lead", "Lights Ahead"}},  // with Philips Hue on: changed in a song, where it is seen
+     {{"rb4_quality_level", "Detail Level"},
+      {"rb4_volumetric_fog", "Volumetric Fog"},
+      {"rb4_bloom", "Bloom"},
+diff --git a/src/rb4native/host/stage_kit.cpp b/src/rb4native/host/stage_kit.cpp
+index 5d937fe9..a8aba93f 100644
+--- a/src/rb4native/host/stage_kit.cpp
++++ b/src/rb4native/host/stage_kit.cpp
+@@ -7,6 +7,7 @@
+ //                               to rb4_stage_kit_address alone
+ //   rb4_stage_kit_wled:      a WLED device (rb4_wled_address) lit directly, each light on the LEDs of
+ //                               rb4_wled_leds in the colours of rb4_wled_colors
++//   rb4_stage_kit_hue:       Philips Hue lights, through their bridge (hue.cpp)
+ //
+ // The game still has the Stage Kit's own code (3a5de0 to 3a7140), but nothing calls it, and its light presets have no
+ // LEDs. What it does have, in every song, is the lighting cues, which its light manager asks for on every frame:
+@@ -47,6 +48,8 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "rb4native/host/hue_stream.h"
++#include "rb4native/host/hue.h"
+ #include "rb4native/host/log.h"
+ #include "rb4native/host/options.h"
+ #include "rb4native/host/redirect.h"
+@@ -104,6 +107,7 @@ Track g_tracks[] = {{"lightpreset", &Cues::presets},
+                     {"lightpreset_keyframe", &Cues::steps},
+                     {"stagekit_fog", &Cues::fog}};
+ Cues g_cues;
++bool g_hue = false;  // set before the game runs
+ std::atomic<Venue> g_venue = kBigClub;
+ 
+ // The song's cues, copied again when the game has others; whether it has.
+@@ -156,6 +160,14 @@ SYSV const char* ValueAt(u8* songs, const char* track, float beat) {
+             g_changed.notify_one();
+         }
+     }
++    if (g_hue && beat != last_beat) {
++        static Hue::Tempo tempo;
++        static Hue::Show show;
++        tempo.At(beat, NowMs());
++        const float a_ms = tempo.BeatsAMs();
++        const Hue::Show::Now ahead = show.At(g_cues, g_venue, beat + HueLead() * a_ms, a_ms);
++        ShowOnHue(ahead.lights, ahead.strobe_lit);
++    }
+     last_beat = beat;
+     return reinterpret_cast<SYSV const char* (*)(u8*, const char*, float)>(GameImageBase() + kValueAt)(songs, track, beat);
+ }
+@@ -326,12 +338,16 @@ public:
+                 const std::vector<u8> packet = WledPacket(m_device, lights, m_strobe_lit);
+                 for (Receiver& device : m_wled) Send(device, packet);
+             }
++            if (m_hue && playing != m_playing) HuePlaying(playing);
+             m_playing = playing;
+             m_lights = lights;
+         }
+     }
+ 
++    bool Any() const { return m_hue || !m_broadcast.empty() || !m_wled.empty(); }
++
+     std::vector<Receiver> m_broadcast, m_wled;
++    bool m_hue = false;
+     Wled m_device;
+ 
+ private:
+@@ -428,7 +444,7 @@ Sender g_sender;
+ // The venue being drawn, by its scene (stage.cpp).
+ void StageKitVenue(std::string_view scene) {
+     const Venue venue = VenueOf(scene);
+-    if (g_venue.exchange(venue) != venue && !(g_sender.m_broadcast.empty() && g_sender.m_wled.empty())) {
++    if (g_venue.exchange(venue) != venue && g_sender.Any()) {
+         const char* const kind = venue == kArena ? "an arena" : venue == kSmallClub ? "a small club" : "a big club";
+         Log("stage kit: the lights of %s", kind);
+     }
+@@ -469,7 +485,8 @@ void PatchStageKit() {
+         g_sender.m_device.leds = leds ? *leds : *ParseLeds("");
+         if (colors) g_sender.m_device.colors = *colors;
+     }
+-    if (g_sender.m_broadcast.empty() && g_sender.m_wled.empty()) return;
++    g_sender.m_hue = g_hue = StartHue();
++    if (!g_sender.Any()) return;
+     const GameCall calls[] = {{kValueCall, kValueAt, reinterpret_cast<void*>(&ValueAt)},
+                               {kChartLoadedCall, kChartLoaded, reinterpret_cast<void*>(&ChartLoaded)}};
+     if (!RedirectCalls("stage kit", calls)) return;
+-- 
+2.43.0
+

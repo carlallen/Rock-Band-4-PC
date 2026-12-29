@@ -1,0 +1,327 @@
+From ceb0d925de8b5d276603536fe8eb5bb63e049a05 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 09:26:25 -0800
+Subject: [PATCH] rb4native: Skip the intro leaves out the rating and the
+ notices too, and the title screen comes before the rest has loaded
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                 |   2 +
+ src/rb4native/host/intro.cpp   | 178 +++++++++++++++++++++++++++++++++
+ src/rb4native/host/intro.h     |  14 +++
+ src/rb4native/host/runtime.cpp |  20 +---
+ src/rb4native/host/visuals.cpp |   6 ++
+ 5 files changed, 202 insertions(+), 18 deletions(-)
+ create mode 100644 src/rb4native/host/intro.cpp
+ create mode 100644 src/rb4native/host/intro.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 287a0bcc..5b2431a6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1217,6 +1217,8 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/instrument_volumes.h
+     src/rb4native/host/recent_songs.cpp
+     src/rb4native/host/recent_songs.h
++    src/rb4native/host/intro.cpp
++    src/rb4native/host/intro.h
+     src/rb4native/host/song_sources.cpp
+     src/rb4native/host/start_menu.cpp
+     src/rb4native/host/start_menu.h
+diff --git a/src/rb4native/host/intro.cpp b/src/rb4native/host/intro.cpp
+new file mode 100644
+index 00000000..28776eb3
+--- /dev/null
++++ b/src/rb4native/host/intro.cpp
+@@ -0,0 +1,178 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The launcher's Settings > General > Skip the intro (intro.h).
++//
++// GameStartupCom (its Poll: db2cd0) has a state at +0x18 and the one asked for at +0x1c: 1 loads what the menus need, 2
++// is the Harmonix movie, 3 the title screen. It goes on once nothing loads. The startup's scene asks for 1 after its
++// first card has faded in, for 2 and 3 when the cards were up long enough. With rb4_skip_intro 1 is asked for at once
++// and 3 after it, the scene's cards are never drawn (visuals.cpp), the picture stays black until then, and 1 loads only
++// what the title screen shows. The sounds of the menus, the lists of songs, the band's place at the bottom, the four
++// characters and the look through the add-ons come behind the title screen: the game drops its GameStartupCom there, so
++// one of ours stands for it, and the title screen's own steps (RBTitleCom: caa2d0) wait until that is through.
++
++#include <atomic>
++#include <cstddef>
++#include <cstring>
++#include <utility>
++
++#include <imgui.h>
++
++#include "imgui/imgui_layer.h"
++#include "rb4native/host/intro.h"
++#include "rb4native/host/log.h"
++#include "rb4native/host/options.h"
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++namespace {
++
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++
++constexpr u64 kStartupPoll = 0xDB2CD0, kStartupPollSlot = 0x1981770;
++constexpr u64 kLoadScenes = 0xDB30B0, kLoadCharacter = 0xDB3470;
++constexpr u64 kTitlePollSlot = 0x19776E0;
++constexpr u64 kTitleMessage = 0xCAAFC0, kTitleMessageSlot = 0x19775E8;  // the buttons
++constexpr size_t kTitleState = 0x20;                                    // 0 until a player has joined
++constexpr u64 kMenusPollCall = 0x264, kMenusPoll = 0x8C8900;  // the main loop's, every frame
++constexpr s32 kLoad = 1, kTitle = 3;
++
++struct Startup {  // GameStartupCom
++    u8 unk_00[0x18];
++    s32 state, queued;  // +0x18, +0x1c
++    bool busy, add_ons;  // +0x20: something loads; +0x21: the add-ons are being looked through
++    u8 unk_22[0xE];
++    const char **scenes, **scenes_end;  // +0x30: those that still load, in their order
++    u8 unk_40[8];
++    u64 scenes_memory;  // +0x48: which of the game's this list is in, and the other one
++    const u8 **characters, **characters_end;  // +0x50; an object's +0x08: whether it is there
++    u8 unk_60[8];
++    u64 characters_memory;  // +0x68
++};
++static_assert(offsetof(Startup, scenes) == 0x30 && offsetof(Startup, scenes_memory) == 0x48 &&
++              offsetof(Startup, characters) == 0x50 && offsetof(Startup, characters_memory) == 0x68);
++
++std::atomic<bool> g_black{false};
++bool g_skips = false;
++// Of the game's main thread:
++Startup g_rest{};  // what the title screen does without, after it is there
++enum class Rest { NotYet, Known, Asked, There };
++std::atomic<Rest> g_rest_is{Rest::NotYet};
++std::atomic<bool> g_title_there{false};
++u32 g_frames_without = 0;  // since the game's GameStartupCom was last there, and its cards with it
++
++// {0: the menus' scenes, 1: the title screen's}
++SYSV void LoadScenes(Startup* self, s32 which) {
++    if (which != 0) Game<SYSV void(Startup*, s32)>(kLoadScenes)(self, which);
++}
++SYSV void LoadCharacter(Startup*, s32) {}
++
++void Note(const char* what, const Startup* self) {
++    static u64 last = ~0ull;
++    const u64 scenes = u64(self->scenes_end - self->scenes), characters = u64(self->characters_end - self->characters);
++    const u64 now = u64(self->state) << 48 | u64(self->add_ons) << 40 | scenes << 16 | characters;
++    if (now == last) return;
++    last = now;
++    Log("startup: %s: state %d, %d scenes, %d others%s%s%s", what, self->state, int(scenes), int(characters),
++        self->add_ons ? ", the add-ons" : "", scenes ? ": now " : "", scenes ? *self->scenes : "");
++}
++
++SYSV void PollStartup(Startup* self) {
++    self->queued = self->state == 0 ? kLoad : kTitle;
++    const bool add_ons = std::exchange(self->add_ons, false);
++    Game<SYSV void(Startup*)>(kStartupPoll)(self);
++    self->add_ons |= add_ons;
++    Note("the title screen", self);
++    g_frames_without = 0;
++    if (self->state != kTitle || g_rest_is != Rest::NotYet) return;
++    g_rest_is = Rest::Known;
++    g_rest.state = g_rest.queued = kTitle;  // it only waits
++    g_rest.add_ons = std::exchange(self->add_ons, false);
++    g_rest.scenes_memory = self->scenes_memory;
++    g_rest.characters_memory = self->characters_memory;
++}
++
++SYSV void PollMenus(void* menus) {
++    // (A few frames are still on their way to the screen.)
++    if (g_rest_is != Rest::NotYet && ++g_frames_without == 5) g_black = false;
++    // Not before the title screen has come: it waits for what loads at that moment, a third of a second of black.
++    if (g_rest_is == Rest::Known && (g_title_there || g_frames_without > 600)) {
++        Game<SYSV void(Startup*, s32)>(kLoadScenes)(&g_rest, 0);
++        for (s32 i = 0; i < 4; ++i) Game<SYSV void(Startup*, s32)>(kLoadCharacter)(&g_rest, i);
++        g_rest_is = Rest::Asked;
++    }
++    if (g_rest_is == Rest::Asked) {
++        Game<SYSV void(Startup*)>(kStartupPoll)(&g_rest);
++        Note("the rest", &g_rest);
++        if (!g_rest.busy) g_rest_is = Rest::There;
++    }
++    Game<SYSV void(void*)>(kMenusPoll)(menus);
++}
++
++SYSV void (*g_poll_title)(void*) = nullptr;  // title_screen.cpp's, and the game's after it
++
++SYSV void PollTitle(void* title) {
++    if (!g_title_there.exchange(true)) Log("startup: the title screen is there");
++    if (g_rest_is == Rest::There) g_poll_title(title);
++}
++
++struct Answer {  // the game's to a message
++    u64 value;
++    s32 kind;  // 0 taken, 6 none of its own
++};
++// A button sets the title's state to 2 whatever it was, and its Poll then never comes through 0, which tells the
++// screen that a player joined: without that the main menu is never asked for. So none before that.
++SYSV Answer* TitleMessage(Answer* answer, void* title, void* message) {
++    s32 state = 0;
++    std::memcpy(&state, static_cast<const u8*>(title) + kTitleState, 4);
++    if (state != 0) return Game<SYSV Answer*(Answer*, void*, void*)>(kTitleMessage)(answer, title, message);
++    answer->value = 0;
++    answer->kind = 6;
++    return answer;
++}
++
++class BlackLayer final : public ImGui::Layer {
++    void Draw() override {
++        if (!g_black) return;
++        const ImVec2 size = ImGui::GetIO().DisplaySize;
++        ImGui::GetForegroundDrawList()->AddRectFilled({0, 0}, size, IM_COL32_BLACK);
++    }
++} g_black_layer;
++
++} // namespace
++
++bool SkipsNotices() {
++    return g_skips;
++}
++
++void PatchIntro() {
++    if (Option("rb4_skip_intro") != "true") return;
++    u64* slot = Game<u64>(kStartupPollSlot);
++    u64* title = Game<u64>(kTitlePollSlot);
++    u64* message = Game<u64>(kTitleMessageSlot);
++    if (*slot != GameImageBase() + kStartupPoll || *message != GameImageBase() + kTitleMessage) {
++        Log("startup: not where version 2.21 has it; as the game has it");
++        return;
++    }
++    void* scenes = reinterpret_cast<void*>(&LoadScenes);
++    void* character = reinterpret_cast<void*>(&LoadCharacter);
++    const GameCall calls[] = {{0xDB2FA7, kLoadScenes, scenes},       {0xDB2FB1, kLoadCharacter, character},
++                              {0xDB2FBE, kLoadCharacter, character}, {0xDB2FCB, kLoadCharacter, character},
++                              {0xDB2FD8, kLoadCharacter, character}, {0xDB2FE5, kLoadScenes, scenes},
++                              {kMenusPollCall, kMenusPoll, reinterpret_cast<void*>(&PollMenus)}};
++    if (!RedirectCalls("startup", calls)) return;
++    *slot = reinterpret_cast<u64>(&PollStartup);
++    g_poll_title = reinterpret_cast<decltype(g_poll_title)>(*title);
++    *title = reinterpret_cast<u64>(&PollTitle);
++    *message = reinterpret_cast<u64>(&TitleMessage);
++    g_skips = true;
++    g_black = true;
++    ImGui::Layer::AddLayer(&g_black_layer);
++    Log("intro: skipped");
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/intro.h b/src/rb4native/host/intro.h
+new file mode 100644
+index 00000000..c7e73b1a
+--- /dev/null
++++ b/src/rb4native/host/intro.h
+@@ -0,0 +1,14 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The launcher's Settings > General > Skip the intro (rb4_skip_intro): the game starts without the rating, its notices
++// and the Harmonix logo. The title screen comes as soon as it can, and what it does not need loads behind it.
++
++#pragma once
++
++namespace rb4 {
++
++void PatchIntro();    // after PatchTitleScreen, whose steps it holds back
++bool SkipsNotices();  // it is on: nothing of ui/startup/ is drawn
++
++} // namespace rb4
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 3c08d811..e13b37f4 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -29,6 +29,7 @@
+ #include "rb4native/host/audio_exclusive.h"
+ #include "rb4native/host/game.h"
+ #include "rb4native/host/imports.h"
++#include "rb4native/host/intro.h"
+ #include "rb4native/host/log.h"
+ #include "rb4native/host/menu_music.h"
+ #include "rb4native/host/options.h"
+@@ -531,23 +532,6 @@ void PatchSounds() {
+     if (Music().Active()) Log("menu music: %s", Option("rb4_menu_music").c_str());
+ }
+ 
+-// The launcher's Settings > General > Skip the intro: GameStartupCom's Poll (0xDB2CD0) goes on
+-// when nothing loads any more, from its state (+0x18) to the one that the startup scene asks for (+0x1C): 1
+-// loads what the menus need, behind the rating, 2 is the logo's movie, 3 the title screen. Skipped: from
+-// 1 it goes to 3 by itself, as soon as all of it has loaded.
+-void PatchIntro() {
+-    if (PatchCode(0xDB2E47,
+-                  {0x8B, 0x43, 0x1C, 0x3B, 0x43, 0x18, 0x74, 0x54, 0x83, 0xF8, 0x03, 0x89, 0x43, 0x18, 0x74,
+-                   0x6F, 0x83, 0xF8, 0x02, 0x0F, 0x84, 0xA0, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x01, 0x75, 0x3E},
+-                  {0x8B, 0x43, 0x18, 0x85, 0xC0, 0x74, 0x0C, 0x83, 0xF8, 0x03, 0x74, 0x50, 0x0C, 0x03, 0x89,
+-                   0x43, 0x18, 0xEB, 0x6C, 0x8B, 0x43, 0x1C, 0x89, 0x43, 0x18, 0xFF, 0xC8, 0x75, 0x3F, 0x90},
+-                  "skip the intro")) {
+-        // mov eax, [rbx+0x18]; test eax, eax; jz first; cmp eax, 3; je out; or al, 3; mov [rbx+0x18], eax;
+-        // jmp title; first: mov eax, [rbx+0x1c]; mov [rbx+0x18], eax; dec eax; jnz out; nop
+-        Log("intro: skipped");
+-    }
+-}
+-
+ // The ways to the PlayStation Store, which is not there on a PC (the main menu's is taken out of its scene by the
+ // launcher: character_mods.cpp).
+ SYSV void AskForStore(void*) {}
+@@ -844,7 +828,6 @@ void PrepareImage(const fs::path& game_folder) {
+     }
+     PatchBot();
+     PatchSounds();
+-    if (Option("rb4_skip_intro") == "true") PatchIntro();
+     PatchStore();
+     PatchDrumNavigation();
+     PatchTrackSpeed();
+@@ -861,6 +844,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchVisuals();
+     PatchTextSize();
+     PatchTitleScreen();
++    PatchIntro();
+     PatchSearchTyping();
+     PatchMouseMenus(MousePlayer());
+     if (PatchPreviewMixer()) PatchLibraryMusic();  // it plays songs by that mixer
+diff --git a/src/rb4native/host/visuals.cpp b/src/rb4native/host/visuals.cpp
+index 2076be35..47a9b21f 100644
+--- a/src/rb4native/host/visuals.cpp
++++ b/src/rb4native/host/visuals.cpp
+@@ -49,6 +49,7 @@
+ #include "rb4/native_materials_source.h"
+ #include "rb4/renderer/look.h"
+ #include "rb4native/host/instrument_volumes.h"
++#include "rb4native/host/intro.h"
+ #include "rb4native/host/options.h"
+ #include "rb4native/host/play_options.h"
+ #include "rb4native/host/redirect.h"
+@@ -91,6 +92,7 @@ enum : u8 {
+     kOtherHud = kFirstPiece + u8(HudPiece::Count),
+     kHitEffect,
+     kSoloWidget,  // a player's solo box itself: where its track is, for the full combo marker
++    kNotice,      // of the startup's cards (the rating and the others): never drawn when the game skips them
+     kPlayScene,   // of a song's screen, the highways' and the HUD's scenes: hidden in Performance Mode
+     kHighScoreStar,
+     kCharter,  // the text the launcher adds to the song list (its character_mods.cpp, AddCharter)
+@@ -152,6 +154,8 @@ u8 KindOf(u8* node) {
+     } else if (path == "ui/game/game.layout") {
+         const std::string_view name = Text(At<const char*>(object, 0x60));
+         return std::ranges::find(kPlayScenes, name) != std::end(kPlayScenes) ? kPlayScene : kNothing;
++    } else if (path.starts_with("ui/startup/")) {
++        return SkipsNotices() ? kNotice : kNothing;
+     } else if (path == "ui/game/solo_percentage.entity") {
+         return Component(object, "RBPlayerData") ? kSoloWidget : kNothing;
+     } else if (path == "ui/results/quickplay_results.scene") {
+@@ -388,6 +392,8 @@ SYSV void Poll(u8* node) {
+     bool shown = true;
+     if (kind == kHitEffect) {
+         shown = IsOn(PlayOption::HitEffects);
++    } else if (kind == kNotice) {
++        shown = false;
+     } else if (kind == kPlayScene) {
+         shown = !PerformanceMode();
+     } else if (kind == kSoloWidget) {
+-- 
+2.43.0
+

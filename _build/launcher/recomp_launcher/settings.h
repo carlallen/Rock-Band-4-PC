@@ -213,6 +213,11 @@ struct Options {
   // Settings > Stage Kit (Rock Band 4; stage_kit.h), each as typed, "" the default: who gets the Stage Kit's
   // commands (rb4_stage_kit_address), and the WLED device, its LEDs and colours (rb4_wled_*).
   std::string stage_kit_address, wled_address, wled_leds, wled_colors;
+  // The Philips Hue bridge (rb4_hue_*): its address, the two keys it gave (hue.h; never in a log), and the name of the
+  // entertainment area whose lights are used, "" the first.
+  std::string hue_address, hue_key, hue_client_key, hue_area;
+  // How many ms ahead of the song the lights are sent (rb4_hue_lead), "" the default: chosen in the game.
+  std::string hue_lead;
   int audio_channels = 0;
   int audio_volume = 100;
   bool audio_mute_unfocused = false;

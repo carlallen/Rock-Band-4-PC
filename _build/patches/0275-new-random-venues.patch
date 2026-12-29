@@ -1,0 +1,100 @@
+From 89a23252ee96a318f199c59163cb5426635637f9 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:20:16 -0800
+Subject: [PATCH] rb4native: a random venue comes again only when all have been
+ seen
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/rb4native/host/stage.cpp | 51 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/src/rb4native/host/stage.cpp b/src/rb4native/host/stage.cpp
+index af60c7bf..dc5d771f 100644
+--- a/src/rb4native/host/stage.cpp
++++ b/src/rb4native/host/stage.cpp
+@@ -28,6 +28,7 @@
+ #include <filesystem>
+ #include <memory>
+ #include <mutex>
++#include <random>
+ #include <string_view>
+ #include <utility>
+ #include <vector>
+@@ -53,6 +54,7 @@ constexpr u64 kDrawScene = 0x41AA10;
+ constexpr u64 kPickVenue = 0x101DC90;
+ constexpr u64 kVenueAllowed = 0x101DF00;
+ constexpr u64 kVenueOpened = 0xD59110;
++constexpr u64 kVenueList = 0x1B4F268;  // their scenes: the first, the end
+ constexpr u64 kShakeStep = 0x104C480;
+ constexpr u64 kPracticeVenue = 0x1B4F348;  // its symbol
+ constexpr u64 kMakeSymbol = 0x256FD0;
+@@ -383,17 +385,64 @@ SYSV bool StartOutro() {
+ }
+ 
+ // ---- The venue ----
++// The venues of this run of the game, the last one at the end. By where they are: the arcade is in the list twice.
++std::vector<std::string_view> g_seen;
++
++std::string_view Place(const char* venue) {
++    const std::string_view path = venue;
++    return path.find("/big_club_arcade") != path.npos ? "arcade" : path;
++}
++
++void Seen(const char* venue) {
++    if (!venue) return;
++    std::erase(g_seen, Place(venue));
++    g_seen.push_back(Place(venue));
++}
++
++// Random: one of those not seen yet. After the last of them all count again, but for the one just seen.
++// Asked as for a pick of the game's own (true): only then does it look at what is locked.
++const char* NewVenue(void* select) {
++    std::vector<const char*> open, fresh;
++    const char* const* const* list = Game<const char* const*>(kVenueList);
++    for (const char* const* at = list[0]; at != list[1]; ++at) {
++        if (*at && Game<SYSV bool(void*, const char*, bool)>(kVenueAllowed)(select, *at, true)) open.push_back(*at);
++    }
++    const auto find = [&] {
++        fresh.clear();
++        for (const char* venue : open) {
++            if (std::ranges::find(g_seen, Place(venue)) == g_seen.end()) fresh.push_back(venue);
++        }
++    };
++    find();
++    if (fresh.empty() && !g_seen.empty()) {
++        g_seen.erase(g_seen.begin(), g_seen.end() - 1);
++        find();
++    }
++    if (fresh.empty()) return nullptr;
++    static std::mt19937 random{std::random_device{}()};
++    return fresh[std::uniform_int_distribution<size_t>(0, fresh.size() - 1)(random)];
++}
++
+ SYSV const char* PickVenue(void* select, bool* random) {
+     const char* own = Game<SYSV const char*(void*, bool*)>(kPickVenue)(select, random);
+     const Venue& venue = kVenues[g_venue];
+-    if (!venue.path || own == *Game<const char*>(kPracticeVenue) || Online()) return own;
++    if (own == *Game<const char*>(kPracticeVenue) || Online()) return own;
++    if (!venue.path) {
++        const char* fresh = *random ? NewVenue(select) : nullptr;
++        if (fresh) own = fresh;
++        Seen(own);
++        Log("venue: %s, %zu seen", own ? own : "the game's", g_seen.size());
++        return own;
++    }
+     const char* chosen = nullptr;
+     Game<SYSV void(const char**, const char*)>(kMakeSymbol)(&chosen, venue.path);
+     if (!Game<SYSV bool(void*, const char*, bool)>(kVenueAllowed)(select, chosen, false)) {
+         Log("venue: %s is not one this song's band can play in; %s instead", venue.name, own ? own : "the game's");
++        Seen(own);
+         return own;
+     }
+     *random = false;
++    Seen(chosen);
+     Log("venue: %s", venue.name);
+     return chosen;
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,430 @@
+From 7b3800d274b3c495f0d6a80b6464d195b3b2f7a3 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:21:51 -0800
+Subject: [PATCH] rb4native: the game's own Rock Band 4 and Rivals logos on the
+ title screen and the main menu
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/rb4/renderer/look.cpp            |  79 ++++++++++++---
+ src/rb4/renderer/look.h              |   4 +-
+ src/rb4native/host/settings_page.cpp |   2 +-
+ src/rb4native/host/start_menu.cpp    |   8 +-
+ src/rb4native/host/visuals.cpp       | 139 +++++++++++++++++++++++----
+ src/rb4native/host/visuals.h         |   6 +-
+ 6 files changed, 199 insertions(+), 39 deletions(-)
+
+diff --git a/src/rb4/renderer/look.cpp b/src/rb4/renderer/look.cpp
+index 3ed088e2..2fb859eb 100644
+--- a/src/rb4/renderer/look.cpp
++++ b/src/rb4/renderer/look.cpp
+@@ -49,14 +49,18 @@ std::vector<u8> Fit(const Rgba& logo, int w, int h, double middle) {
+     constexpr double kShare = 0.985;
+     const double step = std::max(logo.w / (w * kShare), logo.h / (h * kShare));
+     const double left = (logo.w - w * step) / 2, top = logo.h / 2.0 - h * step * middle;
++    // What a pixel takes in: its own part of the logo, or, made larger, a whole pixel of it around the same middle, which
++    // blends the ones next to each other.
++    const double reach = std::max(step, 1.0), over = (reach - step) / 2;
+     for (int y = 0; y < h; ++y) {
+-        const double y0 = top + y * step, y1 = std::min(y0 + step, double(logo.h));
++        const double from = top + y * step - over, y1 = std::min(from + reach, double(logo.h)), y0 = std::max(from, 0.0);
+         for (int x = 0; x < w; ++x) {
+-            const double x0 = left + x * step, x1 = std::min(x0 + step, double(logo.w));
++            const double begin = left + x * step - over, x1 = std::min(begin + reach, double(logo.w)),
++                         x0 = std::max(begin, 0.0);
+             double sum[4]{};
+-            for (int py = std::max(int(std::floor(y0)), 0); py < y1; ++py) {
++            for (int py = int(y0); py < y1; ++py) {
+                 const double high = std::min(py + 1.0, y1) - std::max(double(py), y0);
+-                for (int px = std::max(int(std::floor(x0)), 0); px < x1; ++px) {
++                for (int px = int(x0); px < x1; ++px) {
+                     const u8* c = &logo.pixels[(size_t(py) * logo.w + px) * 4];
+                     const double part = high * (std::min(px + 1.0, x1) - std::max(double(px), x0)) * c[3];
+                     for (int i = 0; i < 3; ++i) {
+@@ -72,7 +76,7 @@ std::vector<u8> Fit(const Rgba& logo, int w, int h, double middle) {
+             for (int i = 0; i < 3; ++i) {
+                 to[i] = u8(std::min(sum[i] / sum[3] + 0.5, 255.0));
+             }
+-            to[3] = u8(std::min(sum[3] / (step * step) + 0.5, 255.0));
++            to[3] = u8(std::min(sum[3] / (reach * reach) + 0.5, 255.0));
+         }
+     }
+     return out;
+@@ -193,7 +197,14 @@ std::shared_ptr<const Bitmap> CurrentHighway() {
+     return g_highway;
+ }
+ 
+-bool UseLogo(LogoPlace place, std::span<const u8> png) {
++namespace {
++
++void SetLogo(LogoPlace place, std::shared_ptr<const Bitmap> picture) {
++    std::scoped_lock lock{g_logos_mutex};
++    g_logos[size_t(place)] = std::move(picture);
++}
++
++void FitLogo(LogoPlace place, const Rgba& logo) {
+     // The shapes of the game's own, at twice their size, and where the logo's middle is in them.
+     struct Shape {
+         int width, height;
+@@ -201,10 +212,6 @@ bool UseLogo(LogoPlace place, std::span<const u8> png) {
+     };
+     static constexpr Shape kShapes[] = {{2048, 512, 0.5}, {1448, 480, 0.42}};
+     static_assert(std::size(kShapes) == size_t(LogoPlace::Count));
+-    Rgba logo;
+-    if (!Decode(png, logo)) {
+-        return false;
+-    }
+     const Shape& shape = kShapes[size_t(place)];
+     auto picture = std::make_shared<Bitmap>();
+     picture->width = u32(shape.width);
+@@ -213,11 +220,59 @@ bool UseLogo(LogoPlace place, std::span<const u8> png) {
+     for (int mip = 0; mip < kMips; ++mip) {
+         picture->mips.push_back(Fit(logo, shape.width >> mip, shape.height >> mip, shape.middle));
+     }
+-    std::scoped_lock lock{g_logos_mutex};
+-    g_logos[size_t(place)] = std::move(picture);
++    SetLogo(place, std::move(picture));
++}
++
++// Without the clear rows and columns around it.
++Rgba Trim(const Rgba& logo) {
++    int x0 = logo.w, y0 = logo.h, x1 = 0, y1 = 0;
++    for (int y = 0; y < logo.h; ++y) {
++        for (int x = 0; x < logo.w; ++x) {
++            if (logo.pixels[(size_t(y) * logo.w + x) * 4 + 3] > 8) {
++                x0 = std::min(x0, x), y0 = std::min(y0, y);
++                x1 = std::max(x1, x + 1), y1 = std::max(y1, y + 1);
++            }
++        }
++    }
++    if (x1 <= x0 || y1 <= y0) {
++        return logo;
++    }
++    Rgba out{.w = x1 - x0, .h = y1 - y0};
++    for (int y = y0; y < y1; ++y) {
++        const auto row = logo.pixels.begin() + (std::ptrdiff_t(y) * logo.w + x0) * 4;
++        out.pixels.insert(out.pixels.end(), row, row + std::ptrdiff_t(out.w) * 4);
++    }
++    return out;
++}
++
++} // namespace
++
++bool UseLogo(LogoPlace place, std::span<const u8> png) {
++    Rgba logo;
++    if (!Decode(png, logo)) {
++        return false;
++    }
++    FitLogo(place, logo);
+     return true;
+ }
+ 
++void UseLogo(LogoPlace place, u32 width, u32 height, std::vector<u8> rgba) {
++    // The game's own two for the main menu are of one shape: one in the other's place as it is.
++    if (place == LogoPlace::MainMenu) {
++        auto picture = std::make_shared<Bitmap>();
++        picture->width = width;
++        picture->height = height;
++        picture->mips.push_back(std::move(rgba));
++        SetLogo(place, std::move(picture));
++        return;
++    }
++    FitLogo(place, Trim({.w = int(width), .h = int(height), .pixels = std::move(rgba)}));
++}
++
++void UseGameLogo(LogoPlace place) {
++    SetLogo(place, nullptr);
++}
++
+ std::shared_ptr<const Bitmap> CurrentLogo(LogoPlace place) {
+     std::scoped_lock lock{g_logos_mutex};
+     return g_logos[size_t(place)];
+diff --git a/src/rb4/renderer/look.h b/src/rb4/renderer/look.h
+index 31237c4b..b3ac6632 100644
+--- a/src/rb4/renderer/look.h
++++ b/src/rb4/renderer/look.h
+@@ -49,9 +49,11 @@ void UseBlackHighway();
+ void UseShopHighway();
+ std::shared_ptr<const Bitmap> CurrentHighway(); // null: the track skin
+ 
+-// Our logo in the place of the game's (its textures: backend.cpp's LogoOf).
++// Another logo in the place of the game's (its textures: backend.cpp's LogoOf).
+ enum class LogoPlace { Title, MainMenu, Count, None = Count };
+ bool UseLogo(LogoPlace place, std::span<const u8> png);       // false: cannot be read, and the logo stays
++void UseLogo(LogoPlace place, u32 width, u32 height, std::vector<u8> rgba);
++void UseGameLogo(LogoPlace place);
+ std::shared_ptr<const Bitmap> CurrentLogo(LogoPlace place);   // null: the game's
+ 
+ } // namespace Rb4::Renderer
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index 30bc631a..e6d215ca 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -321,7 +321,7 @@ Category StageAndMenus() {
+                  .choose = [](size_t) { SwitchPerformanceMode(); }},
+                 {Row::Header, "Menus"},
+                 StageRow(StageChoice::MenuTheme),
+-                NamedRow("Menu Logo", MenuLogoName, NextMenuLogo),
++                NamedRow("Logo", LogoName, NextLogo),
+                 {Row::Reset, "Reset to Default"},
+             },
+             [] { ReadHueLead(); }};
+diff --git a/src/rb4native/host/start_menu.cpp b/src/rb4native/host/start_menu.cpp
+index 4f420b19..bf621e16 100644
+--- a/src/rb4native/host/start_menu.cpp
++++ b/src/rb4native/host/start_menu.cpp
+@@ -326,15 +326,15 @@ SYSV Node* Highway(Node* result, Array* command) {
+     return result;
+ }
+ 
+-// {rb4pc_menu_logo}: the main menu's logo, as its row's words. {rb4pc_menu_logo 1 list 3}: the next one first, and the
+-// list's row 3 says so.
++// {rb4pc_menu_logo}: the title screen's and the main menu's logo, as its row's words. {rb4pc_menu_logo 1 list 3}: the
++// next one first, and the list's row 3 says so.
+ SYSV Node* MenuLogo(Node* result, Array* command) {
+     const bool change = command->size > 3 && command->nodes[3].type == kInt;
+     if (change) {
+-        NextMenuLogo();
++        NextLogo();
+         SaveVisuals();
+     }
+-    const Node words = Words(("Menu Logo: " + MenuLogoName()).c_str());
++    const Node words = Words(("Logo: " + LogoName()).c_str());
+     if (change) SetRow(command, u64(command->nodes[3].integer), words);
+     *result = words;
+     return result;
+diff --git a/src/rb4native/host/visuals.cpp b/src/rb4native/host/visuals.cpp
+index a88b43d0..2076be35 100644
+--- a/src/rb4native/host/visuals.cpp
++++ b/src/rb4native/host/visuals.cpp
+@@ -37,6 +37,7 @@
+ #include <mutex>
+ #include <string>
+ #include <string_view>
++#include <thread>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -45,6 +46,7 @@
+ #include <windows.h>
+ 
+ #include "imgui/imgui_layer.h"
++#include "rb4/native_materials_source.h"
+ #include "rb4/renderer/look.h"
+ #include "rb4native/host/instrument_volumes.h"
+ #include "rb4native/host/options.h"
+@@ -356,7 +358,13 @@ bool PlaceCharter(u8* node) {
+ // ---- The draw nodes ----
+ std::atomic<bool> g_found_hud = false;
+ 
++void ShowLogo();
++
+ SYSV void Enter(u8* node) {
++    // The first of all, with the title screen still to be loaded. (Not in PatchVisuals: a thread that takes memory while
++    // the game's own address space is set aside, core/address_space.cpp, can spoil that, and the start with it.)
++    static std::once_flag logo;
++    std::call_once(logo, [] { std::thread(ShowLogo).detach(); });
+     SteamTexts();
+     const u8 kind = KindOf(node);
+     node[kKind] = kind;
+@@ -490,21 +498,118 @@ bool UseHighway(const std::string& name) {
+ }
+ 
+ // ---- The logo ----
++// The game has two for its main menu, and shows the Rivals one with that expansion: here the player's choice is in the
++// place of both. The title screen has a picture of its own, without a Rivals one: the menu's is fitted into it.
++// The launcher's own (Rock Band 4 PC's) are for the main menu; the title screen then has its "Black Outlined" one.
+ struct Logo {
+     const char* name;
+-    int resource;  // of the launcher (its resources.h, IDR_LOGO_)
++    int resource = 0;             // of the launcher (its resources.h, IDR_LOGO_), or
++    const char* game = nullptr;   // the game's own
+ };
++constexpr const char* kGameLogo = "ps4/ui/textures/rb4_logo_ui.png_ps4";
++constexpr const char* kRivalsLogo = "ps4/ui/textures/rivals_logo_ui.png_ps4";
+ constexpr Logo kLogos[] = {{"Color", 231},
+                            {"Color Outlined", 232},
+                            {"Black Outlined", 233},
+                            {"Black, White Text", 234},
+-                           {"Black", 235}};
+-constexpr size_t kTitleLogo = 2;
+-size_t g_menu_logo = 0;
++                           {"Black", 235},
++                           {"Rock Band 4", 0, kGameLogo},
++                           {"Rivals", 0, kRivalsLogo}};
++constexpr int kPcTitle = 233;
++size_t g_logo = 0;
++
++struct GamePicture {
++    u32 width = 0, height = 0;
++    std::vector<u8> rgba;  // empty: not there, or not as this knows it
++};
+ 
+-void ShowLogo(Rb4::Renderer::LogoPlace place, size_t logo) {
+-    if (!Rb4::Renderer::UseLogo(place, LauncherResource(kLogos[logo].resource))) {
+-        Log("logo: %s could not be read (gxnova.dll next to the game)", kLogos[logo].name);
++// A 4x4 block of BC3 (DXT5) into `out`, whose rows are `stride` bytes.
++void DecodeBc3(const u8* block, u8* out, size_t stride) {
++    u8 alpha[8] = {block[0], block[1]};
++    for (int i = 1; i < 7; ++i) {
++        alpha[i + 1] = alpha[0] > alpha[1] ? u8(((7 - i) * alpha[0] + i * alpha[1]) / 7)
++                       : i < 5             ? u8(((5 - i) * alpha[0] + i * alpha[1]) / 5)
++                       : i == 5            ? u8(0)
++                                           : u8(255);
++    }
++    u64 places = 0;
++    std::memcpy(&places, block + 2, 6);
++    u16 ends[2];
++    u32 indices = 0;
++    std::memcpy(ends, block + 8, 4);
++    std::memcpy(&indices, block + 12, 4);
++    u8 color[4][3];
++    for (int i = 0; i < 2; ++i) {
++        const u32 r = ends[i] >> 11, g = (ends[i] >> 5) & 63, b = ends[i] & 31;
++        color[i][0] = u8(r << 3 | r >> 2), color[i][1] = u8(g << 2 | g >> 4), color[i][2] = u8(b << 3 | b >> 2);
++    }
++    for (int c = 0; c < 3; ++c) {
++        color[2][c] = u8((2 * color[0][c] + color[1][c]) / 3);
++        color[3][c] = u8((color[0][c] + 2 * color[1][c]) / 3);
++    }
++    for (size_t i = 0; i < 16; ++i) {
++        u8* pixel = out + i / 4 * stride + i % 4 * 4;
++        std::memcpy(pixel, color[(indices >> (2 * i)) & 3], 3);
++        pixel[3] = alpha[(places >> (3 * i)) & 7];
++    }
++}
++
++// A picture of the game's menus from its archives: its sizes at +0x84 (how many, then 20 bytes each), then each size's
++// bytes after their number: four a pixel, or BC3.
++GamePicture ReadGamePicture(const char* path) {
++    const std::string d = Rb4::NativeMaterials::ReadGameFile(ExeFolder() / "assets", path);
++    const auto number = [&](size_t at) {
++        u32 v = 0;
++        if (at <= d.size() && d.size() - at >= 4) std::memcpy(&v, d.data() + at, 4);
++        return v;
++    };
++    GamePicture picture{.width = number(0x88), .height = number(0x8C)};
++    const u32 sizes = number(0x84), w = picture.width, h = picture.height;
++    if (sizes == 0 || sizes > 16 || w == 0 || h == 0 || w > 4096 || h > 4096 || w % 4 || h % 4) return {};
++    const size_t start = 0x88 + 20 * size_t(sizes) + 4 + 4, bytes = number(start - 4);
++    if (start > d.size() || d.size() - start < bytes) return {};
++    const u8* from = reinterpret_cast<const u8*>(d.data()) + start;
++    if (bytes == size_t(w) * h * 4) {
++        picture.rgba.assign(from, from + bytes);
++    } else if (bytes == size_t(w) * h) {
++        picture.rgba.resize(size_t(w) * h * 4);
++        const size_t stride = size_t(w) * 4;
++        for (u32 y = 0; y < h; y += 4) {
++            for (u32 x = 0; x < w; x += 4, from += 16) DecodeBc3(from, &picture.rgba[y * stride + x * 4], stride);
++        }
++    } else {
++        return {};
++    }
++    return picture;
++}
++
++// Whatever cannot be read leaves the game's own.
++void ShowLogo() {
++    using Rb4::Renderer::LogoPlace;
++    static std::mutex one_at_a_time;
++    std::lock_guard lock(one_at_a_time);
++    const Logo& choice = kLogos[g_logo];
++    if (!choice.game) {
++        for (const auto [place, resource] : {std::pair{LogoPlace::Title, kPcTitle}, {LogoPlace::MainMenu, choice.resource}}) {
++            if (Rb4::Renderer::UseLogo(place, LauncherResource(resource))) continue;
++            Rb4::Renderer::UseGameLogo(place);
++            Log("logo: Rock Band 4 PC's could not be read (gxnova.dll next to the game)");
++        }
++        return;
++    }
++    const bool rivals = choice.game == kRivalsLogo;
++    GamePicture picture =
++        ReadGamePicture(choice.game);
++    if (picture.rgba.empty()) Log("logo: %s's was not found in the game's files; the game's choice", choice.name);
++    if (rivals && !picture.rgba.empty()) {
++        Rb4::Renderer::UseLogo(LogoPlace::Title, picture.width, picture.height, picture.rgba);
++    } else {
++        Rb4::Renderer::UseGameLogo(LogoPlace::Title);
++    }
++    if (picture.rgba.empty()) {
++        Rb4::Renderer::UseGameLogo(LogoPlace::MainMenu);
++    } else {
++        Rb4::Renderer::UseLogo(LogoPlace::MainMenu, picture.width, picture.height, std::move(picture.rgba));
+     }
+ }
+ 
+@@ -534,14 +639,14 @@ void LoadVisuals() {
+         } else if (what == "highway") {
+             std::string name;
+             if (std::getline(file >> std::ws, name)) UseHighway(name);
+-        } else if (what == "menu_logo") {
+-            size_t logo = 0;
+-            if (file >> logo && logo < std::size(kLogos)) g_menu_logo = logo;
+         } else if (what == "lyrics_color") {
+             std::string name;
+             if (file >> name) UseLyricsColor(name);
+         } else if (what == "instrument_volume") {
+             LoadInstrumentVolume(file);
++        } else if (what == "menu_logo") {
++            size_t logo = 0;
++            if (file >> logo && logo < std::size(kLogos)) g_logo = logo;
+         } else {
+             LoadStage(what, file);
+         }
+@@ -615,13 +720,13 @@ void NextHighway(int step) {
+     }
+ }
+ 
+-std::string MenuLogoName() {
+-    return kLogos[g_menu_logo].name;
++std::string LogoName() {
++    return kLogos[g_logo].name;
+ }
+ 
+-void NextMenuLogo(int step) {
+-    g_menu_logo = Stepped(g_menu_logo, step, std::size(kLogos));
+-    ShowLogo(Rb4::Renderer::LogoPlace::MainMenu, g_menu_logo);
++void NextLogo(int step) {
++    g_logo = Stepped(g_logo, step, std::size(kLogos));
++    ShowLogo();
+ }
+ 
+ void SaveVisuals() {
+@@ -632,7 +737,7 @@ void SaveVisuals() {
+     }
+     for (u32 i = 0; i < kNoteLanes; ++i) file << "color " << i << ' ' << NoteColorName(i) << '\n';
+     file << "highway " << g_highway << '\n';
+-    file << "menu_logo " << g_menu_logo << '\n';
++    file << "menu_logo " << g_logo << '\n';
+     file << "lyrics_color " << LyricsColorName() << '\n';
+     SaveStage(file);
+     SaveInstrumentVolumes(file);
+@@ -667,8 +772,6 @@ void PatchVisuals() {
+     std::error_code error;
+     std::filesystem::create_directories(HighwayFolder(), error);
+     LoadVisuals();
+-    ShowLogo(Rb4::Renderer::LogoPlace::Title, kTitleLogo);
+-    ShowLogo(Rb4::Renderer::LogoPlace::MainMenu, g_menu_logo);
+     ApplyVisualSwitches();
+     ImGui::Layer::AddLayer(&g_badge_layer);
+     Log("visuals: the highway is %s", g_highway.c_str());
+diff --git a/src/rb4native/host/visuals.h b/src/rb4native/host/visuals.h
+index 60383a42..fa62bf77 100644
+--- a/src/rb4native/host/visuals.h
++++ b/src/rb4native/host/visuals.h
+@@ -36,9 +36,9 @@ void ResetNoteColors();
+ std::string HighwayName();
+ void NextHighway(int step = 1);
+ 
+-// Our logo on the main menu, in the place of the game's. (The title screen's is always "Black Outlined".)
+-std::string MenuLogoName();
+-void NextMenuLogo(int step = 1);
++// The logo of the title screen and the main menu: Rock Band 4's, the Rivals expansion's, or Rock Band 4 PC's.
++std::string LogoName();
++void NextLogo(int step = 1);
+ 
+ // The color a word of the karaoke lyrics (lyrics.cpp) turns to as it is sung.
+ const char* LyricsColorName();
+-- 
+2.43.0
+

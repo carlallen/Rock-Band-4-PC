@@ -1,0 +1,345 @@
+From 40bdd8b4dc200006c88ba4e51dbc82cec44bce59 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:20:59 -0800
+Subject: [PATCH] rb4native: the newest songs at the top of the song list, by
+ song source, under the game's own "Newly Acquired"
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                      |   2 +
+ src/rb4native/host/recent_songs.cpp | 190 ++++++++++++++++++++++++++++
+ src/rb4native/host/recent_songs.h   |  28 ++++
+ src/rb4native/host/song_sources.cpp |  25 +++-
+ 4 files changed, 240 insertions(+), 5 deletions(-)
+ create mode 100644 src/rb4native/host/recent_songs.cpp
+ create mode 100644 src/rb4native/host/recent_songs.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7b22a7c1..d4f795eb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1214,6 +1214,8 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/expert_plus_menu.cpp
+     src/rb4native/host/instrument_volumes.cpp
+     src/rb4native/host/instrument_volumes.h
++    src/rb4native/host/recent_songs.cpp
++    src/rb4native/host/recent_songs.h
+     src/rb4native/host/song_sources.cpp
+     src/rb4native/host/start_menu.cpp
+     src/rb4native/host/start_menu.h
+diff --git a/src/rb4native/host/recent_songs.cpp b/src/rb4native/host/recent_songs.cpp
+new file mode 100644
+index 00000000..49af02ab
+--- /dev/null
++++ b/src/rb4native/host/recent_songs.cpp
+@@ -0,0 +1,190 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The player's newest songs under "Newly Acquired" at the top of the song list, sorted by song source.
++//
++// The game keeps the last 100 songs it saw added (SongMgr's +0x240, newest first) and heads the list with them: f2e230
++// gives a song's place there, or -1. The list stays empty here: it only takes songs that turn up after the player's save
++// is read, and ours are all found before. Only songs of source 0 ("Other Downloaded Songs") would count, too, and every
++// source has a number of its own (song_sources.cpp). So the places come from here, for a song of any source:
++//
++//   ca603e, ca605d  the order by source (ca5fd0): the place first, then the source, the title. Its two tests for source 0
++//                   (ca6035, ca6054) are left out.
++//   c73ccd          the place in the row the list shows (+0x150).
++//   ca645f          whether two rows are of different groups: one has a place and the other has none; or neither has one
++//                   and their sources differ.
++//   ca7038          the group's name (ca67c0): the game's own text "recently_acquired" for a song with a place.
++//
++// The places stay as they are until the game ends: the list is not sorted again each time its rows are made.
++//
++// When a song was added is kept in user\song_dates.txt from the first start that finds it, as a song converted or
++// installed again has a new folder. What is there at the very first start has its folder's date.
++
++#include <algorithm>
++#include <cctype>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <windows.h>
++
++#include "rb4native/host/log.h"
++#include "rb4native/host/options.h"
++#include "rb4native/host/recent_songs.h"
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++
++namespace {
++
++constexpr u64 kPlaceOfSong = 0xF2E230, kNameOfSource = 0xCA67C0;
++constexpr s64 kTogether = 600;     // seconds: songs added with no longer between them belong together
++constexpr size_t kEnough = 50;     // songs under the heading; more than these added together go under their own source
++
++std::unordered_map<s32, s32> g_places;  // a song's number -> its place, 0 the newest; only read once it is made
++
++s64 Seconds(const FILETIME& time) {
++    return s64((u64(time.dwHighDateTime) << 32 | time.dwLowDateTime) / 10000000) - 11644473600;
++}
++
++// What a title is sorted by: letters' case and a leading "The" aside.
++std::string TitleKey(const std::string& title) {
++    std::string key;
++    for (char c : title) key += char(std::tolower(static_cast<unsigned char>(c)));
++    return key.starts_with("the ") ? key.substr(4) : key;
++}
++
++// Each song's date as it was first found; those not in the file yet are added to it.
++void KeepDates(std::vector<AddedSong>& songs) {
++    // Next to the saves: online play has a user folder of its own, but the same saves.
++    const std::filesystem::path path = HomeFolder().parent_path() / "song_dates.txt";
++    const s64 now = std::time(nullptr);
++    WIN32_FILE_ATTRIBUTE_DATA file{};
++    const bool there = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &file) != 0;
++    if (!there && GetLastError() != ERROR_FILE_NOT_FOUND) return;
++    const s64 last = there ? Seconds(file.ftLastWriteTime) : 0;
++    std::unordered_map<std::string, s64> known;
++    if (there) {
++        std::ifstream in(path, std::ios::binary);
++        if (!in) return;  // not to be read now: nothing of it is lost
++        for (std::string line; std::getline(in, line);) {
++            const size_t equals = line.rfind(" = ");
++            if (line.starts_with("#") || equals == std::string::npos) continue;
++            if (const s64 date = std::strtoll(line.c_str() + equals + 3, nullptr, 10); date > 0) {
++                known.emplace(line.substr(0, equals), date);
++            }
++        }
++    }
++    std::string fresh;
++    for (AddedSong& song : songs) {
++        if (const auto it = known.find(song.short_name); it != known.end()) {
++            song.added = it->second;
++            continue;
++        }
++        // Not there at the last start: a folder older than that was moved here since.
++        if (song.added <= last || song.added > now) song.added = now;
++        known.emplace(song.short_name, song.added);
++        fresh += song.short_name + " = " + std::to_string(song.added) + "\n";
++    }
++    if (fresh.empty()) return;
++    std::ofstream out(path, std::ios::binary | std::ios::app);
++    out << (there ? "\n" : "# When each song was added, in seconds since 1970, for \"Newly Acquired\" in the song list.\n")
++        << fresh;
++}
++
++SYSV s64 PlaceOfSong(void*, s32 id) {
++    WaitForSongSources();
++    const auto it = g_places.find(id);
++    return it != g_places.end() ? it->second : -1;
++}
++
++SYSV u64 NameOfGroup(s64 place, u32 source) {
++    using Name = SYSV u64 (*)(s64, u32);
++    return reinterpret_cast<Name>(GameImageBase() + kNameOfSource)(place, place != -1 ? 0 : source);
++}
++
++} // namespace
++
++s64 FolderMade(const wchar_t* folder) {
++    WIN32_FILE_ATTRIBUTE_DATA data{};
++    return GetFileAttributesExW(folder, GetFileExInfoStandard, &data) ? Seconds(data.ftCreationTime) : 0;
++}
++
++void RankRecentSongs(std::vector<AddedSong> songs) {
++    // The songs an add-on came with are of one moment, that of the first.
++    std::unordered_map<size_t, s64> first;
++    for (const AddedSong& song : songs) {
++        const auto [it, made] = first.emplace(song.addon, song.added);
++        it->second = std::min(it->second, song.added);
++    }
++    for (AddedSong& song : songs) {
++        if (song.added - first[song.addon] < kTogether) song.added = first[song.addon];
++    }
++    KeepDates(songs);
++    for (AddedSong& song : songs) song.title = TitleKey(song.title);
++    std::sort(songs.begin(), songs.end(), [](const AddedSong& a, const AddedSong& b) {
++        if (a.added != b.added) return a.added > b.added;
++        return a.title != b.title ? a.title < b.title : a.id < b.id;
++    });
++    // The newest, as they were added together. A big batch newer than all of these is passed over; the next one ends them.
++    for (size_t begin = 0, end = 0; end < songs.size(); begin = end) {
++        do ++end;
++        while (end < songs.size() && songs[end - 1].added - songs[end].added <= kTogether);
++        if (end == songs.size()) break;  // the oldest there are: they are not newer than any
++        if (end - begin > kEnough && g_places.empty()) continue;
++        if (g_places.size() + (end - begin) > kEnough) break;
++        for (size_t i = begin; i < end; ++i) g_places.emplace(songs[i].id, s32(g_places.size()));
++    }
++    Log("recent songs: the newest %zu of %zu head the song list", g_places.size(), songs.size());
++}
++
++void PatchRecentSongs() {
++    u8* const base = reinterpret_cast<u8*>(GameImageBase());
++    constexpr u64 kGroups = 0xCA645F, kLeft = 0xCA6035, kRight = 0xCA6054;
++    constexpr u8 kWasGroups[] = {
++        0x48, 0x8B, 0x12, 0x48, 0x8B, 0x06, 0x8B, 0xB2, 0xA0, 0x00, 0x00, 0x00, 0x8B, 0x88, 0xA0, 0x00,
++        0x00, 0x00, 0x89, 0xF7, 0x09, 0xCF, 0x40, 0x0F, 0x94, 0xC7, 0x48, 0x83, 0xB8, 0x50, 0x01, 0x00,
++        0x00, 0xFF, 0x0F, 0x95, 0xC0, 0x40, 0x20, 0xF8, 0x48, 0x83, 0xBA, 0x50, 0x01, 0x00, 0x00, 0xFF,
++        0x0F, 0x94, 0xC2, 0x20, 0xC2, 0x39, 0xF1, 0x0F, 0x95, 0xC0, 0x08, 0xD0, 0xC3};
++    constexpr u8 kGroupsNow[] = {
++        0x48, 0x8B, 0x06,                                // mov rax, [rsi]
++        0x48, 0x8B, 0x12,                                // mov rdx, [rdx]
++        0x48, 0x83, 0xB8, 0x50, 0x01, 0x00, 0x00, 0xFF,  // cmp qword [rax+150], -1
++        0x0F, 0x95, 0xC1,                                // setne cl
++        0x48, 0x83, 0xBA, 0x50, 0x01, 0x00, 0x00, 0xFF,  // cmp qword [rdx+150], -1
++        0x0F, 0x95, 0xC5,                                // setne ch
++        0x38, 0xE9,                                      // cmp cl, ch
++        0x75, 0x10,                                      // jne: one of them has a place, different
++        0x84, 0xC9,                                      // test cl, cl
++        0x75, 0x10,                                      // jne: both have one, the same
++        0x8B, 0x80, 0xA0, 0x00, 0x00, 0x00,              // mov eax, [rax+a0]
++        0x3B, 0x82, 0xA0, 0x00, 0x00, 0x00,              // cmp eax, [rdx+a0]
++        0x0F, 0x95, 0xC0, 0xC3,                          // setne al; ret
++        0x31, 0xC0, 0xC3};                               // xor eax, eax; ret
++    static_assert(sizeof(kGroupsNow) <= sizeof(kWasGroups));
++    constexpr u8 kWasLeft[] = {0x75, 0x18}, kWasRight[] = {0x75, 0x1A};
++    if (std::memcmp(base + kGroups, kWasGroups, sizeof(kWasGroups)) != 0 ||
++        std::memcmp(base + kLeft, kWasLeft, sizeof(kWasLeft)) != 0 ||
++        std::memcmp(base + kRight, kWasRight, sizeof(kWasRight)) != 0) {
++        Log("recent songs: not where version 2.21 has them; left out");
++        return;
++    }
++    const GameCall calls[] = {{0xC73CCD, kPlaceOfSong, reinterpret_cast<void*>(&PlaceOfSong)},
++                              {0xCA603E, kPlaceOfSong, reinterpret_cast<void*>(&PlaceOfSong)},
++                              {0xCA605D, kPlaceOfSong, reinterpret_cast<void*>(&PlaceOfSong)},
++                              {0xCA7038, kNameOfSource, reinterpret_cast<void*>(&NameOfGroup)}};
++    if (!RedirectCalls("recent songs", calls)) return;
++    std::memset(base + kGroups, 0x90, sizeof(kWasGroups));
++    std::memcpy(base + kGroups, kGroupsNow, sizeof(kGroupsNow));
++    std::memset(base + kLeft, 0x90, sizeof(kWasLeft));
++    std::memset(base + kRight, 0x90, sizeof(kWasRight));
++    FlushInstructionCache(GetCurrentProcess(), base + kLeft, kGroups + sizeof(kWasGroups) - kLeft);
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/recent_songs.h b/src/rb4native/host/recent_songs.h
+new file mode 100644
+index 00000000..1ff12272
+--- /dev/null
++++ b/src/rb4native/host/recent_songs.h
+@@ -0,0 +1,28 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The player's newest songs under "Newly Acquired" at the top of the song list (recent_songs.cpp).
++
++#pragma once
++
++#include <string>
++#include <vector>
++
++#include "common/types.h"
++
++namespace rb4 {
++
++struct AddedSong {
++    s32 id = 0;
++    std::string short_name;  // its folder's name
++    std::string title;
++    size_t addon = 0;        // which add-on it is of: any number, the same for its songs
++    s64 added = 0;           // when its folder was made, seconds since 1970; 0 when not known
++};
++
++s64 FolderMade(const wchar_t* folder);              // for AddedSong::added
++void RankRecentSongs(std::vector<AddedSong> songs);  // once, before the game lists its songs
++void PatchRecentSongs();                            // the game's code still writable
++void WaitForSongSources();                          // song_sources.cpp: the add-ons' songs are read
++
++} // namespace rb4
+diff --git a/src/rb4native/host/song_sources.cpp b/src/rb4native/host/song_sources.cpp
+index 629c40ec..083c859d 100644
+--- a/src/rb4native/host/song_sources.cpp
++++ b/src/rb4native/host/song_sources.cpp
+@@ -46,6 +46,7 @@
+ #include "log.h"
+ #include "rb4/hooks.h"
+ #include "rb4/launcher_mode.h"
++#include "recent_songs.h"
+ #include "sysv.h"
+ 
+ namespace rb4 {
+@@ -524,11 +525,13 @@ bool g_charters_known = false;
+ // The song list sorts its sources by their numbers: those of every song of the add-ons, read before the game lists
+ // them (each .songdta_ps4's game_origin, 18 bytes at 10), numbered in their names' order. A source found later goes
+ // after them.
+-// Who charted each of them too, by the song's number (4 bytes at 4): the add-on's charter.txt, from the launcher.
++// Who charted each of them too, by the song's number (4 bytes at 4): the add-on's charter.txt, from the launcher. And
++// which are the newest (recent_songs.cpp; the title: 256 bytes at 24 hex).
+ void Prescan(std::vector<std::filesystem::path> addons) {
+     namespace fs = std::filesystem;
+     std::set<std::string> sources;
+     std::unordered_map<s32, std::string> charters;
++    std::vector<AddedSong> added;
+     for (const fs::path& addon : addons) {
+         std::error_code ec;
+         std::string charter;
+@@ -537,25 +540,32 @@ void Prescan(std::vector<std::filesystem::path> addons) {
+             std::error_code inner;
+             for (fs::directory_iterator file(song->path(), inner), fend; !inner && file != fend; file.increment(inner)) {
+                 if (file->path().extension() != ".songdta_ps4") continue;
+-                char data[28] = {};
++                char data[0x124] = {};
+                 std::ifstream in(file->path(), std::ios::binary);
+-                if (!in.read(data, sizeof(data))) continue;
++                in.read(data, sizeof(data));
++                if (in.gcount() < 28) continue;
+                 const std::string origin(data + 10, strnlen(data + 10, 18));
+                 s32 id = 0;
+                 std::memcpy(&id, data + 4, 4);
++                const std::u8string folder = song->path().filename().u8string();
++                const std::string short_name(folder.begin(), folder.end());
++                if (!charters.contains(id)) {
++                    added.push_back({id, short_name, std::string(data + 0x24, strnlen(data + 0x24, 0x100)),
++                                     size_t(&addon - addons.data()), FolderMade(song->path().c_str())});
++                }
+                 std::string& name = charters[id] = charter;
+                 if (origin.empty()) continue;
+                 if (KnownNumber(origin.c_str()) >= 0) {
+                     if (name.empty()) name = kHarmonix;
+                     continue;
+                 }
+-                const std::u8string folder = song->path().filename().u8string();
+-                const std::string source = SourceOfSong(origin, std::string(folder.begin(), folder.end()));
++                const std::string source = SourceOfSong(origin, short_name);
+                 if (name.empty() && std::ranges::find(kHarmonixSources, source) != std::end(kHarmonixSources)) name = kHarmonix;
+                 sources.insert(source);
+             }
+         }
+     }
++    RankRecentSongs(std::move(added));
+     std::vector<std::pair<std::string, std::string>> named;  // lower-case name, source
+     for (const std::string& source : sources) {
+         const auto it = g_names.find(source);
+@@ -575,6 +585,10 @@ void Prescan(std::vector<std::filesystem::path> addons) {
+ 
+ }  // namespace
+ 
++void WaitForSongSources() {
++    if (g_prescan.valid()) g_prescan.wait();
++}
++
+ // Who charted a song, by its number: none when nobody says. A song of no add-on is the disc's.
+ std::string CharterOfSong(s32 id) {
+     std::lock_guard lock(g_mutex);
+@@ -707,6 +721,7 @@ void PatchSongSources() {
+                                             reinterpret_cast<void**>(&g_filter_add), AllocateNear);
+     if (!hooked.ok) Log("song sources: the filter's options stay unsorted: %s", hooked.error.c_str());
+     Log("song sources: the player's own sources on (song library, source filter, headers)");
++    PatchRecentSongs();
+ }
+ 
+ // AllocateNear for the runtime's other patches of the game's code (runtime.cpp, the bot).
+-- 
+2.43.0
+

@@ -79,6 +79,42 @@ Response Get(const std::string& url, const char* accept, int seconds) {
   return response;
 }
 
+Response AskDevice(const std::string& url, const char* method, const std::vector<std::string>& headers,
+                   const std::string& body) {
+  std::vector<std::string> arguments = {"-sS", "-k", "--noproxy", "*", "--max-time", "5", "-X", method, "-w", "\n%{http_code}"};
+  for (const std::string& header : headers) {
+    arguments.push_back("-H");
+    arguments.push_back(header);
+  }
+  if (!body.empty()) {
+    arguments.push_back("--data-raw");
+    arguments.push_back(body);
+  }
+  arguments.push_back(url);
+  posix::Child curl;
+  posix::Child::Options options;
+  options.capture_output = true;
+  options.system_program = true;
+  Response response;
+  if (!curl.Start("/usr/bin/curl", arguments, options, &response.error)) return response;
+  std::string output;
+  char buffer[16384];
+  for (;;) {
+    const long read = curl.ReadOutput(buffer, sizeof(buffer), 1000);
+    if (read < 0) break;
+    output.append(buffer, size_t(read));
+  }
+  curl.Wait(-1);
+  const size_t last = output.rfind('\n');
+  if (last != std::string::npos) response.status = std::atoi(output.c_str() + last + 1);
+  if (response.status == 0) {
+    response.error = "no answer";
+  } else {
+    response.body = output.substr(0, last);
+  }
+  return response;
+}
+
 bool Download(const std::string& url, const std::filesystem::path& file,
               const std::function<void(uint64_t done, uint64_t total)>& progress, const std::atomic<bool>& cancel,
               std::string* error) {

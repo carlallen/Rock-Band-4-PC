@@ -1,0 +1,37 @@
+From c7034424d8cb9ac0e4c5b0b55372ad08275418bf Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:20:18 -0800
+Subject: [PATCH] song list: Fortnite Festival's name for its other codes,
+ fnfestival and fnf
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/rb4native/host/song_sources.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/rb4native/host/song_sources.cpp b/src/rb4native/host/song_sources.cpp
+index 2717e484..629c40ec 100644
+--- a/src/rb4native/host/song_sources.cpp
++++ b/src/rb4native/host/song_sources.cpp
+@@ -148,7 +148,8 @@ const std::map<std::string, std::string>& PortedSources() {
+         {"rr", "Rock Revolution"},
+         {"st", "Stage Tour"},
+         {"stdlc", "Stage Tour DLC"},
+-        {"djh", "DJ Hero"}};
++        {"djh", "DJ Hero"},
++        {"fnfestival", "Fortnite Festival"}};
+     return kPorted;
+ }
+ 
+@@ -172,7 +173,7 @@ std::string PortedCode(std::string_view text) {
+             {"guitarhero1", "gh1"},      {"guitarhero2", "gh2"},         {"guitarhero3", "gh3"},
+             {"guitarhero3legendsofrock", "gh3"}, {"guitarheroiiilegendsofrock", "gh3"},
+             {"guitarherov", "gh5"},      {"guitarherorocksthe80s", "gh80s"},
+-            {"lrb", "lego"}};
++            {"lrb", "lego"},             {"fnf", "fnfestival"}};
+         for (const auto& [code, name] : PortedSources()) {
+             names.emplace(LettersOf(code), code);
+             names.emplace(LettersOf(name), code);
+-- 
+2.43.0
+

@@ -1578,6 +1578,67 @@ void App::SettingsRowsOf(Page page, Options& o, std::vector<OptionRow>& rows) {
       }
       push(std::move(row));
     }
+    const bool hue = stage_switch("rb4_stage_kit_hue");
+    const HueConnection::Status link = hue_.Get();
+    {
+      using State = HueConnection::State;
+      const bool connected = !o.hue_key.empty();
+      OptionRow row;
+      row.id = "rb4_hue_connect";
+      row.title = "Bridge";
+      row.sub = connected ? "Connected. Choose it to connect again." : "Choose it, then press the round button on your Hue bridge.";
+      row.help = "Connects to your Hue bridge, once: choose this, then press the round button on top of the bridge within a "
+                 "minute. The PC and the bridge must be on the same network.";
+      row.values = {connected ? "Connected" : "Connect"};
+      switch (link.state) {
+        case State::kIdle: break;
+        case State::kLooking:
+          row.values = {"Looking..."};
+          row.sub = "Looking for your Hue bridge.";
+          break;
+        case State::kPressButton:
+          row.values = {"Press its button"};
+          row.sub = "Press the round button on your Hue bridge now.";
+          break;
+        case State::kConnected:
+          if (link.areas_known && link.areas.empty()) {
+            row.sub = "Connected, but it has no entertainment area yet. Make one in the Hue app.";
+          } else if (link.areas_known) {
+            row.sub = "Connected. Its entertainment areas: ";
+            for (size_t i = 0; i < link.areas.size(); ++i) {
+              row.sub += (i ? ", " : "") + link.areas[i].name + " (" + std::to_string(link.areas[i].lights) +
+                         (link.areas[i].lights == 1 ? " light)" : " lights)");
+            }
+            row.sub += ".";
+          }
+          break;
+        case State::kNotFound: row.sub = "No Hue bridge found. Type its address below, then try again."; break;
+        case State::kNoAnswer: row.sub = "No Hue bridge answers at this address."; break;
+        case State::kNotPressed: row.sub = "The bridge's button was not pressed. Choose this to try again."; break;
+        case State::kFailed: row.sub = link.why; break;
+      }
+      row.child = true;
+      if (hue) {
+        row.icon = Icon::kRefresh;
+        row.activate = [this] { hue_.Start(stage_kit::WithoutSpaces(settings_.o.hue_address)); };
+      } else {
+        row.locked = true;
+        row.locked_value = connected ? "Connected" : "Not connected";
+        char needs[160];
+        std::snprintf(needs, sizeof(needs), t_.screen_effects_needs, "Philips Hue");
+        row.sub = needs;
+      }
+      push(std::move(row));
+    }
+    typed_row(hue, "Philips Hue", "rb4_hue_address", "Bridge address", "Found by itself when you connect.",
+              "The address of your Hue bridge. Leave it empty to have it found when you connect. The Hue app shows it in "
+              "the bridge's settings.",
+              &Options::hue_address, "Automatic", "192.168.1.20", 100, stage_kit::ValidAddress,
+              "An address is four numbers with dots (192.168.1.20) or a name.");
+    typed_row(hue, "Philips Hue", "rb4_hue_area", "Entertainment area", "Which of the bridge's areas follows the song.",
+              "The name of the entertainment area whose lights follow the song, as the Hue app shows it. Leave it empty for "
+              "the first one. You make areas in the Hue app's settings.",
+              &Options::hue_area, "The first one", "TV", 100, [](std::string_view) { return true; }, "");
   }
 
   // The online rows: their own category in the older pages, under General in GXNova's (Gustavo's 2026-12-11 design).
