@@ -20,7 +20,7 @@ inline std::string WithoutSpaces(std::string_view text) {
   return out;
 }
 
-// "0,1,2+40,8-11,-": LEDs of 0 to 255, their ranges, several joined with +, or - for none; at most kChannels of these.
+// "1,2,3+40,8-11,-": LEDs of 1 (the strip's first) to 256, their ranges, several joined with +, or - for none; at most kChannels of these.
 // Nothing at all is the default.
 inline bool ValidLeds(std::string_view typed) {
   const std::string text = WithoutSpaces(typed);
@@ -30,7 +30,7 @@ inline bool ValidLeds(std::string_view typed) {
     int n = -1;
     while (at < text.size() && text[at] >= '0' && text[at] <= '9') {
       n = (n < 0 ? 0 : n) * 10 + (text[at++] - '0');
-      if (n > 255) return -1;
+      if (n > 256) return -1;
     }
     return n;
   };
@@ -42,7 +42,7 @@ inline bool ValidLeds(std::string_view typed) {
         const int first = number();
         int last = first;
         if (at < text.size() && text[at] == '-') ++at, last = number();
-        if (first < 0 || last < first) return false;
+        if (first < 1 || last < first) return false;
         if (at == text.size() || text[at] != '+') break;
         ++at;
       }
@@ -91,7 +91,7 @@ inline bool ValidAddress(std::string_view typed) {
 
 inline constexpr std::array<const char*, kColors> kDefaultColors{"FF0000", "00FF00", "0000FF", "FFFF00", "FFFFFF"};
 
-// A light's LEDs as typed ("0, 1, 8-11", or nothing for none) as they are saved ("0+1+8-11", "-").
+// A light's LEDs as typed ("1, 2, 8-11", or nothing for none) as they are saved ("1+2+8-11", "-").
 inline std::string SavedLeds(std::string_view typed) {
   std::string out;
   bool part = false;
@@ -112,7 +112,7 @@ inline std::array<std::string, kChannels> LedFields(std::string_view saved) {
   std::array<std::string, kChannels> out;
   const std::string text = WithoutSpaces(saved);
   if (text.empty() || !ValidLeds(text)) {
-    for (int i = 0; i < kChannels; ++i) out[size_t(i)] = std::to_string(i);
+    for (int i = 0; i < kChannels; ++i) out[size_t(i)] = std::to_string(i + 1);
     return out;
   }
   size_t channel = 0;
@@ -135,7 +135,7 @@ inline std::string SavedLedFields(const std::array<std::string, kChannels>& fiel
   bool usual = true;
   for (int i = 0; i < kChannels; ++i) {
     const std::string leds = SavedLeds(fields[size_t(i)]);
-    usual &= leds == std::to_string(i);
+    usual &= leds == std::to_string(i + 1);
     out += (i ? "," : "") + leds;
   }
   return usual ? std::string() : out;

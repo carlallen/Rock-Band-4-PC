@@ -1562,7 +1562,7 @@ void App::SettingsRowsOf(Page page, Options& o, std::vector<OptionRow>& rows) {
       row.title = "Colors and LEDs";
       row.sub = "Each light's color, and which LEDs of the strip show it.";
       row.help = "The colors of the red, green, blue and yellow lights and of the strobe, and for each of the Stage Kit's "
-                 "33 lights the LEDs of your strip that show it. Until you change it, they are LEDs 0 to 32, one each.";
+                 "33 lights the LEDs of your strip that show it. Until you change it, they are LEDs 1 to 33, one each.";
       row.values = {o.wled_leds.empty() && o.wled_colors.empty() ? "Default" : "Custom"};
       row.child = true;
       if (wled) {
