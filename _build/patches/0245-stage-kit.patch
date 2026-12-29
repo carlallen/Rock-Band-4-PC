@@ -7,9 +7,10 @@ Subject: [PATCH] rb4native: Stage Kit: a song's lighting cues as its commands
 ---
  CMakeLists.txt                      |   2 +
  src/rb4native/host/runtime.cpp      |   2 +
- src/rb4native/host/stage_kit.cpp    | 433 ++++++++++++++++++++++++++++
- src/rb4native/host/stage_kit_show.h | 423 +++++++++++++++++++++++++++
- 4 files changed, 860 insertions(+)
+ src/rb4native/host/stage.cpp        |   4 +
+ src/rb4native/host/stage_kit.cpp    | 444 +++++++++++++++++++++++++++++++
+ src/rb4native/host/stage_kit_show.h | 515 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 967 insertions(+)
  create mode 100644 src/rb4native/host/stage_kit.cpp
  create mode 100644 src/rb4native/host/stage_kit_show.h
 
@@ -46,12 +47,34 @@ index 2a73a9d8..ac5143fc 100644
      PatchVisuals();
      PatchTitleScreen();
      PatchSearchTyping();
+diff --git a/src/rb4native/host/stage.cpp b/src/rb4native/host/stage.cpp
+index d75aa9c7..98c24b01 100644
+--- a/src/rb4native/host/stage.cpp
++++ b/src/rb4native/host/stage.cpp
+@@ -38,6 +38,9 @@
+ #include "rb4native/host/sysv.h"
+ 
+ namespace rb4 {
++
++void StageKitVenue(std::string_view scene);  // stage_kit.cpp
++
+ namespace {
+ 
+ using Rb4::Renderer::Bitmap;
+@@ -311,6 +314,7 @@ SYSV Targets* Draw(Targets* result, void* drawer, u8* entity, DrawParams* params
+     if (path && params && params->num_buffers == 1 && params->buffers[0]) {
+         const std::string_view name(path);
+         if (name.starts_with("venue/") && !name.starts_with("venue/shared/")) {
++            StageKitVenue(name);
+             return DrawVenue(result, drawer, entity, params, previous);
+         }
+         if (name.starts_with("ui/background")) return DrawMenuBackground(result, drawer, entity, params, previous);
 diff --git a/src/rb4native/host/stage_kit.cpp b/src/rb4native/host/stage_kit.cpp
 new file mode 100644
-index 00000000..19336614
+index 00000000..10835b94
 --- /dev/null
 +++ b/src/rb4native/host/stage_kit.cpp
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,444 @@
 +// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -90,6 +113,7 @@ index 00000000..19336614
 +#endif
 +
 +#include <algorithm>
++#include <atomic>
 +#include <chrono>
 +#include <condition_variable>
 +#include <cstring>
@@ -154,6 +178,7 @@ index 00000000..19336614
 +                    {"lightpreset_keyframe", &Cues::steps},
 +                    {"stagekit_fog", &Cues::fog}};
 +Cues g_cues;
++std::atomic<Venue> g_venue = kBigClub;
 +
 +// The song's cues, copied again when the game has others; whether it has.
 +bool ReadCues(u8* songs) {
@@ -196,7 +221,7 @@ index 00000000..19336614
 +        if (g_new_chart) g_cues.notes = g_chart;
 +        g_new_chart = false;
 +    }
-+    const Lights lights = LightsAt(g_cues, beat);
++    const Lights lights = LightsAt(g_cues, g_venue, beat);
 +    {
 +        std::lock_guard lock(g_mutex);
 +        if (beat != last_beat) g_moved_at = NowMs();
@@ -451,6 +476,15 @@ index 00000000..19336614
 +
 +} // namespace
 +
++// The venue being drawn, by its scene (stage.cpp).
++void StageKitVenue(std::string_view scene) {
++    const Venue venue = VenueOf(scene);
++    if (g_venue.exchange(venue) != venue && !(g_sender.m_broadcast.empty() && g_sender.m_wled.empty())) {
++        const char* const kind = venue == kArena ? "an arena" : venue == kSmallClub ? "a small club" : "a big club";
++        Log("stage kit: the lights of %s", kind);
++    }
++}
++
 +// Called with the game's image mapped and still writable.
 +void PatchStageKit() {
 +    const bool broadcast = Option("rb4_stage_kit_broadcast") == "true";
@@ -487,10 +521,10 @@ index 00000000..19336614
 +} // namespace rb4
 diff --git a/src/rb4native/host/stage_kit_show.h b/src/rb4native/host/stage_kit_show.h
 new file mode 100644
-index 00000000..9a76ff7c
+index 00000000..146f46bd
 --- /dev/null
 +++ b/src/rb4native/host/stage_kit_show.h
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,515 @@
 +// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -559,7 +593,16 @@ index 00000000..9a76ff7c
 +//
 +// A preset is a row of keyframes. Each gives every colour some LEDs of its ring and what these do: stay lit, go around
 +// (a place left or right every beat, eighth or sixteenth) or follow the notes of an instrument. Rock Band 3 has the
-+// presets once for each venue, with small differences: these are the most common ones.
++// presets for each kind of venue, the same in all venues of that kind; Rock Band 4's venues are of three of these kinds.
++
++enum Venue : u8 { kArena = 1, kBigClub = 2, kSmallClub = 4, kEverywhere = 7 };
++
++// The kind of a venue by its scene, "venue/small_club/small_club_basement/small_club_basement.scene".
++inline Venue VenueOf(std::string_view scene) {
++    if (scene.starts_with("venue/arena/")) return kArena;
++    if (scene.starts_with("venue/small_club/")) return kSmallClub;
++    return kBigClub;
++}
 +
 +enum class Does : u8 { kOff, kOn, kLeft1, kLeft2, kLeft4, kRight1, kRight2, kRight4, kGuitar, kBass, kKick, kSnare };
 +
@@ -576,6 +619,7 @@ index 00000000..9a76ff7c
 +
 +struct PresetLook {
 +    std::string_view name;
++    int venues;
 +    bool steps;  // its keyframes change with the song's "lightpreset_keyframe" cues, not by themselves
 +    std::vector<Keyframe> keyframes;
 +};
@@ -583,50 +627,131 @@ index 00000000..9a76ff7c
 +inline const std::vector<PresetLook>& Presets() {
 +    using enum Does;
 +    constexpr Ring kAll{0xFF, kOn};
-+    constexpr Keyframe kEveryLight{.red = kAll, .green = kAll, .blue = kAll, .yellow = kAll};
-+    constexpr Keyframe kCool{.green = {0x01, kRight1}, .blue = {0x44, kLeft1}};
-+    constexpr Keyframe kWarm{.red = {0x11, kLeft1}, .yellow = {0x10, kRight1}};
-+    constexpr Keyframe kSilhouettes{.green = kAll, .blue = {0xAA, kKick}};
 +    static const std::vector<PresetLook> presets{
-+        {"intro", true, {{.red = {0x01, kLeft1}, .green = {0x01, kRight2}, .blue = {0x01, kLeft1}, .yellow = {0x01, kRight1}}}},
++        {"intro",
++         kArena | kBigClub,
++         true,
++         {{.red = {0x01, kLeft1}, .green = {0x01, kRight2}, .blue = {0x01, kLeft1}, .yellow = {0x01, kRight1}}}},
++        {"intro",
++         kSmallClub,
++         true,
++         {{.red = {0x01, kLeft4}, .green = {0x01, kRight2}, .blue = {0x01, kLeft1}, .yellow = {0x01, kRight4}}}},
 +        {"verse",
++         kArena,
++         true,
++         {{.fade = 120, .green = kAll},
++          {.fade = 120, .green = kAll},
++          {.fade = 120, .green = kAll},
++          {.fade = 120, .yellow = kAll}}},
++        {"verse",
++         kBigClub,
 +         true,
 +         {{.fade = 120, .yellow = kAll},
 +          {.fade = 120, .green = kAll},
 +          {.fade = 120, .yellow = kAll},
 +          {.fade = 120, .yellow = kAll}}},
-+        {"chorus", true, {{.fade = 120, .red = kAll}, {.fade = 120, .blue = kAll}}},
-+        {"manual_cool", true, {kCool}},
-+        {"manual_warm", true, {kWarm}},
-+        {"loop_cool", false, {kCool}},
-+        {"loop_warm", false, {kWarm}},
++        {"verse", kSmallClub, true, {{.fade = 120, .yellow = kAll}, {.fade = 120, .green = kAll}}},
++        {"chorus",
++         kArena,
++         true,
++         {{.fade = 120, .blue = kAll},
++          {.fade = 120, .red = kAll},
++          {.fade = 120, .red = kAll},
++          {.fade = 120, .blue = kAll}}},
++        {"chorus", kBigClub, true, {{.fade = 120, .red = kAll}, {.fade = 120, .blue = kAll}}},
++        {"chorus",
++         kSmallClub,
++         true,
++         {{.fade = 120, .red = kAll, .yellow = {0xFF, kKick}},
++          {.fade = 120, .blue = kAll, .yellow = {0xFF, kKick}}}},
++        {"manual_cool", kArena | kSmallClub, true, {{.green = {0x01, kRight1}, .blue = {0x44, kLeft1}}}},
++        {"manual_cool", kBigClub, true, {{.green = {0x01, kRight1}, .blue = {0x44, kLeft1}, .yellow = {0xFF, kKick}}}},
++        {"manual_warm", kEverywhere, true, {{.red = {0x11, kLeft1}, .yellow = {0x10, kRight1}}}},
++        {"loop_cool", kEverywhere, false, {{.green = {0x01, kRight1}, .blue = {0x44, kLeft1}}}},
++        {"loop_warm", kEverywhere, false, {{.red = {0x11, kLeft1}, .yellow = {0x10, kRight1}}}},
 +        {"dischord",
++         kArena,
++         true,
++         {{.fade = 120, .red = {0xFF, kSnare}, .green = {0xFF, kRight4}, .blue = {0x44, kGuitar}, .yellow = {0x01, kLeft1}},
++          {.fade = 120, .red = {0xFF, kSnare}, .green = {0x01, kRight4}, .blue = {0x55, kBass}, .yellow = {0x01, kLeft1}}}},
++        {"dischord",
++         kBigClub | kSmallClub,
 +         true,
 +         {{.fade = 120, .red = {0xFF, kSnare}, .green = {0x01, kRight4}, .blue = {0x44, kGuitar}, .yellow = {0x01, kLeft1}},
 +          {.fade = 120, .red = {0xFF, kSnare}, .green = {0x01, kRight4}, .blue = {0x55, kBass}, .yellow = {0x01, kLeft1}}}},
-+        {"harmony", false, {{.red = {0x10, kRight1}, .yellow = {0x01, kRight1}}}},
-+        {"stomp", true, {{.fade = 120, .red = kAll, .green = kAll, .blue = kAll, .yellow = kAll}, {.fade = 60}}},
++        {"harmony", kArena | kBigClub, false, {{.red = {0x10, kRight1}, .yellow = {0x01, kRight1}}}},
++        {"harmony", kSmallClub, false, {{.green = {0x01, kRight1}, .blue = {0x10, kRight1}}}},
++        {"stomp",
++         kArena | kBigClub,
++         true,
++         {{.fade = 120, .red = kAll, .green = kAll, .blue = kAll, .yellow = kAll},
++          {.fade = 60}}},
++        {"stomp", kSmallClub, true, {{.fade = 120, .red = kAll, .green = kAll, .yellow = kAll}, {.fade = 60}}},
 +        {"frenzy",
++         kArena,
++         false,
++         {{.ticks = 22.5f, .fade = 120, .blue = kAll},
++          {.ticks = 22.5f, .fade = 120, .yellow = kAll},
++          {.fade = 120, .red = kAll},
++          {.fade = 120, .green = kAll}}},
++        {"frenzy",
++         kBigClub,
 +         false,
 +         {{.ticks = 22.5f, .fade = 120, .blue = kAll},
 +          {.ticks = 22.5f, .fade = 120, .yellow = kAll},
 +          {.fade = 120, .red = kAll}}},
++        {"frenzy",
++         kSmallClub,
++         false,
++         {{.ticks = 22.5f, .fade = 120, .blue = kAll},
++          {.ticks = 22.5f, .fade = 120, .red = kAll},
++          {.fade = 120, .red = {0x55, kOn}, .green = {0xAA, kOn}},
++          {.fade = 120, .red = {0xAA, kOn}, .blue = {0x44, kOn}}}},
 +        {"bre",
++         kArena,
 +         false,
 +         {{.fade = 60, .red = kAll},
 +          {.fade = 60, .blue = kAll},
 +          {.fade = 60, .red = {0xAA, kOn}, .yellow = kAll},
 +          {.fade = 60, .green = kAll, .blue = kAll}}},
-+        {"searchlights",
++        {"bre",
++         kBigClub,
 +         false,
-+         {{.ticks = 540, .fade = 60, .red = {0x01, kRight4}, .yellow = {0x01, kRight4}}, {.ticks = 240, .fade = 60}}},
-+        {"sweep", false, {{.red = {0x44, kRight1}}}},
-+        {"silhouettes", true, {kSilhouettes}},
-+        {"silhouettes_spot", true, {kSilhouettes}},
-+        {"flare_fast", true, {kEveryLight}},
-+        {"flare_slow", true, {kEveryLight}},
-+        {"strobe_slow", false, {{.ticks = 255, .fade = 15, .strobe = 1}, {.ticks = 525, .fade = 15}}},
-+        {"strobe_fast", false, {{.ticks = 150, .fade = 30, .strobe = 4}, {.ticks = 330, .fade = 30}}},
++         {{.fade = 60, .blue = kAll},
++          {.fade = 60, .green = kAll, .yellow = {0x55, kOn}},
++          {.fade = 60, .red = kAll},
++          {.fade = 60, .green = kAll, .yellow = {0xAA, kOn}}}},
++        {"bre",
++         kSmallClub,
++         false,
++         {{.fade = 60, .blue = kAll},
++          {.fade = 60, .red = kAll},
++          {.fade = 60, .green = kAll},
++          {.fade = 60, .yellow = kAll}}},
++        {"searchlights", kArena, false, {{.blue = {0x01, kRight4}, .yellow = {0x10, kLeft4}}}},
++        {"searchlights", kBigClub, false, {{.blue = {0x01, kRight4}, .yellow = {0x10, kRight4}}}},
++        {"searchlights",
++         kSmallClub,
++         false,
++         {{.ticks = 540, .fade = 60, .red = {0x01, kRight4}, .yellow = {0x01, kRight4}},
++          {.ticks = 240, .fade = 60}}},
++        {"sweep", kArena, false, {{.red = {0x44, kRight1}}}},
++        {"sweep", kBigClub, false, {{.red = {0x11, kRight1}}}},
++        {"sweep",
++         kSmallClub,
++         false,
++         {{.fade = 960, .blue = {0x01, kLeft1}, .yellow = {0x44, kRight1}},
++          {.fade = 960, .green = {0x10, kRight2}, .blue = {0x01, kLeft1}, .yellow = {0x44, kRight1}},
++          {.ticks = 960, .fade = 960}}},
++        {"silhouettes", kEverywhere, true, {{.green = kAll, .blue = {0xAA, kKick}}}},
++        {"silhouettes_spot", kArena | kSmallClub, true, {{.green = kAll, .blue = {0xAA, kKick}}}},
++        {"silhouettes_spot", kBigClub, false, {{.green = kAll, .blue = {0xAA, kKick}}}},
++        {"flare_fast", kEverywhere, true, {{.red = kAll, .green = kAll, .blue = kAll, .yellow = kAll}}},
++        {"flare_slow", kEverywhere, true, {{.red = kAll, .green = kAll, .blue = kAll, .yellow = kAll}}},
++        {"strobe_slow", kArena, false, {{.strobe = 1}}},
++        {"strobe_slow", kBigClub | kSmallClub, false, {{.ticks = 255, .fade = 15, .strobe = 1}, {.ticks = 525, .fade = 15}}},
++        {"strobe_fast", kArena, false, {{.strobe = 4}}},
++        {"strobe_fast", kBigClub | kSmallClub, false, {{.ticks = 150, .fade = 30, .strobe = 4}, {.ticks = 330, .fade = 30}}},
 +    };
 +    return presets;  // the blackouts are dark, and what a custom song made up
 +}
@@ -720,10 +845,11 @@ index 00000000..9a76ff7c
 +    return at;
 +}
 +
-+inline Lights LightsAt(const Cues& cues, float beat) {
++inline Lights LightsAt(const Cues& cues, Venue venue, float beat) {
 +    Lights l;
 +    const Shown shown = PresetAt(cues.presets, beat);
-+    const auto look = std::find_if(Presets().begin(), Presets().end(), [&](const PresetLook& p) { return p.name == shown.name; });
++    const auto look = std::find_if(Presets().begin(), Presets().end(),
++                                   [&](const PresetLook& p) { return p.name == shown.name && (p.venues & venue); });
 +    if (look != Presets().end()) {
 +        const std::vector<Keyframe>& all = look->keyframes;
 +        const Keyframe& keyframe = look->steps ? all[StepAt(all, cues.steps, shown.from, beat)]
@@ -914,3 +1040,6 @@ index 00000000..9a76ff7c
 +}
 +
 +} // namespace rb4::StageKit
+-- 
+2.43.0
+
