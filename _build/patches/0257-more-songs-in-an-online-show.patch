@@ -1,0 +1,273 @@
+From 813420c4ac048f5a3fff8db79f49aefaeb42051b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 02:54:13 -0500
+Subject: [PATCH] More songs, the orange button, in an online show's vote
+
+---
+ src/rb4native/host/online_show.cpp | 37 ++++++++++++++++++----
+ src/rb4native/host/vote_scene.cpp  | 51 ++++++++++++++++++------------
+ src/rb4native/host/vote_scene.h    |  2 ++
+ 3 files changed, 63 insertions(+), 27 deletions(-)
+
+diff --git a/src/rb4native/host/online_show.cpp b/src/rb4native/host/online_show.cpp
+index 1f487662..47f68b41 100644
+--- a/src/rb4native/host/online_show.cpp
++++ b/src/rb4native/host/online_show.cpp
+@@ -3,7 +3,7 @@
+ 
+ // Play a Show online: several songs, each voted for by the band. The game knows shows only without a session, so our
+ // server runs it (online/somp/src/show.cpp): it takes the band to the song library, asks every game which of some songs
+-// it has notes for, and offers four. Here the vote is shown over the library, on the game's own screen (vote_scene.cpp) or,
++// it has notes for, and offers four, and others instead ("More", the orange button). Here the vote is shown over the library, on the game's own screen (vote_scene.cpp) or,
+ // where that does not open, one of ours, and the player's button is their vote; the pads do nothing else meanwhile. The
+ // song that won then starts as any other online song.
+ //
+@@ -50,6 +50,7 @@ using Libraries::Pad::OrbisPadData;
+ constexpr u64 kSongMgr = 0x1b43a10, kGetMetadata = 0xf2e650, kHasPart = 0xf29120, kRegisterSlot = 0x11e6e50;
+ constexpr size_t kInSession = 0x8990, kSessionClient = 0x28, kClientRpc = 0x140;
+ constexpr u32 kNone = 0xffffffff;
++constexpr u32 kMore = 0; // the "song" of the option for other ones, always the last
+ 
+ constexpr u32 kLengths[] = {0, 3, 5, 8};  // songs
+ size_t g_length = 0;                      // off each time the game starts
+@@ -59,6 +60,11 @@ struct Option {
+     u32 votes = 0;
+     std::string title, artist, name; // its short name too
+ };
++// Its button, by color, on the game's screen and on the pads: the orange one for "More", however many songs there are.
++size_t ButtonOf(const std::vector<Option>& options, u32 option) {
++    if (option >= options.size()) return kNone;
++    return options[option].song == kMore ? SceneVote::kMore : option;
++}
+ struct Vote {
+     u32 number = 0, place = 0, songs = 0, winner = kNone;
+     Clock::time_point ends{};   // the vote
+@@ -106,6 +112,10 @@ SYSV void OnVoting(void* stream, void*) {
+     if (g_vote.number != numbers[kNumber]) {
+         g_vote = {.number = numbers[kNumber], .begun = now};
+         for (size_t i = kOptions; i < numbers.size(); i += 2) {
++            if (numbers[i] == kMore) {
++                g_vote.options.push_back({.song = kMore, .title = "Vote Again With Different Songs"});
++                continue;
++            }
+             const u8* data = SongData(numbers[i]);
+             g_vote.options.push_back({.song = numbers[i],
+                                       .title = data ? reinterpret_cast<const char*>(data + 0x20) : "?",
+@@ -207,9 +217,17 @@ void ShowVoteScene() {
+         if (Open(now)) {
+             vote = {.open = true, .number = g_vote.number, .place = g_vote.place, .votes = g_vote.slots,
+                     .seconds = std::chrono::duration<float>(g_vote.ends - now).count(), .winner = g_vote.winner};
+-            for (const Option& option : g_vote.options) vote.songs.push_back(option.name);
++            for (const Option& option : g_vote.options) {
++                if (option.song == kMore) {
++                    vote.more = true;
++                } else {
++                    vote.songs.push_back(option.name);
++                }
++            }
+             const bool told = std::any_of(vote.votes.begin(), vote.votes.end(), [](u32 v) { return v != kNone; });
+             if (!told && g_vote.mine != kNone) vote.votes[0] = u32(g_vote.mine);
++            for (u32& option : vote.votes) option = u32(ButtonOf(g_vote.options, option));
++            vote.winner = u32(ButtonOf(g_vote.options, vote.winner));
+         }
+     }
+     const bool library = UpdateVoteScene(vote);
+@@ -245,6 +263,7 @@ void PS4_SYSV_ABI Poll(u8* session) {
+     if (told != kLengths[g_length] || now - told_at > seconds(5)) {
+         told = kLengths[g_length];
+         told_at = now;
++        Message{}.Number(1).Send(client, "RB4PC_ShowMore", Message::kReliable);
+         Message{}.Number(told).Send(client, "RB4PC_Show", Message::kReliable);
+         Message{}.Number(IsOn(PlayOption::TwoGuitars)).Send(client, "RB4PC_TwoGuitars", Message::kReliable);
+     }
+@@ -273,7 +292,9 @@ struct Choice {
+ constexpr Choice kChoices[] = {{0x4000, IM_COL32(74, 190, 84, 255)},
+                                {0x2000, IM_COL32(226, 58, 58, 255)},
+                                {0x1000, IM_COL32(240, 200, 48, 255)},
+-                               {0x8000, IM_COL32(58, 120, 232, 255)}};
++                               {0x8000, IM_COL32(58, 120, 232, 255)},
++                               {0x400, IM_COL32(240, 130, 36, 255)}};  // a kit has it as the kick
++static_assert(std::size(kChoices) == SceneVote::kMore + 1);
+ 
+ class ShowLayer final : public ImGui::Layer {
+ public:
+@@ -311,18 +332,20 @@ public:
+         draw->AddRectFilled(ImVec2(centre - half, top), ImVec2(centre + half, top + height), IM_COL32(16, 16, 20, 245), 26.0f * k);
+         middle(top + 28.0f * k, 26.0f * k, IM_COL32(170, 170, 180, 255),
+                "Song " + std::to_string(g_vote.place) + " of " + std::to_string(g_vote.songs));
+-        middle(top + 62.0f * k, 46.0f * k, IM_COL32(255, 255, 255, 255), decided ? "Next song" : "Vote for the next song");
++        middle(top + 62.0f * k, 46.0f * k, IM_COL32(255, 255, 255, 255), decided ? (g_vote.winner < g_vote.options.size() && g_vote.options[g_vote.winner].song == kMore ? "Other songs" : "Next song")
++                       : "Vote for the next song");
+         float y = top + 134.0f * k;
+         for (size_t i = 0; i < g_vote.options.size() && i < std::size(kChoices); ++i, y += row_h + gap) {
+             const Option& option = g_vote.options[i];
++            const ImU32 color = kChoices[ButtonOf(g_vote.options, u32(i))].color;
+             const bool lit = decided ? g_vote.winner == i : g_vote.mine == i;
+             const int alpha = decided && !lit ? 70 : 255;
+             const auto faded = [&](ImU32 color) { return (color & ~IM_COL32_A_MASK) | (ImU32(alpha) << IM_COL32_A_SHIFT); };
+             const ImVec2 a(centre - half + pad, y), b(centre + half - pad, y + row_h);
+             draw->AddRectFilled(a, b, lit ? IM_COL32(52, 52, 62, 255) : IM_COL32(30, 30, 36, 255), 18.0f * k);
+-            if (lit) draw->AddRect(a, b, kChoices[i].color, 18.0f * k, 0, 4.0f * k);
++            if (lit) draw->AddRect(a, b, color, 18.0f * k, 0, 4.0f * k);
+             const float cy = y + row_h * 0.5f;
+-            draw->AddCircleFilled(ImVec2(a.x + 54.0f * k, cy), 26.0f * k, faded(kChoices[i].color), 40);
++            draw->AddCircleFilled(ImVec2(a.x + 54.0f * k, cy), 26.0f * k, faded(color), 40);
+             const float x = a.x + 104.0f * k, widest = b.x - 170.0f * k - x;
+             text(x, y + 16.0f * k, 38.0f * k, faded(IM_COL32(255, 255, 255, 255)), option.title, widest);
+             text(x, y + 61.0f * k, 26.0f * k, faded(IM_COL32(180, 180, 190, 255)), option.artist, widest);
+@@ -378,7 +401,7 @@ void OnlineShowFilter(s32 handle, OrbisPadData* data) {
+     if (Open(now)) {
+         hidden |= buttons & ~kStart;
+         for (size_t i = 0; i < g_vote.options.size() && i < std::size(kChoices); ++i) {
+-            if (g_vote.winner != kNone || !(pressed & kChoices[i].button)) continue;
++            if (g_vote.winner != kNone || !(pressed & kChoices[ButtonOf(g_vote.options, u32(i))].button)) continue;
+             g_vote.mine = i;
+             g_vote_to_send = true;
+         }
+diff --git a/src/rb4native/host/vote_scene.cpp b/src/rb4native/host/vote_scene.cpp
+index ee4c6b16..79354e26 100644
+--- a/src/rb4native/host/vote_scene.cpp
++++ b/src/rb4native/host/vote_scene.cpp
+@@ -13,8 +13,8 @@
+ //   97e710   RBGigVote: asks the game mode to set it up, when its scene is there
+ //   97e7d0   its poll
+ //   981810, 9812c0, 97fae0   it writes the songs on the buttons, begins the vote, shows the winner
+-//   RBGigVote: +0x08 its object, +0x18 the seconds left, +0x1c, +0x20 the rounds and the round, +0x58 the songs of the
+-//            setlist above, +0x80 the votes, +0xa4 its state, +0xc0 what is asked, +0xc4 with a "More" button,
++//   RBGigVote: +0x08 its object, +0x18 the seconds left, +0x1c, +0x20 the rounds and the round, +0x30 the buttons, +0x58 the songs
++//            of the setlist above, +0x80 the votes, +0xa4 its state, +0xc0 what is asked, +0xc4 with a "More" button,
+ //            +0xc8 the winner, +0x1d0 the options, +0x240 how many votes each has, +0x260 who voted
+ //   ed51d0, ed4be0   RBHelpbar: its poll, and its making of the prompts ("Add", "Remove"), which are the library's here:
+ //            +0xc8, +0xd0 the prompts and how many, +0xf8 how many are used, +0x101 to be made again
+@@ -41,7 +41,7 @@ using Clock = std::chrono::steady_clock;
+ constexpr u64 kUi = 0x1ac9a78, kSongMgr = 0x1b43a10, kNoSymbol = 0x18efb28;
+ constexpr u64 kMakeSymbol = 0x256fd0, kMakePath = 0x1af950, kAllocate = 0x252cf0, kFree = 0x252d30;
+ 
+-enum State : s32 { kInit, kVoting, kReveal, kCompleted, kDone, kCounting };
++enum State : s32 { kInit, kVoting, kReveal, kCompleted, kDone, kCounting, kOthers }; // the last: "More" won
+ enum SlotState : s32 { kIdle, kChose, kLocked };
+ 
+ struct VoteOption { // 0x28 bytes
+@@ -118,11 +118,12 @@ u8* ComponentOf(const u8* object, u64 type) {
+     return nullptr;
+ }
+ 
+-// The number of the song before its name, as the game sets the text after it (97fae0).
+-void SetSongNumber(const u8* component, u32 place) {
+-    const u8* refs = Load<const u8*>(component, 0x58);
+-    if (!refs || Load<u32>(component, 0x60) == 0) return;
+-    const u32 id = Load<u32>(refs, 0);
++// A text of one of the things on the screen (`list`: +0x30 the buttons, +0x58 the setlist's songs), as the game sets it
++// (981810, 97fae0).
++void SetText(const u8* component, size_t list, u32 index, const char* name, const std::string& text) {
++    const u8* refs = Load<const u8*>(component, list);
++    if (!refs || Load<u32>(component, list + 8) <= index) return;
++    const u32 id = Load<u32>(refs, index * sizeof(u32));
+     const u8* entity = Load<const u8*>(Load<const u8*>(component, 8), 0);
+     const u8* pages = Load<const u8*>(entity, 0xb0);
+     const u8* page = Load<const u8*>(pages, size_t(id >> 12 & 0xf) * 0x30 + 8);
+@@ -136,14 +137,14 @@ void SetSongNumber(const u8* component, u32 place) {
+         } parts[12];
+         u64 count = 0;
+     } path;
+-    path.parts[0] = {.kind = 0, .name = Symbol("item_number")};
++    path.parts[0] = {.kind = 0, .name = Symbol(name)};
+     path.count = 1;
+     void* target = interface_com;
+     void* type = CallVirtual<void*>(interface_com, 0xb0);
+     void* property = Call<void*>(0x180b40, type, &path, &target);
+     if (!property) return;
+-    const u64 number = Symbol(std::to_string(place) + ".");
+-    Call<bool>(0x18a440, static_cast<void*>(interface_com), &path, property, target, &number, s32{0xb}, s32{0});
++    const u64 value = Symbol(text);
++    Call<bool>(0x18a440, static_cast<void*>(interface_com), &path, property, target, &value, s32{0xb}, s32{0});
+ }
+ 
+ // ---- The component
+@@ -171,10 +172,11 @@ void PS4_SYSV_ABI SetUp(u8* component) {
+     Store(component, 0x1c, s32{1});
+     Store(component, 0x20, s32{0});
+     Store(component, 0xc0, s32{0});   // a song
+-    Store(component, 0xc4, false);    // no "More"
++    Store(component, 0xc4, vote.more);
+     Call<void>(0x981810, component);
+     Call<void>(0x9812c0, component);
+-    SetSongNumber(component, vote.place);
++    SetText(component, 0x58, 0, "item_number", std::to_string(vote.place) + ".");
++    if (vote.more) SetText(component, 0x30, SceneVote::kMore, "button_text", "Vote Again With Different Songs");
+     std::lock_guard lock(g_mutex);
+     g_component = component;
+     g_component_vote = vote.number;
+@@ -183,12 +185,17 @@ void PS4_SYSV_ABI SetUp(u8* component) {
+ }
+ RB4_REPLACE_ONLINE(0x97e710, "RBGigVote::SetUp", SetUp, &original_set_up);
+ 
+-void Decide(u8* component, Slot* slots, u32 winner, size_t options) {
++bool IsOption(const SceneVote& vote, u32 option) {
++    return option < vote.songs.size() || (vote.more && option == SceneVote::kMore);
++}
++
++void Decide(u8* component, Slot* slots, const SceneVote& vote) {
++    const u32 winner = vote.winner;
+     std::vector<s32> counts(5);
+     std::vector<Voter> voters;
+     bool won = false;
+     for (s32 i = 0; i < 4; ++i) {
+-        if (slots[i].state == kIdle || slots[i].vote < 0 || size_t(slots[i].vote) >= options) continue;
++        if (slots[i].state == kIdle || !IsOption(vote, u32(slots[i].vote))) continue;
+         slots[i].state = kLocked;
+         slots[i].interp = 1.0f;
+         ++counts[size_t(slots[i].vote)];
+@@ -199,7 +206,7 @@ void Decide(u8* component, Slot* slots, u32 winner, size_t options) {
+     SetVector(component, 0x260, voters);
+     Call<void>(0x97fae0, component, s32(winner));
+     // Its next state runs through the voters until it is at one who chose the winner. Without one it would not end.
+-    if (!won) Call<void>(0x97f370, component, s32{kCompleted});
++    if (!won) Call<void>(0x97f370, component, s32{winner == SceneVote::kMore ? kOthers : kCompleted});
+ }
+ 
+ void(PS4_SYSV_ABI* original_poll)(u8* component);
+@@ -222,19 +229,23 @@ void PS4_SYSV_ABI Poll(u8* component) {
+     }
+     g_shown = vote.number;
+     g_shown_at = Now();
+-    if (decided) return original_poll(component);
++    if (decided) {
++        // Offline the game mode now sets other songs up. Here they are the server's next vote, on a screen of its own.
++        if (Load<s32>(component, 0xa4) != kOthers) original_poll(component);
++        return;
++    }
+     auto* slots = Load<Slot*>(component, 0x80);
+     for (s32 i = 0; i < 4; ++i) {
+         const u32 choice = vote.votes[size_t(i)];
+-        if (choice >= vote.songs.size()) continue;
++        if (!IsOption(vote, choice)) continue;
+         if (slots[i].state != kIdle && u32(slots[i].vote) == choice) continue;
+         constexpr s32 kInstruments[] = {1, 0, 3, 2}; // of TRACK_SYMBOLS: guitar, drums, vocals, bass
+         slots[i].state = kChose;
+         slots[i].vote = s32(choice);
+         slots[i].instrument = Call<u64>(0x922e10, kInstruments[i]);
+     }
+-    if (vote.winner < vote.songs.size()) {
+-        Decide(component, slots, vote.winner, vote.songs.size());
++    if (IsOption(vote, vote.winner)) {
++        Decide(component, slots, vote);
+         std::lock_guard lock(g_mutex);
+         g_decided = true;
+         return;
+diff --git a/src/rb4native/host/vote_scene.h b/src/rb4native/host/vote_scene.h
+index bdc3717f..be9db057 100644
+--- a/src/rb4native/host/vote_scene.h
++++ b/src/rb4native/host/vote_scene.h
+@@ -20,6 +20,8 @@ struct SceneVote {
+     u32 number = 0; // of the vote: another one is another screen
+     u32 place = 1;  // the song of the show
+     std::vector<std::string> songs; // their short names, at most four
++    static constexpr u32 kMore = 4; // as a vote or the winner: the orange button, for other songs
++    bool more = false;              // there is one
+     // What the player of each slot voted for: guitar, drums, vocals, bass.
+     std::array<u32, 4> votes{kNobody, kNobody, kNobody, kNobody};
+     float seconds = 0.0f;
+-- 
+2.43.0
+

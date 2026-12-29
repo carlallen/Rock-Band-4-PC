@@ -1,0 +1,1057 @@
+From 16410159fbbeee903ce2002dcf42abde6e110217 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 21:39:12 +0000
+Subject: [PATCH] rb4native: Stage Kit: a song's lighting cues as its commands
+ on the network and as WLED's LEDs
+
+---
+ CMakeLists.txt                      |   2 +
+ src/rb4native/host/runtime.cpp      |   2 +
+ src/rb4native/host/stage.cpp        |   4 +
+ src/rb4native/host/stage_kit.cpp    | 445 +++++++++++++++++++++++
+ src/rb4native/host/stage_kit_show.h | 526 ++++++++++++++++++++++++++++
+ 5 files changed, 979 insertions(+)
+ create mode 100644 src/rb4native/host/stage_kit.cpp
+ create mode 100644 src/rb4native/host/stage_kit_show.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f3f2de48..d8023489 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1267,6 +1267,8 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/visuals.cpp
+     src/rb4native/host/settings_page.cpp
+     src/rb4native/host/stage.cpp
++    src/rb4native/host/stage_kit.cpp
++    src/rb4native/host/stage_kit_show.h
+     src/rb4native/host/camera_shake.h
+     src/rb4native/host/stage.h
+     src/rb4native/host/visuals.h
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 107f8b3d..020b9242 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -91,6 +91,7 @@ void PatchVocalOverdrive();     // vocal_overdrive.cpp
+ void PatchSettingsPage();  // settings_page.cpp
+ void PatchQuitItem();  // quit_prompt.cpp
+ void PatchLyrics();       // lyrics.cpp
++void PatchStageKit();     // stage_kit.cpp
+ void PatchVisuals();      // visuals.cpp
+ void PatchTitleScreen();  // title_screen.cpp
+ void PatchSearchTyping();  // search_typing.cpp
+@@ -806,6 +807,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchQuitItem();
+     PatchPlayOptions();
+     PatchLyrics();
++    PatchStageKit();
+     PatchVisuals();
+     PatchTitleScreen();
+     PatchSearchTyping();
+diff --git a/src/rb4native/host/stage.cpp b/src/rb4native/host/stage.cpp
+index 7c1f7050..f65adac5 100644
+--- a/src/rb4native/host/stage.cpp
++++ b/src/rb4native/host/stage.cpp
+@@ -38,6 +38,9 @@
+ #include "rb4native/host/sysv.h"
+ 
+ namespace rb4 {
++
++void StageKitVenue(std::string_view scene);  // stage_kit.cpp
++
+ namespace {
+ 
+ using Rb4::Renderer::Bitmap;
+@@ -311,6 +314,7 @@ SYSV Targets* Draw(Targets* result, void* drawer, u8* entity, DrawParams* params
+     if (path && params && params->num_buffers == 1 && params->buffers[0]) {
+         const std::string_view name(path);
+         if (name.starts_with("venue/") && !name.starts_with("venue/shared/")) {
++            StageKitVenue(name);
+             return DrawVenue(result, drawer, entity, params, previous);
+         }
+         if (name.starts_with("ui/background")) return DrawMenuBackground(result, drawer, entity, params, previous);
+diff --git a/src/rb4native/host/stage_kit.cpp b/src/rb4native/host/stage_kit.cpp
+new file mode 100644
+index 00000000..fd3c5f62
+--- /dev/null
++++ b/src/rb4native/host/stage_kit.cpp
+@@ -0,0 +1,445 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The launcher's Settings > Stage Kit: a song's lights as a Rock Band Stage Kit would show them, for lights in the
++// room.
++//   rb4_stage_kit_broadcast: the Stage Kit's commands on the network (UDP), to everyone on it or
++//                               to rb4_stage_kit_address alone
++//   rb4_stage_kit_wled:      a WLED device (rb4_wled_address) lit directly, each light on the LEDs of
++//                               rb4_wled_leds in the colours of rb4_wled_colors
++//
++// The game still has the Stage Kit's own code (3a5de0 to 3a7140), but nothing calls it, and its light presets have no
++// LEDs. What it does have, in every song, is the lighting cues, which its light manager asks for on every frame:
++//   1adf7d0  the song being played (its songs' object, the first argument of these)
++//   8f6750   the value of a cue track (a symbol: "lightpreset") at a beat; fe3691 is its first call of a frame
++//   8f6890   a cue track itself, null when the song has none: +0x120 its keys, +0x128 how many; a key, 16 bytes: its
++//            beat, +8 its value, a symbol
++//   256fd0   a symbol of a text; symbols are the addresses of their only copy
++// So that call comes here first. The lights are worked out on the game's thread, and sent on one of their own.
++//
++// Some lights follow the notes. Those come from the song's chart as the game loads it:
++//   f081e0   the last step of loading a chart file (its object is the argument); f07bcb is the call. +1b8 the chart,
++//            +30 its times: the function at +20 of their table gives a tick's beat, which is 960 ticks in some songs
++//   a chart: +0 its tracks, +e0 the notes of each, both a vector (first, end, room, allocator). A track, 0x38 bytes:
++//            its name, a symbol. A track's notes, 0x28 bytes: +0 a vector of its difficulties, 0x28 bytes each: +8 a
++//            vector of notes
++
++#ifdef _WIN32
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#pragma comment(lib, "ws2_32.lib")
++#else
++#include <netdb.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#endif
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstring>
++#include <iterator>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "rb4native/host/log.h"
++#include "rb4native/host/options.h"
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/stage_kit_show.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++
++bool InMenus();  // quit_prompt.cpp: no song, or the song paused or over
++
++namespace {
++
++using namespace StageKit;
++
++constexpr u64 kValueCall = 0xFE3691;  // "call 0x8f6750"
++constexpr u64 kValueAt = 0x8F6750;
++constexpr u64 kTrackOf = 0x8F6890;
++constexpr u64 kMakeSymbol = 0x256FD0;
++constexpr u64 kChartLoadedCall = 0xF07BCB;  // "call 0xf081e0"
++constexpr u64 kChartLoaded = 0xF081E0;
++
++u64 NowMs() {
++    using namespace std::chrono;
++    return u64(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
++}
++
++// --- What the game's thread leaves for the sender ---
++
++std::mutex g_mutex;
++std::condition_variable g_changed;
++Lights g_lights;
++u64 g_moved_at = 0;  // NowMs when the song last went on; 0: not yet
++
++std::array<std::vector<Note>, kInstruments> g_chart;  // the last chart the game loaded
++bool g_new_chart = false;
++
++// --- The game's thread ---
++
++struct Key {
++    float beat;
++    u32 unused;
++    const char* value;
++};
++static_assert(sizeof(Key) == 16);
++
++struct Track {
++    const char* name;
++    std::vector<Cue> Cues::* cues;
++    const char* symbol = nullptr;
++    std::vector<Key> keys;  // as the game has them
++};
++Track g_tracks[] = {{"lightpreset", &Cues::presets},
++                    {"lightpreset_keyframe", &Cues::steps},
++                    {"stagekit_fog", &Cues::fog}};
++Cues g_cues;
++std::atomic<Venue> g_venue = kBigClub;
++
++// The song's cues, copied again when the game has others; whether it has.
++bool ReadCues(u8* songs) {
++    const u64 base = GameImageBase();
++    bool changed = false;
++    for (Track& track : g_tracks) {
++        if (!track.symbol) {
++            reinterpret_cast<SYSV void* (*)(const char**, const char*)>(base + kMakeSymbol)(&track.symbol, track.name);
++        }
++        const u8* found = reinterpret_cast<SYSV const u8* (*)(u8*, const char*)>(base + kTrackOf)(songs, track.symbol);
++        const Key* keys = nullptr;
++        u32 count = 0;
++        if (found) {
++            std::memcpy(&keys, found + 0x120, 8);
++            std::memcpy(&count, found + 0x128, 4);
++        }
++        if (!keys || count > 100000) count = 0;
++        if (count == track.keys.size() && (count == 0 || std::memcmp(keys, track.keys.data(), count * sizeof(Key)) == 0)) {
++            continue;
++        }
++        track.keys.assign(keys, keys + count);
++        std::vector<Cue>& cues = g_cues.*track.cues;
++        cues.clear();
++        for (const Key& key : track.keys) {
++            cues.push_back({key.beat, key.value ? std::string(key.value, strnlen(key.value, 64)) : std::string()});
++        }
++        changed = true;
++    }
++    if (changed) {
++        Log("stage kit: a song with %zu lighting cues, %zu steps and %zu of fog", g_cues.presets.size(),
++            g_cues.steps.size(), g_cues.fog.size());
++    }
++    return changed;
++}
++
++SYSV const char* ValueAt(u8* songs, const char* track, float beat) {
++    static float last_beat = -1.0f;
++    if (ReadCues(songs)) {  // another song: its chart is loaded before it starts
++        std::lock_guard lock(g_mutex);
++        if (g_new_chart) g_cues.notes = g_chart;
++        g_new_chart = false;
++    }
++    const Lights lights = LightsAt(g_cues, g_venue, beat);
++    {
++        std::lock_guard lock(g_mutex);
++        if (beat != last_beat) g_moved_at = NowMs();
++        if (lights != g_lights) {
++            g_lights = lights;
++            g_changed.notify_one();
++        }
++    }
++    last_beat = beat;
++    return reinterpret_cast<SYSV const char* (*)(u8*, const char*, float)>(GameImageBase() + kValueAt)(songs, track, beat);
++}
++
++// --- The thread the game loads a song on ---
++
++template <class T>
++struct Vector {
++    const T *first, *end, *room;
++    u64 allocator;
++    size_t size() const { return size_t(end - first); }
++};
++struct ChartNote {
++    float ms;
++    u32 tick;
++    u16 length_ms, length_ticks;
++    u32 unknown;
++    u32 lanes;  // a bit each: the kick or green, the snare or red...
++    u32 flags;
++};
++struct ChartDifficulty {
++    u64 unknown;
++    Vector<ChartNote> notes;
++};
++struct ChartNotes {
++    Vector<ChartDifficulty> difficulties;
++    u64 unknown;
++};
++struct ChartTrack {
++    const char* name;
++    u8 unknown[0x30];
++};
++struct Chart {
++    Vector<ChartTrack> tracks;
++    u8 unknown[0xC0];
++    Vector<ChartNotes> notes;
++};
++struct Times {
++    struct Table {
++        void* unknown[4];
++        SYSV float (*beat_of)(Times*, float tick);
++    }* table;
++};
++struct ChartFile {
++    u8 unknown[0x30];
++    Times* times;
++    u8 unknown38[0x180];
++    Chart* chart;
++};
++static_assert(offsetof(ChartFile, times) == 0x30 && offsetof(ChartFile, chart) == 0x1B8);
++static_assert(sizeof(ChartNote) == 0x18 && offsetof(ChartNote, lanes) == 0x10 && sizeof(ChartDifficulty) == 0x28);
++static_assert(sizeof(ChartNotes) == 0x28 && sizeof(ChartTrack) == 0x38 && offsetof(Chart, notes) == 0xE0);
++
++// An instrument's Expert notes, those at the same time as one: the drums' have a lane each.
++std::vector<ChartNote> ExpertNotes(const Chart& chart, std::string_view instrument) {
++    std::vector<ChartNote> notes;
++    for (size_t i = 0; i < std::min(chart.tracks.size(), chart.notes.size()); ++i) {
++        const Vector<ChartDifficulty>& difficulties = chart.notes.first[i].difficulties;
++        if (!chart.tracks.first[i].name || chart.tracks.first[i].name != instrument || difficulties.size() < 4) continue;
++        notes.assign(difficulties.first[3].notes.first, difficulties.first[3].notes.end);
++        break;
++    }
++    std::ranges::stable_sort(notes, {}, &ChartNote::tick);
++    size_t kept = 0;
++    for (const ChartNote& note : notes) {
++        if (kept && notes[kept - 1].tick == note.tick) {
++            notes[kept - 1].lanes |= note.lanes;
++            notes[kept - 1].length_ticks = std::max(notes[kept - 1].length_ticks, note.length_ticks);
++        } else {
++            notes[kept++] = note;
++        }
++    }
++    notes.resize(kept);
++    return notes;
++}
++
++SYSV void ChartLoaded(ChartFile* file) {
++    reinterpret_cast<SYSV void (*)(ChartFile*)>(GameImageBase() + kChartLoaded)(file);
++    if (!file->chart || !file->times) return;
++    const auto beat = [&](u32 tick) { return file->times->table->beat_of(file->times, float(tick)); };
++    std::array<std::vector<Note>, kInstruments> all;
++    // `lanes`: only the notes of just these; 0: all. A snare hit with a cymbal is none, as in Rock Band 3.
++    const auto read = [&](Instrument instrument, const char* name, u32 lanes) {
++        float before = -1000;
++        for (const ChartNote& note : ExpertNotes(*file->chart, name)) {
++            const float end = beat(note.tick + note.length_ticks);
++            if (!lanes || note.lanes == lanes) all[instrument].push_back(Early(beat(note.tick), end, before));
++            before = end;
++        }
++    };
++    read(kGuitar, "PART GUITAR", 0);
++    read(kBass, "PART BASS", 0);
++    read(kKick, "PART DRUMS", 1);
++    read(kSnare, "PART DRUMS", 2);
++    Log("stage kit: a chart with %zu guitar and %zu bass notes, %zu kicks and %zu snares alone", all[kGuitar].size(),
++        all[kBass].size(), all[kKick].size(), all[kSnare].size());
++    std::lock_guard lock(g_mutex);
++    g_chart = std::move(all);
++    g_new_chart = true;
++}
++
++// --- The sender's thread ---
++
++#ifdef _WIN32
++using Socket = SOCKET;
++constexpr Socket kNoSocket = INVALID_SOCKET;
++#else
++using Socket = int;
++constexpr Socket kNoSocket = -1;
++#endif
++
++struct Receiver {
++    std::string address;
++    u16 port;
++    bool known = false;
++    bool failed = false;  // said in the log
++    sockaddr_in to{};
++};
++
++class Sender {
++public:
++    void Run() {
++#ifdef _WIN32
++        WSADATA data;
++        WSAStartup(MAKEWORD(2, 2), &data);
++#endif
++        m_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++        if (m_socket == kNoSocket) {
++            Log("stage kit: no socket; nothing is sent");
++            return;
++        }
++        const int on = 1;
++        setsockopt(m_socket, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof(on));
++        while (true) {
++            Lights lights;
++            u64 moved_at = 0;
++            {
++                std::unique_lock lock(g_mutex);
++                g_changed.wait_for(lock, std::chrono::milliseconds(Wait()), [this] { return m_playing && g_lights != m_lights; });
++                lights = g_lights;
++                moved_at = g_moved_at;
++            }
++            const u64 now = NowMs();
++            // Paused, over or left: another screen, or its clock stands (for longer than a frame that stutters).
++            const bool playing = moved_at != 0 && now - moved_at < 1500 && !InMenus();
++            if (!playing) lights = {};
++            if (playing != m_playing) m_playing_at = now;
++            if (lights.strobe != m_lights.strobe) m_strobe_lit = lights.strobe != 0, m_strobe_at = now;
++            bool redraw = playing != m_playing || lights != m_lights;
++            if (lights.strobe && now - m_strobe_at >= StrobeHalfMs(lights.strobe)) {
++                m_strobe_lit = !m_strobe_lit, m_strobe_at = now;
++                redraw = true;
++            }
++            const bool again = now - m_again_at >= 1000;  // a packet may be lost, and WLED holds a picture two seconds
++            if (again) m_again_at = now;
++            if (!m_broadcast.empty()) Broadcast(lights, playing, again, now);
++            if (!m_wled.empty() && (redraw || (again && playing))) {
++                const std::vector<u8> packet = WledPacket(m_device, lights, m_strobe_lit);
++                for (Receiver& device : m_wled) Send(device, packet);
++            }
++            m_playing = playing;
++            m_lights = lights;
++        }
++    }
++
++    std::vector<Receiver> m_broadcast, m_wled;
++    Wled m_device;
++
++private:
++    // Until something may have to be sent without a cue.
++    u64 Wait() const {
++        if (!m_playing || !m_lights.strobe) return 50;
++        const u64 due = m_strobe_at + StrobeHalfMs(m_lights.strobe), now = NowMs();
++        return due > now ? std::min<u64>(due - now, 50) : 1;
++    }
++
++    void Broadcast(const Lights& lights, bool playing, bool again, u64 now) {
++        const auto state = [&] { SendAll(Packet(PacketType::kState, std::string_view(playing ? "\1" : "\0", 1))); };
++        const auto command = [&](Command c) {
++            const char content[]{char(c.leds), char(c.what)};
++            SendAll(Packet(PacketType::kStageKit, std::string_view(content, 2)));
++        };
++        if (!m_alive_at || now - m_alive_at >= 3000) {
++            SendAll(Packet(PacketType::kAlive, std::string_view("Rock Band 4 PC\0", 15)));
++            state();
++            m_alive_at = now;
++        }
++        if (playing != m_playing) {
++            state();
++            command(kAllOff);
++            for (const Command& c : Changes({}, lights)) command(c);
++        } else if (playing) {
++            for (const Command& c : Changes(m_lights, lights)) command(c);
++            if (again) {
++                for (const Command& c : Again(lights)) command(c);
++            }
++        } else if (again && now - m_playing_at < 5000) {
++            command(kAllOff);
++        }
++    }
++
++    void SendAll(const std::vector<u8>& packet) {
++        for (Receiver& receiver : m_broadcast) Send(receiver, packet);
++    }
++
++    void Send(Receiver& receiver, const std::vector<u8>& packet) {
++        if (!receiver.known && !Find(receiver)) return;
++        sendto(m_socket, reinterpret_cast<const char*>(packet.data()), int(packet.size()), 0,
++               reinterpret_cast<const sockaddr*>(&receiver.to), sizeof(receiver.to));
++    }
++
++    // A name can take seconds to not be found: looked for between songs only.
++    bool Find(Receiver& receiver) {
++        const u64 now = NowMs();
++        addrinfo hints{}, *found = nullptr;
++        hints.ai_family = AF_INET;
++        hints.ai_socktype = SOCK_DGRAM;
++        hints.ai_flags = AI_NUMERICHOST;
++        if (getaddrinfo(receiver.address.c_str(), nullptr, &hints, &found) != 0) {
++            found = nullptr;
++            if (m_playing || (m_looked_at && now - m_looked_at < 10000)) return false;
++            hints.ai_flags = 0;
++            if (getaddrinfo(receiver.address.c_str(), nullptr, &hints, &found) != 0) found = nullptr;
++            if (!found) m_looked_at = NowMs();
++        }
++        if (!found) {
++            if (!receiver.failed) Log("stage kit: \"%s\" not found on the network", receiver.address.c_str());
++            receiver.failed = true;
++            return false;
++        }
++        std::memcpy(&receiver.to, found->ai_addr, sizeof(receiver.to));
++        receiver.to.sin_port = htons(receiver.port);
++        receiver.known = true;
++        freeaddrinfo(found);
++        return true;
++    }
++
++    Socket m_socket = kNoSocket;
++    Lights m_lights;
++    bool m_playing = false, m_strobe_lit = false;
++    u64 m_playing_at = 0, m_strobe_at = 0, m_again_at = 0, m_alive_at = 0, m_looked_at = 0;
++};
++
++Sender g_sender;
++
++} // namespace
++
++// The venue being drawn, by its scene (stage.cpp).
++void StageKitVenue(std::string_view scene) {
++    const Venue venue = VenueOf(scene);
++    if (g_venue.exchange(venue) != venue && !(g_sender.m_broadcast.empty() && g_sender.m_wled.empty())) {
++        const char* const kind = venue == kArena ? "an arena" : venue == kSmallClub ? "a small club" : "a big club";
++        Log("stage kit: the lights of %s", kind);
++    }
++}
++
++// Called with the game's image mapped and still writable.
++void PatchStageKit() {
++    const bool broadcast = Option("rb4_stage_kit_broadcast") == "true";
++    const bool wled = Option("rb4_stage_kit_wled") == "true";
++    if (broadcast) {
++        for (const std::string& a : Addresses(Option("rb4_stage_kit_address"))) {
++            g_sender.m_broadcast.push_back({.address = a, .port = kBroadcastPort});
++        }
++        if (g_sender.m_broadcast.empty()) {
++            g_sender.m_broadcast.push_back({.address = "255.255.255.255", .port = kBroadcastPort});
++        }
++    }
++    if (wled) {
++        const std::vector<std::string> address = Addresses(Option("rb4_wled_address"));
++        if (!address.empty()) {
++            g_sender.m_wled = {{.address = address[0], .port = kWledPort}};
++        } else {
++            Log("stage kit: WLED is on, without the device's address");
++        }
++        const auto leds = ParseLeds(Option("rb4_wled_leds"));
++        const auto colors = ParseColors(Option("rb4_wled_colors"));
++        if (!leds || !colors) Log("stage kit: WLED's %s cannot be read; the default is used", leds ? "colors" : "LEDs");
++        g_sender.m_device.leds = leds ? *leds : *ParseLeds("");
++        if (colors) g_sender.m_device.colors = *colors;
++    }
++    if (g_sender.m_broadcast.empty() && g_sender.m_wled.empty()) return;
++    const GameCall calls[] = {{kValueCall, kValueAt, reinterpret_cast<void*>(&ValueAt)},
++                              {kChartLoadedCall, kChartLoaded, reinterpret_cast<void*>(&ChartLoaded)}};
++    if (!RedirectCalls("stage kit", calls)) return;
++    std::thread([] { g_sender.Run(); }).detach();
++    Log("stage kit: sent to %zu receivers and %zu WLED devices", g_sender.m_broadcast.size(), g_sender.m_wled.size());
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/stage_kit_show.h b/src/rb4native/host/stage_kit_show.h
+new file mode 100644
+index 00000000..89d0257f
+--- /dev/null
++++ b/src/rb4native/host/stage_kit_show.h
+@@ -0,0 +1,526 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The stage kit (stage_kit.cpp) without the game or the network: which of a Rock Band Stage Kit's lights are lit at
++// a beat of a song, by the song's own lighting cues and notes; the packets that say so; and the LEDs of a WLED device.
++//
++// A Stage Kit has eight LEDs in a ring in each of four colours, a strobe and a fog machine. Its songs never said which
++// LED is lit: they name a lighting preset ("manual_cool", "strobe_fast") and step it ("next"), and Rock Band 4 has no
++// LEDs for its presets any more. The patterns here are Rock Band 3's, which had them in its venues.
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "common/types.h"
++
++namespace rb4::StageKit {
++
++enum Color : size_t { kRed, kGreen, kBlue, kYellow, kColors };
++
++struct Lights {
++    std::array<u8, kColors> leds{};  // a bit per LED of the ring
++    u8 strobe = 0;                   // 0: off; 1 (slow) to 4 (fast)
++    bool fog = false;
++    bool operator==(const Lights&) const = default;
++};
++
++struct Cue {
++    float beat;
++    std::string value;
++};
++
++// When a note's lights are on, in beats.
++struct Note {
++    float beat, end;
++};
++
++// The lights of a note from `start` to `end`, after one that ended at `before`: a little early, as Rock Band 3 has them.
++inline Note Early(float start, float end, float before) {
++    return {start - std::clamp(start - before, 0.2f, 0.24f), end - 0.2f};
++}
++
++enum Instrument : size_t { kGuitar, kBass, kKick, kSnare, kInstruments };
++
++// A song's cues and its Expert notes, each list in the order of its beats.
++struct Cues {
++    std::vector<Cue> presets;  // "lightpreset"
++    std::vector<Cue> steps;    // "lightpreset_keyframe": first, next, prev
++    std::vector<Cue> fog;      // "stagekit_fog": on, off
++    std::array<std::vector<Note>, kInstruments> notes;
++};
++
++inline u8 Turn(u8 leds, int by) {
++    by &= 7;
++    return u8(leds << by | leds >> ((8 - by) & 7));
++}
++
++// --- The presets, as Rock Band 3 shows them on a Stage Kit ---
++//
++// A preset is a row of keyframes. Each gives every colour some LEDs of its ring and what these do: stay lit, go around
++// (a place left or right every beat, eighth or sixteenth) or follow the notes of an instrument. Rock Band 3 has the
++// presets for each kind of venue, the same in all venues of that kind; Rock Band 4's venues are of three of these kinds.
++
++enum Venue : u8 { kArena = 1, kBigClub = 2, kSmallClub = 4, kEverywhere = 7 };
++
++// The kind of a venue by its scene, "venue/small_club/small_club_basement/small_club_basement.scene".
++inline Venue VenueOf(std::string_view scene) {
++    if (scene.starts_with("venue/arena/")) return kArena;
++    if (scene.starts_with("venue/small_club/")) return kSmallClub;
++    return kBigClub;
++}
++
++enum class Does : u8 { kOff, kOn, kLeft1, kLeft2, kLeft4, kRight1, kRight2, kRight4, kGuitar, kBass, kKick, kSnare };
++
++struct Ring {
++    u8 leds = 0;
++    Does does = Does::kOff;
++};
++
++struct Keyframe {
++    float ticks = 0, fade = 0;  // how long it stays, then how long the next one takes to come (480 to a beat)
++    Ring red, green, blue, yellow;
++    u8 strobe = 0;
++};
++
++struct PresetLook {
++    std::string_view name;
++    int venues;
++    bool steps;  // its keyframes change with the song's "lightpreset_keyframe" cues, not by themselves
++    std::vector<Keyframe> keyframes;
++};
++
++inline const std::vector<PresetLook>& Presets() {
++    using enum Does;
++    constexpr Ring kAll{0xFF, kOn};
++    static const std::vector<PresetLook> presets{
++        {"intro",
++         kArena | kBigClub,
++         true,
++         {{.red = {0x01, kLeft1}, .green = {0x01, kRight2}, .blue = {0x01, kLeft1}, .yellow = {0x01, kRight1}}}},
++        {"intro",
++         kSmallClub,
++         true,
++         {{.red = {0x01, kLeft4}, .green = {0x01, kRight2}, .blue = {0x01, kLeft1}, .yellow = {0x01, kRight4}}}},
++        {"verse",
++         kArena,
++         true,
++         {{.fade = 120, .green = kAll},
++          {.fade = 120, .green = kAll},
++          {.fade = 120, .green = kAll},
++          {.fade = 120, .yellow = kAll}}},
++        {"verse",
++         kBigClub,
++         true,
++         {{.fade = 120, .yellow = kAll},
++          {.fade = 120, .green = kAll},
++          {.fade = 120, .yellow = kAll},
++          {.fade = 120, .yellow = kAll}}},
++        {"verse", kSmallClub, true, {{.fade = 120, .yellow = kAll}, {.fade = 120, .green = kAll}}},
++        {"chorus",
++         kArena,
++         true,
++         {{.fade = 120, .blue = kAll},
++          {.fade = 120, .red = kAll},
++          {.fade = 120, .red = kAll},
++          {.fade = 120, .blue = kAll}}},
++        {"chorus", kBigClub, true, {{.fade = 120, .red = kAll}, {.fade = 120, .blue = kAll}}},
++        {"chorus",
++         kSmallClub,
++         true,
++         {{.fade = 120, .red = kAll, .yellow = {0xFF, kKick}},
++          {.fade = 120, .blue = kAll, .yellow = {0xFF, kKick}}}},
++        {"manual_cool", kArena | kSmallClub, true, {{.green = {0x01, kRight1}, .blue = {0x44, kLeft1}}}},
++        {"manual_cool", kBigClub, true, {{.green = {0x01, kRight1}, .blue = {0x44, kLeft1}, .yellow = {0xFF, kKick}}}},
++        {"manual_warm", kEverywhere, true, {{.red = {0x11, kLeft1}, .yellow = {0x10, kRight1}}}},
++        {"loop_cool", kEverywhere, false, {{.green = {0x01, kRight1}, .blue = {0x44, kLeft1}}}},
++        {"loop_warm", kEverywhere, false, {{.red = {0x11, kLeft1}, .yellow = {0x10, kRight1}}}},
++        {"dischord",
++         kArena,
++         true,
++         {{.fade = 120, .red = {0xFF, kSnare}, .green = {0xFF, kRight4}, .blue = {0x44, kGuitar}, .yellow = {0x01, kLeft1}},
++          {.fade = 120, .red = {0xFF, kSnare}, .green = {0x01, kRight4}, .blue = {0x55, kBass}, .yellow = {0x01, kLeft1}}}},
++        {"dischord",
++         kBigClub | kSmallClub,
++         true,
++         {{.fade = 120, .red = {0xFF, kSnare}, .green = {0x01, kRight4}, .blue = {0x44, kGuitar}, .yellow = {0x01, kLeft1}},
++          {.fade = 120, .red = {0xFF, kSnare}, .green = {0x01, kRight4}, .blue = {0x55, kBass}, .yellow = {0x01, kLeft1}}}},
++        {"harmony", kArena | kBigClub, false, {{.red = {0x10, kRight1}, .yellow = {0x01, kRight1}}}},
++        {"harmony", kSmallClub, false, {{.green = {0x01, kRight1}, .blue = {0x10, kRight1}}}},
++        {"stomp",
++         kArena | kBigClub,
++         true,
++         {{.fade = 120, .red = kAll, .green = kAll, .blue = kAll, .yellow = kAll},
++          {.fade = 60}}},
++        {"stomp", kSmallClub, true, {{.fade = 120, .red = kAll, .green = kAll, .yellow = kAll}, {.fade = 60}}},
++        {"frenzy",
++         kArena,
++         false,
++         {{.ticks = 22.5f, .fade = 120, .blue = kAll},
++          {.ticks = 22.5f, .fade = 120, .yellow = kAll},
++          {.fade = 120, .red = kAll},
++          {.fade = 120, .green = kAll}}},
++        {"frenzy",
++         kBigClub,
++         false,
++         {{.ticks = 22.5f, .fade = 120, .blue = kAll},
++          {.ticks = 22.5f, .fade = 120, .yellow = kAll},
++          {.fade = 120, .red = kAll}}},
++        {"frenzy",
++         kSmallClub,
++         false,
++         {{.ticks = 22.5f, .fade = 120, .blue = kAll},
++          {.ticks = 22.5f, .fade = 120, .red = kAll},
++          {.fade = 120, .red = {0x55, kOn}, .green = {0xAA, kOn}},
++          {.fade = 120, .red = {0xAA, kOn}, .blue = {0x44, kOn}}}},
++        {"bre",
++         kArena,
++         false,
++         {{.fade = 60, .red = kAll},
++          {.fade = 60, .blue = kAll},
++          {.fade = 60, .red = {0xAA, kOn}, .yellow = kAll},
++          {.fade = 60, .green = kAll, .blue = kAll}}},
++        {"bre",
++         kBigClub,
++         false,
++         {{.fade = 60, .blue = kAll},
++          {.fade = 60, .green = kAll, .yellow = {0x55, kOn}},
++          {.fade = 60, .red = kAll},
++          {.fade = 60, .green = kAll, .yellow = {0xAA, kOn}}}},
++        {"bre",
++         kSmallClub,
++         false,
++         {{.fade = 60, .blue = kAll},
++          {.fade = 60, .red = kAll},
++          {.fade = 60, .green = kAll},
++          {.fade = 60, .yellow = kAll}}},
++        {"searchlights", kArena, false, {{.blue = {0x01, kRight4}, .yellow = {0x10, kLeft4}}}},
++        {"searchlights", kBigClub, false, {{.blue = {0x01, kRight4}, .yellow = {0x10, kRight4}}}},
++        {"searchlights",
++         kSmallClub,
++         false,
++         {{.ticks = 540, .fade = 60, .red = {0x01, kRight4}, .yellow = {0x01, kRight4}},
++          {.ticks = 240, .fade = 60}}},
++        {"sweep", kArena, false, {{.red = {0x44, kRight1}}}},
++        {"sweep", kBigClub, false, {{.red = {0x11, kRight1}}}},
++        {"sweep",
++         kSmallClub,
++         false,
++         {{.fade = 960, .blue = {0x01, kLeft1}, .yellow = {0x44, kRight1}},
++          {.fade = 960, .green = {0x10, kRight2}, .blue = {0x01, kLeft1}, .yellow = {0x44, kRight1}},
++          {.ticks = 960, .fade = 960}}},
++        {"silhouettes", kEverywhere, true, {{.green = kAll, .blue = {0xAA, kKick}}}},
++        {"silhouettes_spot", kArena | kSmallClub, true, {{.green = kAll, .blue = {0xAA, kKick}}}},
++        {"silhouettes_spot", kBigClub, false, {{.green = kAll, .blue = {0xAA, kKick}}}},
++        {"flare_fast", kEverywhere, true, {{.red = kAll, .green = kAll, .blue = kAll, .yellow = kAll}}},
++        {"flare_slow", kEverywhere, true, {{.red = kAll, .green = kAll, .blue = kAll, .yellow = kAll}}},
++        {"strobe_slow", kArena, false, {{.strobe = 1}}},
++        {"strobe_slow", kBigClub | kSmallClub, false, {{.ticks = 255, .fade = 15, .strobe = 1}, {.ticks = 525, .fade = 15}}},
++        {"strobe_fast", kArena, false, {{.strobe = 4}}},
++        {"strobe_fast", kBigClub | kSmallClub, false, {{.ticks = 150, .fade = 30, .strobe = 4}, {.ticks = 330, .fade = 30}}},
++    };
++    return presets;  // the blackouts are dark, and what a custom song made up
++}
++
++// The keyframe shown `ticks` after a preset that changes by itself began. The next one's lights come as it begins to
++// fade in.
++inline const Keyframe& KeyframeAt(const std::vector<Keyframe>& keyframes, float ticks) {
++    float all = 0;
++    for (const Keyframe& k : keyframes) all += k.ticks + k.fade;
++    if (all <= 0) return keyframes[0];
++    ticks = std::fmod(std::max(ticks, 0.0f), all);
++    for (size_t i = 0; i < keyframes.size(); ++i) {
++        if (ticks < keyframes[i].ticks) return keyframes[i];
++        ticks -= keyframes[i].ticks;
++        if (ticks < keyframes[i].fade) return keyframes[(i + 1) % keyframes.size()];
++        ticks -= keyframes[i].fade;
++    }
++    return keyframes[0];
++}
++
++// Whether a note is played at `beat`. A short one still shows.
++inline bool Plays(const std::vector<Note>& notes, float beat) {
++    constexpr float kShortest = 0.1f;
++    const auto next = std::upper_bound(notes.begin(), notes.end(), beat, [](float b, const Note& n) { return b < n.beat; });
++    if (next == notes.begin()) return false;
++    const Note& note = *std::prev(next);
++    return beat < std::max(note.end, note.beat + kShortest);
++}
++
++// A ring's lit LEDs at `beat` of a preset that began at `from`.
++inline u8 Lit(const Ring& ring, const Cues& cues, float from, float beat) {
++    const auto turned = [&](int by, float a_beat) {
++        return Turn(ring.leds, by * (int(std::floor(beat * a_beat)) - int(std::floor(from * a_beat))));
++    };
++    const auto follows = [&](Instrument instrument) { return Plays(cues.notes[instrument], beat) ? ring.leds : u8(0); };
++    switch (ring.does) {
++    case Does::kOff: return 0;
++    case Does::kOn: return ring.leds;
++    case Does::kLeft1: return turned(1, 1);
++    case Does::kLeft2: return turned(1, 2);
++    case Does::kLeft4: return turned(1, 4);
++    case Does::kRight1: return turned(-1, 1);
++    case Does::kRight2: return turned(-1, 2);
++    case Does::kRight4: return turned(-1, 4);
++    case Does::kGuitar: return follows(kGuitar);
++    case Does::kBass: return follows(kBass);
++    case Does::kKick: return follows(kKick);
++    case Does::kSnare: return follows(kSnare);
++    }
++    return 0;
++}
++
++// The last cue at or before `beat`, or null.
++inline const Cue* At(const std::vector<Cue>& cues, float beat) {
++    const auto next = std::upper_bound(cues.begin(), cues.end(), beat,
++                                       [](float b, const Cue& cue) { return b < cue.beat; });
++    return next == cues.begin() ? nullptr : &*std::prev(next);
++}
++
++// The preset shown at `beat`, and since when. A cue that is there twice and then changes ("intro", "intro", "verse")
++// is a fade from the second to the change, and the lights are the next preset's from its start, as in Rock Band 3. The
++// same cue again does not start its preset again.
++struct Shown {
++    std::string_view name;
++    float from = 0;
++};
++inline Shown PresetAt(const std::vector<Cue>& cues, float beat) {
++    constexpr float kLongestFade = 4.0f;  // more is a cue that is only repeated
++    Shown shown;
++    for (size_t i = 0; i < cues.size() && cues[i].beat <= beat; ++i) {
++        const auto show = [&](const Cue& cue) {
++            if (cue.value != shown.name) shown = {cue.value, cues[i].beat};
++        };
++        show(cues[i]);
++        const bool fades = i > 0 && i + 1 < cues.size() && cues[i - 1].value == cues[i].value &&
++                           cues[i + 1].beat - cues[i].beat <= kLongestFade;
++        if (fades) show(cues[i + 1]);
++    }
++    return shown;
++}
++
++// The keyframe the song's steps have come to since `from`. Each comes early by the fade of the keyframe it ends.
++inline size_t StepAt(const std::vector<Keyframe>& keyframes, const std::vector<Cue>& steps, float from, float beat) {
++    size_t at = 0;
++    auto step = std::upper_bound(steps.begin(), steps.end(), from, [](float b, const Cue& c) { return b < c.beat; });
++    for (; step != steps.end() && step->beat - keyframes[at].fade / 480.0f <= beat; ++step) {
++        if (step->value == "first") at = 0;
++        if (step->value == "next") at = (at + 1) % keyframes.size();
++        if (step->value == "prev") at = (at + keyframes.size() - 1) % keyframes.size();
++    }
++    return at;
++}
++
++inline Lights LightsAt(const Cues& cues, Venue venue, float beat) {
++    Lights l;
++    const Shown shown = PresetAt(cues.presets, beat);
++    const auto look = std::find_if(Presets().begin(), Presets().end(),
++                                   [&](const PresetLook& p) { return p.name == shown.name && (p.venues & venue); });
++    if (look != Presets().end()) {
++        const std::vector<Keyframe>& all = look->keyframes;
++        const Keyframe& keyframe = look->steps ? all[StepAt(all, cues.steps, shown.from, beat)]
++                                               : KeyframeAt(all, (beat - shown.from) * 480.0f);
++        const auto lit = [&](const Ring& ring) { return Lit(ring, cues, shown.from, beat); };
++        l.leds = {lit(keyframe.red), lit(keyframe.green), lit(keyframe.blue), lit(keyframe.yellow)};
++        l.strobe = keyframe.strobe;
++    }
++    const Cue* fog = At(cues.fog, beat);
++    l.fog = fog && fog->value == "on";
++    return l;
++}
++
++// --- The broadcast: "RB3E", a version, what it is, how long the rest is, whose it is, the rest ---
++
++inline constexpr u16 kBroadcastPort = 21070;
++
++enum class PacketType : u8 { kAlive = 0, kState = 1, kStageKit = 6 };
++
++inline std::vector<u8> Packet(PacketType type, std::string_view content) {
++    std::vector<u8> packet{'R', 'B', '3', 'E', 0, u8(type), u8(content.size()), 0xFF /* another platform */};
++    packet.insert(packet.end(), content.begin(), content.end());
++    return packet;
++}
++
++// A command of the Stage Kit's: which LEDs, and what it is for.
++struct Command {
++    u8 leds, what;
++    bool operator==(const Command&) const = default;
++};
++inline constexpr Command kAllOff{0, 0xFF};
++
++inline Command ColorCommand(const Lights& l, size_t color) {
++    constexpr std::array<u8, kColors> kWhat{0x80, 0x40, 0x20, 0x60};
++    return {l.leds[color], kWhat[color]};
++}
++inline Command FogCommand(const Lights& l) {
++    return {0, u8(l.fog ? 0x01 : 0x02)};
++}
++inline Command StrobeCommand(const Lights& l) {
++    return {0, u8(l.strobe ? 0x02 + l.strobe : 0x07)};
++}
++
++// What takes a kit from `before` to `now`. Some receivers take the end of the strobe for the end of every
++// light, so the lights come again after it.
++inline std::vector<Command> Changes(const Lights& before, const Lights& now) {
++    std::vector<Command> commands;
++    const bool strobe_ends = before.strobe && !now.strobe;
++    if (strobe_ends) commands.push_back(StrobeCommand(now));
++    for (size_t c = 0; c < kColors; ++c) {
++        if (strobe_ends || before.leds[c] != now.leds[c]) commands.push_back(ColorCommand(now, c));
++    }
++    if (now.strobe && before.strobe != now.strobe) commands.push_back(StrobeCommand(now));
++    if (before.fog != now.fog) commands.push_back(FogCommand(now));
++    return commands;
++}
++
++// All of `now` again, for who missed a packet, without anything that would be seen by who did not: not a strobe that
++// flashes, which would start over, nor its end while there are lights (above).
++inline std::vector<Command> Again(const Lights& now) {
++    std::vector<Command> commands;
++    if (!now.strobe && now.leds == decltype(now.leds){}) commands.push_back(StrobeCommand(now));
++    for (size_t c = 0; c < kColors; ++c) commands.push_back(ColorCommand(now, c));
++    commands.push_back(FogCommand(now));
++    return commands;
++}
++
++// --- WLED ---
++
++inline constexpr u16 kWledPort = 21324;
++inline constexpr size_t kChannels = 8 * kColors + 1;  // LED 1's red, green, blue, yellow, LED 2's ..., the strobe
++
++struct Wled {
++    std::array<std::vector<u8>, kChannels> leds;  // the device's LEDs that show a channel
++    std::array<u32, kColors + 1> colors{0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFFFFFF};  // the strobe's last
++};
++
++// Until it is changed: a strip of 144 LEDs, eight groups of 16 (two of red, green, blue and yellow each, twice), and the
++// strobe between most of them. 17 and 18 show nothing.
++// The launcher has the same (recomp_launcher/stage_kit.h).
++inline constexpr std::string_view kDefaultLeds =
++    "1+2+9+10,3+4+11+12,5+6+13+14,7+8+15+16,"
++    "19+20+27+28,21+22+29+30,23+24+31+32,25+26+33+34,"
++    "37+38+45+46,39+40+47+48,41+42+49+50,43+44+51+52,"
++    "55+56+63+64,57+58+65+66,59+60+67+68,61+62+69+70,"
++    "75+76+83+84,77+78+85+86,79+80+87+88,81+82+89+90,"
++    "93+94+101+102,95+96+103+104,97+98+105+106,99+100+107+108,"
++    "111+112+119+120,113+114+121+122,115+116+123+124,117+118+125+126,"
++    "129+130+137+138,131+132+139+140,133+134+141+142,135+136+143+144,"
++    "35+36+53+54+71+72+73+74+91+92+109+110+127+128";
++
++// "1,2,3+40,8-11,-,...": the channels' LEDs in their order, "-" for none; those left out at the end have none. "" is
++// kDefaultLeds; the strip's first LED is 1. Nothing when it is something else.
++inline std::optional<std::array<std::vector<u8>, kChannels>> ParseLeds(std::string_view text) {
++    std::array<std::vector<u8>, kChannels> out;
++    std::string plain;
++    for (const char c : text) {
++        if (c != ' ') plain += c;
++    }
++    if (plain.empty()) plain = kDefaultLeds;
++    size_t channel = 0, at = 0;
++    const auto number = [&]() -> int {
++        int n = -1;
++        while (at < plain.size() && plain[at] >= '0' && plain[at] <= '9') {
++            n = std::max(n, 0) * 10 + (plain[at++] - '0');
++            if (n > 256) return -1;
++        }
++        return n;
++    };
++    while (true) {
++        if (channel == kChannels) return std::nullopt;
++        if (at < plain.size() && plain[at] == '-') {
++            ++at;
++        } else {
++            while (true) {
++                const int first = number();
++                int last = first;
++                if (at < plain.size() && plain[at] == '-') ++at, last = number();
++                if (first < 1 || last < first) return std::nullopt;
++                for (int led = first; led <= last; ++led) out[channel].push_back(u8(led - 1));  // WLED's first is 0
++                if (at == plain.size() || plain[at] != '+') break;
++                ++at;
++            }
++        }
++        ++channel;
++        if (at == plain.size()) return out;
++        if (plain[at++] != ',') return std::nullopt;
++    }
++}
++
++// "FF0000,00FF00,0000FF,FFFF00,FFFFFF": red's, green's, blue's, yellow's and the strobe's; "" is these.
++inline std::optional<std::array<u32, kColors + 1>> ParseColors(std::string_view text) {
++    std::array<u32, kColors + 1> out = Wled{}.colors;
++    std::string digits;
++    size_t count = 0;
++    const auto take = [&] {
++        if (digits.size() != 6 || count == out.size()) return false;
++        out[count++] = u32(std::stoul(digits, nullptr, 16));
++        digits.clear();
++        return true;
++    };
++    for (const char c : text) {
++        if (c == ' ' || c == '#') continue;
++        if (c == ',') {
++            if (!take()) return std::nullopt;
++        } else if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
++            digits += c;
++        } else {
++            return std::nullopt;
++        }
++    }
++    if (digits.empty() && count == 0) return out;
++    return take() && count == out.size() ? std::optional(out) : std::nullopt;
++}
++
++// WLED's WARLS packet: every LED of the device that shows a channel, with its colour. It holds them for two seconds, then
++// goes back to what it showed. An LED of several channels has their colours together.
++inline std::vector<u8> WledPacket(const Wled& device, const Lights& l, bool strobe_lit) {
++    std::array<std::optional<u32>, 256> leds;
++    for (size_t channel = 0; channel < kChannels; ++channel) {
++        const bool strobe = channel == kChannels - 1;
++        const size_t color = strobe ? size_t(kColors) : channel % kColors;
++        const bool lit = strobe ? strobe_lit : (l.leds[color] >> (channel / kColors) & 1) != 0;
++        const u32 rgb = lit ? device.colors[color] : 0;
++        for (const u8 led : device.leds[channel]) {
++            const u32 had = leds[led].value_or(0);
++            u32 both = 0;
++            for (const u32 part : {0xFF0000u, 0x00FF00u, 0x0000FFu}) both |= std::max(had & part, rgb & part);
++            leds[led] = both;
++        }
++    }
++    std::vector<u8> packet{1 /* WARLS */, 2 /* seconds */};
++    for (size_t led = 0; led < leds.size(); ++led) {
++        if (!leds[led]) continue;
++        const u32 rgb = *leds[led];
++        packet.insert(packet.end(), {u8(led), u8(rgb >> 16), u8(rgb >> 8), u8(rgb)});
++    }
++    return packet;
++}
++
++// Half of the strobe's cycle in ms.
++inline u64 StrobeHalfMs(u8 strobe) {
++    constexpr std::array<u64, 5> kHalf{0, 450, 300, 200, 125};
++    return kHalf[std::min<size_t>(strobe, 4)];
++}
++
++// "192.168.1.20, wled.local": the addresses of a list.
++inline std::vector<std::string> Addresses(std::string_view text) {
++    std::vector<std::string> out(1);
++    for (const char c : text) {
++        if (c == ' ' || c == ',' || c == ';') {
++            if (!out.back().empty()) out.emplace_back();
++        } else {
++            out.back() += c;
++        }
++    }
++    if (out.back().empty()) out.pop_back();
++    return out;
++}
++
++} // namespace rb4::StageKit
+-- 
+2.43.0
+

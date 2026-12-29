@@ -28,6 +28,7 @@
 #include "launcher_log.h"
 #include "launcher_version.h"
 #include "midi_kit.h"
+#include "net.h"
 #include "resources.h"
 #include "ui/backdrop.h"
 #include "ui/board.h"
@@ -660,6 +661,36 @@ void App::GameStarted() {
     profiles::SaveProfile(store_, *profile);
   }
   BeginSession();
+  WledPower(true);
+}
+
+void App::WledPower(bool on) {
+  if (on) {
+    wled_on_.clear();
+    bool wled = false, power = false;
+    for (size_t i = 0; i < game::kToggles.size(); ++i) {
+      const std::string_view cvar = game::kToggles[i].cvar;
+      if (cvar == "rb4_stage_kit_wled") wled = settings_.o.toggles[i];
+      if (cvar == "rb4_wled_power") power = settings_.o.toggles[i];
+    }
+    if (wled && power) wled_on_ = stage_kit::WithoutSpaces(settings_.o.wled_address);
+  }
+  if (wled_on_.empty()) return;
+  wled_power_ = std::async(std::launch::async, [on, address = wled_on_, before = std::move(wled_power_)] {
+    if (before.valid()) before.wait();
+    // WLED's HTTP API: T=1 is on, at the brightness it had, and T=0 off. Twice, as Wi-Fi may lose one.
+    net::Response answer;
+    for (int i = 0; i < 2 && answer.status != 200; ++i) {
+      answer = net::Get("http://" + address + (on ? "/win&T=1" : "/win&T=0"), nullptr, 3);
+    }
+    if (answer.status == 200) {
+      Log("WLED: %s turned %s", address.c_str(), on ? "on" : "off");
+    } else {
+      Log("WLED: %s not turned %s: %s", address.c_str(), on ? "on" : "off",
+          answer.status ? ("status " + std::to_string(answer.status)).c_str() : answer.error.c_str());
+    }
+  });
+  if (!on) wled_on_.clear();
 }
 
 void App::StartFailed(std::string why, std::string code) {
@@ -673,6 +704,7 @@ void App::GameExited(uint32_t exit_code) {
   game_running_ = false;
   cancel_start_ = false;
   game_exit_code_ = exit_code;
+  WledPower(false);
   // The game's own rows as the game left them in the options file (its in-game menu changes them while it runs).
   ReloadGameRows(settings_);
   CountSession(true);
@@ -703,7 +735,7 @@ const char* PageName(Page page) {
       "Controls",
       "Settings: Display",
       "Settings: Graphics", "Settings: Effects", "Settings: Audio", "Settings: Game", "Settings: Online",
-      "Settings: Updates", "Settings: Saves",
+      "Settings: Stage Kit", "Settings: Updates", "Settings: Saves",
       "Profiles",       "Profile",       "Profile: a game",   "Profile: edit",
       "DLC: Import",    "DLC: a game",   "DLC: Custom",   "DLC: Custom characters", "DLC: Custom songs",
       "Convert",        "Controls: Glyphs", "Mods: Characters", "Online"};
@@ -717,6 +749,7 @@ void App::WaitForTasks() {
   WaitLogged(data_import_task_, "the data move");
   WaitLogged(achievement_list_copy_, "the achievements' list for the other launchers");
   WaitLogged(update_check_, "the update check");
+  WaitLogged(wled_power_, "the WLED device");
   WaitLogged(iso_check_, "the ISO check");
   WaitLogged(dlc_scan_, "the DLC folder's reading");
   WaitLogged(dlc_freeing_, "the DLC copies' removal");
@@ -732,6 +765,7 @@ void App::WaitForTasks() {
   if (clone_hero_conversion_.Get().state == Conversion::State::kRunning) {
     Log("closing: the Clone Hero library's making stopped");
     clone_hero_conversion_.Cancel();
+    SaveCloneHeroIndex(exe_dir_, clone_hero_conversion_.Get(), clone_hero_saved_);
   }
   WaitLogged(characters_read_, "the characters' reading");
   // A conversion stops (its song's Onyx with it); the package it was making is not written.
@@ -759,6 +793,7 @@ void App::Navigate(Page page, bool focus) {
   }
   StopListening();
   SetRowEditing(0);
+  wled_lights_open_ = false;
   // Settings > Saves: the profile's backups read again each time it opens (another profile may be current).
   if (page == Page::kSaves && page_ != page) backups_loaded_ = false;
   page_ = page;
@@ -1059,6 +1094,7 @@ void App::FrameContents(ImVec2 size) {
     case Page::kAudio:
     case Page::kGame:
     case Page::kOnline:
+    case Page::kStageKit:
     case Page::kUpdates:
     case Page::kSaves:
       BoardPage(size);
@@ -1133,7 +1169,7 @@ void App::FrameContents(ImVec2 size) {
       // PLAY is the page's default button: Enter plays while no control shows the focus (ImGui would not activate
       // it then).
       result_ = Result::kPlay;
-    } else if (board && page_ != Page::kProfileEdit && !g.NavCursorVisible &&
+    } else if (board && page_ != Page::kProfileEdit && !wled_lights_open_ && !g.NavCursorVisible &&
                (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))) {
       // As Play on Home: the page's first control, while none shows the focus.
       ImGui::ActivateItemByID(last_page_focus_);
@@ -1146,6 +1182,8 @@ void App::FrameContents(ImVec2 size) {
         // From a page's list back to its first column (the Settings tab's categories).
         RequestFocus(back_focus_);
         ImGui::SetNavCursorVisible(true);
+      } else if (wled_lights_open_ && wled_typing_) {
+        // Escape leaves the field; what is typed in the others stays.
       } else if (page_ == Page::kPlay) {
         AskQuit();  // launcher 3.22: asked first
       } else {

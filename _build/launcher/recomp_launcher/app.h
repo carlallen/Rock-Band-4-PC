@@ -48,6 +48,7 @@ namespace launcher {
 struct OptionRow;
 }
 #include "settings.h"
+#include "stage_kit.h"
 #include "texts.h"
 #include "ui/ui.h"
 
@@ -663,6 +664,11 @@ class App {
   std::string update_url_;     // game::kReleasesApi, or --launcher_update_url for a test; empty: no updates
   std::string updated_from_;   // --launcher_updated_from: this start follows an update from that version
   std::future<UpdateCheck> update_check_;
+  // Settings > Stage Kit > Automatically turn on/off (Rock Band 4): the WLED device on while the game runs. Told on a
+  // thread of its own, one after the other.
+  void WledPower(bool on);
+  std::string wled_on_;  // the device turned on for the game, to turn off after it
+  std::future<void> wled_power_;
   std::optional<UpdateCheck> updates_;
   Update update_;
   OnlineRun online_;           // the Online tab's switch (Options::online_play)
@@ -888,6 +894,8 @@ class App {
   bool clone_hero_remove_others_ = false;  // the next reading removes the songs of folders chosen before
   bool clone_hero_rescan_ = false;  // the folder changed while it was read or made: again after
   Conversion::State clone_hero_seen_ = Conversion::State::kIdle;
+  std::set<size_t> clone_hero_saved_;                          // the songs of this conversion that the index has already
+  std::chrono::steady_clock::time_point clone_hero_saved_at_;  // and when it was looked at for them
   std::string convert_notice_;
   bool convert_notice_error_ = false;
   int convert_focus_kind_ = 0;  // the footer's hints: 0 a button, 1 a song to convert, 2 a song converted
@@ -1031,6 +1039,13 @@ class App {
   void ProfileGames(const ImRect& window, const ImRect& body);
   void ProfileGamePage(const ImRect& window);
   void ProfileEditPage(const ImRect& window);
+  // Settings > Stage Kit > Colors and LEDs (Rock Band 4; page_wled.cpp): what is typed there, until it is saved.
+  void OpenWledLights();
+  void WledLightsBoard(const ImRect& area);
+  bool wled_lights_open_ = false;
+  bool wled_typing_ = false;  // in a field as the frame began
+  std::array<std::string, stage_kit::kColors> wled_color_fields_;
+  std::array<std::string, stage_kit::kChannels> wled_led_fields_;
   bool profile_games_focused_ = false;  // one of the games' buttons has the focus
   void OpenProfileEdit();
   // The edit page empty, creating another profile.

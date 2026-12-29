@@ -297,6 +297,8 @@ void App::PollCloneHero() {
         if (clone_hero_conversion_.Start(forgetool, CloneHeroData(exe_dir_) / "work", DlcFolder(exe_dir_),
                                          std::move(scan.to_make))) {
           clone_hero_seen_ = Conversion::State::kRunning;
+          clone_hero_saved_.clear();
+          clone_hero_saved_at_ = std::chrono::steady_clock::now();
         }
       }
     } else if (clone_hero_rescan_) {
@@ -305,9 +307,14 @@ void App::PollCloneHero() {
     }
   }
   const Conversion::State state = clone_hero_conversion_.Get().state;
+  if (state == Conversion::State::kRunning &&
+      std::chrono::steady_clock::now() - clone_hero_saved_at_ > std::chrono::seconds(10)) {
+    SaveCloneHeroIndex(exe_dir_, clone_hero_conversion_.Get(), clone_hero_saved_);
+    clone_hero_saved_at_ = std::chrono::steady_clock::now();
+  }
   if (clone_hero_seen_ == Conversion::State::kRunning && state != Conversion::State::kRunning) {
     const Conversion::Progress progress = clone_hero_conversion_.Get();
-    SaveCloneHeroIndex(exe_dir_, progress);
+    SaveCloneHeroIndex(exe_dir_, progress, clone_hero_saved_);
     int made = 0, failed = 0;
     for (const Conversion::Song& song : progress.songs) {
       made += song.state == Conversion::SongState::kDone;

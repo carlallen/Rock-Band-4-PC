@@ -17,6 +17,7 @@ using std::chrono::seconds;
 
 constexpr uint32_t kMaxSongs = 20;
 constexpr size_t kOptions = 4;  // one for each color
+constexpr uint32_t kMore = 0;   // the "song" of the option for four other ones, always the last: the orange button
 constexpr size_t kAskFor = 24;  // songs, to have that many which everybody has notes for
 constexpr auto kAnswerTime = seconds{5};
 constexpr auto kVoteTime = seconds{20};
@@ -68,6 +69,14 @@ bool Room::OnShowMessage(std::string_view name, RakNet::BitStream& data, MemberE
         if (show.on && IsLeader(member)) {
             show.songs = message.songs; // 0: this song is its last
         }
+        return true;
+    }
+    if (name == "RB4PC_ShowMore") {
+        ShowLength message;
+        if (!Read(data, message)) {
+            return false;
+        }
+        member.shows_more = message.songs != 0;
         return true;
     }
     const bool asked = name == "RB4PC_ShowSongs";
@@ -136,12 +145,17 @@ void Room::StartShow() {
 void Room::AskShowSongs() {
     const auto pick = [&] {
         SongIds past = show.past;
+        past.insert(past.end(), show.skipped.begin(), show.skipped.end());
         std::sort(past.begin(), past.end());
         show.asked.clear();
         std::set_difference(shared.begin(), shared.end(), past.begin(), past.end(),
                             std::back_inserter(show.asked));
     };
     pick();
+    if (show.asked.empty()) { // all offered
+        show.skipped.clear();
+        pick();
+    }
     if (show.asked.empty()) { // all played: from the start again
         show.past.clear();
         pick();
@@ -191,6 +205,11 @@ void Room::OfferShowSongs() {
         BackToGreenRoom(kNobody, GreenRoomReason::Error);
         return;
     }
+    // "More", when there are others and every game can show it.
+    if (shared.size() > show.options.size() &&
+        std::all_of(band_members.begin(), band_members.end(), [](const auto* m) { return m->shows_more; })) {
+        show.options.push_back({.song = kMore, .name = "More"});
+    }
     show.step = Show::Step::Voting;
     show.until = Clock::now() + kVoteTime;
     SendVote(kUnset);
@@ -232,19 +251,27 @@ void Room::EndVote() {
     const size_t most = *std::max_element(votes.begin(), votes.end());
     std::vector<size_t> first;
     for (size_t i = 0; i < votes.size(); ++i) {
-        if (votes[i] == most) {
+        if (votes[i] == most && (most > 0 || show.options[i].song != kMore)) {
             first.push_back(i);
         }
     }
     const size_t winner = first[random() % first.size()];
     const Show::Option& option = show.options[winner];
-    show.past.push_back(option.song);
+    const bool more = option.song == kMore;
+    if (!more) {
+        show.past.push_back(option.song);
+        show.skipped.clear();
+    }
     show.step = Show::Step::Revealing;
     show.winner = winner;
     show.until = Clock::now() + (votes.size() - std::count(votes.begin(), votes.end(), 0) > 1
                                      ? milliseconds{kRevealOfSeveral}
                                      : kReveal);
     SendVote(static_cast<uint32_t>(winner));
+    if (more) {
+        Emit("show_more", session, "\"votes\":" + std::to_string(most));
+        return;
+    }
     Emit("show_song", session,
          "\"song\":" + JsonString(LogSafe(option.name)) + Number("id", option.song) + Number("votes", most) +
              Number("place", show.played + 1) + Number("of", show.songs));
@@ -252,6 +279,15 @@ void Room::EndVote() {
 
 void Room::LoadShowSong() {
     const Show::Option& option = show.options[show.winner];
+    if (option.song == kMore) {
+        for (const Show::Option& each : show.options) {
+            if (each.song != kMore) {
+                show.skipped.push_back(each.song);
+            }
+        }
+        AskShowSongs();
+        return;
+    }
     show.step = Show::Step::Loading;
     show.until = Clock::now() + kLoadTime;
     setlist = {{option.name, option.song, members.front().join.account}};
