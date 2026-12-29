@@ -320,7 +320,7 @@ bool App::Busy() const {
          std::chrono::steady_clock::now() < notice_until_ || achievements_loading_.valid() ||
          std::chrono::steady_clock::now() < settings_moving_until_ ||
          profile_games_loading_.valid() ||
-         game_running_ || (page_ == Page::kOnlineTab && settings_.o.online_play) || update_check_.valid() || updating || dlc_scan_.valid() || dlc_listing_.valid() ||
+         hue_.Running() || game_running_ || (page_ == Page::kOnlineTab && settings_.o.online_play) || update_check_.valid() || updating || dlc_scan_.valid() || dlc_listing_.valid() ||
          dlc_freeing_.valid() || dlc_free_confirm_ || dlc_search_.valid() ||
          dlc_install_.Get().state == DlcInstall::State::kRunning || mic_meter_.stream || preparing_ ||
          mod_packs_scan_.valid() || mod_pack_adding_.valid() ||
@@ -351,6 +351,7 @@ std::string App::BusyReasons() const {
   add(std::chrono::steady_clock::now() < settings_moving_until_, "the Settings rows moving");
   add(achievements_loading_.valid(), "the achievements' reading");
   add(profile_games_loading_.valid(), "the profile's games");
+  add(hue_.Running(), "the Hue bridge");
   add(game_running_, "the game");
   add(update_check_.valid(), "the update check");
   add(update == Update::State::kDownloading || update == Update::State::kVerifying ||
@@ -540,6 +541,7 @@ void App::ReleaseTextures() {
   if (home_logo_ != ImTextureID_Invalid) ui::gfx::DestroyTexture(home_logo_);
   home_logo_ = ImTextureID_Invalid;
   home_logo_shown_ = -1;
+  home_logo_waiting_ = false;
   module_->ReleaseTextures();
   for (ProfileGame& game : profile_games_) {
     ui::gfx::DestroyTexture(game.picture);
@@ -689,6 +691,19 @@ void App::WledPower(bool on) {
   if (!on) wled_on_.clear();
 }
 
+void App::PollHue() {
+  HueConnection::Status status;
+  if (!hue_.TakeNew(&status)) return;
+  settings_.o.hue_address = status.address;
+  settings_.o.hue_key = status.key;
+  settings_.o.hue_client_key = status.client_key;
+  // An area typed for another bridge: the first of this one.
+  const bool has = std::any_of(status.areas.begin(), status.areas.end(),
+                               [&](const HueConnection::Area& area) { return area.name == settings_.o.hue_area; });
+  if (status.areas_known && !has) settings_.o.hue_area.clear();
+  Changed();
+}
+
 void App::StartFailed(std::string why, std::string code) {
   start_error_ = std::move(why);
   start_error_code_ = std::move(code);
@@ -746,6 +761,7 @@ void App::WaitForTasks() {
   WaitLogged(achievement_list_copy_, "the achievements' list for the other launchers");
   WaitLogged(update_check_, "the update check");
   WaitLogged(wled_power_, "the WLED device");
+  hue_.Stop();
   WaitLogged(iso_check_, "the ISO check");
   WaitLogged(dlc_scan_, "the DLC folder's reading");
   WaitLogged(dlc_freeing_, "the DLC copies' removal");
@@ -951,6 +967,7 @@ void App::FrameContents(ImVec2 size) {
   PollAchievements();
   PollProfileGames();
   PollUpdates();
+  PollHue();
   PollDlc();
   PollModPacks();
   PollConvert();

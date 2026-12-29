@@ -1,0 +1,1787 @@
+From 47815782d1846309e41583823feca8590d88a10f Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 09:36:07 -0800
+Subject: [PATCH] rb4native: AMD FSR 3.1 smooths the note tracks and the menus'
+ backgrounds too
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |   2 +
+ src/rb4/launcher_mode.h                       |   7 +-
+ src/rb4/renderer/backend.cpp                  |  25 +-
+ src/rb4/renderer/gpu.cpp                      |  79 +-
+ src/rb4/renderer/gpu.h                        |   5 +-
+ src/rb4/renderer/stage.cpp                    |  23 +-
+ src/rb4/renderer/stage.h                      |  12 +-
+ src/rb4/renderer/temporal.cpp                 |  81 +-
+ src/rb4/renderer/temporal.h                   |  31 +-
+ src/rb4/renderer/tracks.cpp                   | 798 ++++++++++++++++++
+ src/rb4/renderer/tracks.h                     |  59 ++
+ src/rb4native/host/settings_page.cpp          |   2 +-
+ src/rb4native/host/stage.cpp                  |  53 +-
+ src/video_core/host_shaders/CMakeLists.txt    |   4 +
+ src/video_core/host_shaders/rb4_motion.vert   |   3 +-
+ .../host_shaders/rb4_motion_track.frag        |  22 +
+ src/video_core/host_shaders/rb4_tracks.comp   |  50 ++
+ 17 files changed, 1189 insertions(+), 67 deletions(-)
+ create mode 100644 src/rb4/renderer/tracks.cpp
+ create mode 100644 src/rb4/renderer/tracks.h
+ create mode 100644 src/video_core/host_shaders/rb4_motion_track.frag
+ create mode 100644 src/video_core/host_shaders/rb4_tracks.comp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5b2431a6..3bbc7683 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -980,6 +980,8 @@ set(SHADPS4_OBJECT_SOURCES
+     src/rb4/renderer/stage.h
+     src/rb4/renderer/temporal.cpp
+     src/rb4/renderer/temporal.h
++    src/rb4/renderer/tracks.cpp
++    src/rb4/renderer/tracks.h
+     src/rb4/trophy_list.cpp
+     src/rb4/controller_remap.cpp
+     src/rb4/controller_remap.h
+diff --git a/src/rb4/launcher_mode.h b/src/rb4/launcher_mode.h
+index e14fb6ec..e3b60737 100644
+--- a/src/rb4/launcher_mode.h
++++ b/src/rb4/launcher_mode.h
+@@ -98,9 +98,10 @@ struct LauncherGraphics {
+     // Not over 120 pictures a second, where the card does not rest: at 240 it held a picture up for 14 ms twice a second
+     // (2026-12-27, the same card; none without Reflex, and the delay to the screen was the same).
+     int reflex = 0;
+-    // rb4_fsr3: AMD FSR 3.1 smooths the venue, the band and the crowd from several pictures (rb4/renderer/temporal.h);
+-    // "native": drawn in the picture's size; "quality", "balanced" and "performance": in one 1.5, 1.7 and 2 times
+-    // smaller, which it enlarges (fsr3_scale).
++    // rb4_fsr3: AMD FSR 3.1 smooths the venue, the band and the crowd, the menus' background (rb4/renderer/temporal.h)
++    // and the note tracks (rb4/renderer/tracks.h) from several pictures; "native": drawn in the picture's size;
++    // "quality", "balanced" and "performance": in one 1.5, 1.7 and 2 times smaller, which it enlarges (fsr3_scale), but
++    // for the note tracks, which are always drawn in the picture's.
+     // rb4_fsr3_sharpness, 0 to 1: how much of what that softens is sharpened again.
+     bool fsr3 = false;
+     float fsr3_scale = 1.0f;
+diff --git a/src/rb4/renderer/backend.cpp b/src/rb4/renderer/backend.cpp
+index 8238658a..d1e1d374 100644
+--- a/src/rb4/renderer/backend.cpp
++++ b/src/rb4/renderer/backend.cpp
+@@ -144,7 +144,7 @@ struct Mesh {
+     u64 vertex_count = 0, index_count = 0;
+     bool wide_indices = false;
+     bool stale_vertices = true, stale_indices = true;
+-    std::array<float, 6> bounds{}; // lowest, then highest x, y and z: for ray tracing
++    std::array<float, 6> bounds{}; // lowest, then highest x, y and z
+ };
+ struct Storage {
+     Gpu::BufferRef banks[2];
+@@ -645,18 +645,17 @@ void PS4_SYSV_ABI DrawMesh(void* object, void*, const Instances* instances,
+             m.vertices = data ? Gpu::CreateBuffer(Gpu::BufferUse::Vertex, data,
+                                                   m.vertex_count * Gpu::VertexStride(vertex_type))
+                               : nullptr;
+-            if (data && m.vertex_count && LauncherPicture().ray_tracing) {
+-                for (u32 k = 0; k < 3; ++k) {
+-                    float low = std::numeric_limits<float>::max(), high = -low;
+-                    for (u64 i = 0; i < m.vertex_count; ++i) {
+-                        float value;
+-                        std::memcpy(&value,
+-                                    static_cast<const u8*>(data) + i * Gpu::VertexStride(vertex_type) + k * 4, 4);
+-                        low = std::min(low, value);
+-                        high = std::max(high, value);
++            if (data && m.vertex_count) {
++                constexpr float kMost = std::numeric_limits<float>::max();
++                m.bounds = {kMost, kMost, kMost, -kMost, -kMost, -kMost};
++                const auto* at = static_cast<const u8*>(data);
++                for (u64 i = 0; i < m.vertex_count; ++i, at += Gpu::VertexStride(vertex_type)) {
++                    std::array<float, 3> place;
++                    std::memcpy(place.data(), at, sizeof(place));
++                    for (u32 k = 0; k < 3; ++k) {
++                        m.bounds[k] = std::min(m.bounds[k], place[k]);
++                        m.bounds[k + 3] = std::max(m.bounds[k + 3], place[k]);
+                     }
+-                    m.bounds[k] = low;
+-                    m.bounds[k + 3] = high;
+                 }
+             }
+         }
+@@ -995,7 +994,7 @@ void PS4_SYSV_ABI SubmitFrame(void*) {
+         repeated = std::exchange(g_repeat, false) && !repeated && last && last != picture &&
+                    Gpu::SameShape(last, Gpu::DescOf(picture));
+         if (repeated) {
+-            Gpu::CopyImage(last, picture);
++            Gpu::CopyPart(last, 0, 0, picture);
+         }
+         last = picture;
+     }
+diff --git a/src/rb4/renderer/gpu.cpp b/src/rb4/renderer/gpu.cpp
+index c3d6cc92..3b1163d0 100644
+--- a/src/rb4/renderer/gpu.cpp
++++ b/src/rb4/renderer/gpu.cpp
+@@ -30,6 +30,7 @@
+ #include "rb4/renderer/programs.h"
+ #include "rb4/renderer/raytrace.h"
+ #include "rb4/renderer/temporal.h"
++#include "rb4/renderer/tracks.h"
+ #include "video_core/host_shaders/rb4_smaller_comp.h"
+ #include "video_core/host_shaders/rb4_stage_comp.h"
+ 
+@@ -704,6 +705,7 @@ struct StageState {
+     std::array<Resource, kMaxWritable> writable;
+     std::array<vk::Sampler, kMaxSamplers> samplers;
+     std::array<vk::DescriptorBufferInfo, kMaxConstants> constants;
++    std::array<const void*, kMaxConstants> constants_data{}; // the engine's own copy
+ };
+ std::array<StageState, kNumStages> g_stages;
+ 
+@@ -1137,6 +1139,15 @@ void NoteResources(StageIndex stage) {
+     Note("{}", line);
+ }
+ 
++constexpr u32 kCamera = 2, kBones = 4; // constants
++
++// Of what is drawn to.
++std::pair<u32, u32> TargetSize() {
++    const auto& t = g_state.targets;
++    const Image* image = t.colors.empty() ? t.depth.image.get() : t.colors[0].image.get();
++    return image ? std::pair{image->desc.width, image->desc.height} : std::pair{0u, 0u};
++}
++
+ vk::DescriptorSet WriteSet(StageIndex stage) {
+     auto& s = g_stages[stage];
+     const Program& program = *s.program;
+@@ -1161,8 +1172,11 @@ vk::DescriptorSet WriteSet(StageIndex stage) {
+             const u32 slot = r.slot + i;
+             switch (r.kind) {
+             case ResourceKind::Constants: {
+-                const auto info = slot < kMaxConstants ? s.constants[slot]
+-                                                       : vk::DescriptorBufferInfo{};
++                auto info = slot < kMaxConstants ? s.constants[slot] : vk::DescriptorBufferInfo{};
++                if (slot == kCamera && Tracks::Drawing()) {
++                    const auto [width, height] = stage == kCompute ? std::pair{0u, 0u} : TargetSize();
++                    info = Tracks::Camera(info, static_cast<const float*>(s.constants_data[slot]), width, height);
++                }
+                 buffers.push_back(info.buffer ? info
+                                               : vk::DescriptorBufferInfo{.range = vk::WholeSize});
+                 break;
+@@ -1788,6 +1802,11 @@ vk::CommandBuffer EndPass() {
+ void OrderPass() {
+     OrderPasses();
+ }
++vk::ImageView DepthTestView(const ImageRef& image) {
++    Require(*image, Use::DepthRead);
++    return image->View(vk::ImageViewType::e2D, Aspects(image->desc.format), false, 0, 1, 1);
++}
++
+ void DumpPicture(const ImageRef& image, const char* what) {
+     if (g_dump.active) {
+         Note("{}", what);
+@@ -2245,7 +2264,6 @@ void SetSampler(StageIndex stage, u32 slot, u32 wrap, u32 filter) {
+ namespace {
+ // The vertex program's camera and the first of its skeleton's bones while the venue is smoothed (temporal.h): a copy
+ // that is quick to read, as the GPU's is in its own memory.
+-constexpr u32 kCamera = 2, kBones = 4;
+ struct {
+     std::array<float, 264> camera;
+     std::array<float, 12> bone;
+@@ -2267,6 +2285,7 @@ void SetConstants(StageIndex stage, u32 slot, vk::Buffer buffer, u64 offset, u64
+             KeepQuickData(slot, data, size);
+         }
+         KeepConstants(stage, slot, data, size);
++        g_stages[stage].constants_data[slot] = data;
+         g_stages[stage].constants[slot] = {buffer, offset, std::min<u64>(size, 65536)};
+     }
+ }
+@@ -2595,6 +2614,50 @@ private:
+     vk::DescriptorBufferInfo m_camera;
+ };
+ 
++// A draw of a note track's, for tracks.h.
++void ShowTrack(const Draw& draw, const Program* pixel) {
++    if (draw.mesh_bounds) {
++        Tracks::Cover(draw.mesh_bounds, static_cast<const u8*>(draw.instances), draw.instance_count);
++    }
++    // (Its glows are light over what is there, which keeps its motion.)
++    const bool glows = g_state.blend == 1 || g_state.blend == 6 || g_state.blend == 8 || g_state.blend == 11;
++    if (!draw.mesh_vertices || draw.primitive != 3 || !g_state.targets.depth.image || glows) {
++        return;
++    }
++    const auto& stage = g_stages[kPixel];
++    constexpr u32 kEffects = 6, kSkin = 7, kMaterial = 8, kScrolled = 14 * 4; // track_skin_swap.sgraph
++    const auto* material = pixel && pixel->highway ? ConstantsData(stage.constants[kMaterial]) : nullptr;
++    const bool surface = material && stage.constants[kMaterial].range > kScrolled * 4;
++    const auto pictured = [&](u32 slot) {
++        const auto& image = stage.textures[slot].image;
++        return image && !image->desc.name.ends_with("black_texture.bmp") && image->desc.name != "black";
++    };
++    using Surface = Tracks::Drawn::Surface;
++    Tracks::Capture({.vertices = *draw.mesh_vertices,
++                     .indices = *draw.mesh_indices,
++                     .vertex_type = draw.vertex_type,
++                     .first_index = draw.first_index,
++                     .index_count = draw.index_count,
++                     .wide_indices = draw.wide_indices,
++                     .cull = g_state.cull == 1   ? vk::CullModeFlagBits::eBack
++                             : g_state.cull == 2 ? vk::CullModeFlagBits::eFront
++                                                 : vk::CullModeFlagBits::eNone,
++                     .front = g_state.counter_clockwise ? vk::FrontFace::eCounterClockwise : vk::FrontFace::eClockwise,
++                     .instances = static_cast<const u8*>(draw.instances),
++                     .instance_count = draw.instance_count,
++                     .depth_test = g_state.depth != 0,
++                     .stencil_test = g_state.stencil >= 2,
++                     .stencil_compare = g_state.stencil <= 3   ? vk::CompareOp::eEqual
++                                        : g_state.stencil == 4 ? vk::CompareOp::eNotEqual
++                                                               : vk::CompareOp::eLessOrEqual,
++                     .stencil_reference = g_state.stencil_reference,
++                     .stencil_read = g_state.stencil_read,
++                     .surface = !surface ? Surface::No
++                                : pictured(kSkin) || pictured(kEffects) ? Surface::Picture
++                                                                      : Surface::Pattern,
++                     .scrolled = surface ? material[kScrolled] : 0.0f});
++}
++
+ } // namespace
+ 
+ void DrawMesh(const Draw& draw) {
+@@ -2612,6 +2675,10 @@ void DrawMesh(const Draw& draw) {
+     const Highway highway(pixel);
+     const Smoothed smoothed(vertex, pixel);
+     const ToldSmaller told({kVertex, kPixel}, draw.vertex_type == 1 && (draw.indices ? draw.index_count : draw.vertex_count) == 3);
++    if (Tracks::Drawing()) {
++        const auto [width, height] = TargetSize();
++        Tracks::See(width, height, t.depth.image, static_cast<const float*>(g_stages[kVertex].constants_data[kCamera]));
++    }
+     if (Rt::On()) {
+         SetRays(kPixel);
+     }
+@@ -2778,6 +2845,9 @@ void DrawMesh(const Draw& draw) {
+                                .bones = bones,
+                                .bones_data = (draw.vertex_type & 3) == 3 ? QuickData(kBones) : nullptr});
+         }
++        if (Tracks::Drawing() && draw.instances) {
++            ShowTrack(draw, pixel);
++        }
+         // What is cut out of a card by its texture (hair, nets) would be the whole card to a ray.
+         if (Rt::Wanted() && draw.mesh_vertices && draw.instances && WritesDepth() && !(pixel && pixel->cut_out) &&
+             (draw.vertex_type & 3) >= 2 && std::ranges::any_of(t.colors, [](const Target& c) {
+@@ -3043,7 +3113,7 @@ void CopyToMemory(const ImageRef& image, std::vector<u8>& pixels) {
+     std::memcpy(pixels.data(), buffer->mapped, pixels.size());
+ }
+ 
+-void CopyImage(const ImageRef& from, const ImageRef& to) {
++void CopyPart(const ImageRef& from, u32 x, u32 y, const ImageRef& to) {
+     const auto commands = Commands();
+     EndRendering();
+     Require(*from, Use::CopyFrom);
+@@ -3051,6 +3121,7 @@ void CopyImage(const ImageRef& from, const ImageRef& to) {
+     constexpr vk::ImageSubresourceLayers layer{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1};
+     commands.copyImage(from->handle, vk::ImageLayout::eTransferSrcOptimal, to->handle, vk::ImageLayout::eTransferDstOptimal,
+                        vk::ImageCopy{.srcSubresource = layer,
++                                     .srcOffset{s32(x), s32(y), 0},
+                                      .dstSubresource = layer,
+                                      .extent{to->desc.width, to->desc.height, 1}});
+     Require(*from, Use::Sampled);
+diff --git a/src/rb4/renderer/gpu.h b/src/rb4/renderer/gpu.h
+index 5ce611e5..5781a983 100644
+--- a/src/rb4/renderer/gpu.h
++++ b/src/rb4/renderer/gpu.h
+@@ -45,8 +45,8 @@ ImageRef CreateImage(ImageDesc desc, const std::vector<Pixels>& pixels);
+ void UpdateImage(const ImageRef& image, const std::vector<Pixels>& pixels);
+ // Whether an image has the format and sizes of `desc`.
+ bool SameShape(const ImageRef& image, const ImageDesc& desc);
+-// All of a color image with one mip and layer to another of its shape.
+-void CopyImage(const ImageRef& from, const ImageRef& to);
++// The part of one from there that is as large as the other.
++void CopyPart(const ImageRef& from, u32 x, u32 y, const ImageRef& to);
+ bool IsDepth(vk::Format format);
+ // The bytes of a mip of an image of this format.
+ size_t MipBytes(vk::Format format, u32 width, u32 height, u32 depth, u32 mip);
+@@ -98,6 +98,7 @@ vk::CommandBuffer EndPass();
+ void OrderPass();
+ void DumpPicture(const ImageRef& image, const char* what); // while a frame is written to files
+ void EndSmaller(); // the venue has been drawn: all in its own size again
++vk::ImageView DepthTestView(const ImageRef& image); // for tracks.cpp: to test against alone (eDepthStencilReadOnlyOptimal)
+ 
+ // For stage.cpp: a picture of the player's as an image, what an image is, whether our programs can write it, and one
+ // drawn over all of another through a filter (host_shaders/rb4_stage.comp; `mip` -1: black).
+diff --git a/src/rb4/renderer/stage.cpp b/src/rb4/renderer/stage.cpp
+index 01585028..2ea3677b 100644
+--- a/src/rb4/renderer/stage.cpp
++++ b/src/rb4/renderer/stage.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "rb4/renderer/gpu.h"
+ #include "rb4/renderer/temporal.h"
++#include "rb4/renderer/tracks.h"
+ 
+ namespace Rb4::Renderer {
+ 
+@@ -72,12 +73,26 @@ bool ShowPicture(const void* texture, const std::shared_ptr<const Bitmap>& pictu
+     return true;
+ }
+ 
+-void VenueBegins() {
+-    Temporal::Begin();
++void VenueBegins(bool menus) {
++    Temporal::Begin(menus);
+ }
+-void VenueEnds() {
++bool VenueEnds() {
+     Gpu::EndSmaller();
+-    Temporal::End();
++    const bool smoothed = Temporal::End();
++    if (smoothed) {
++        Tracks::Prepare();
++    }
++    return smoothed;
++}
++
++bool TrackBegins(const void* entity, const void* texture) {
++    return Tracks::Begin(entity, Gpu::EngineImage(texture));
++}
++void TrackEnds() {
++    Tracks::End();
++}
++bool TracksEnd(const void* texture) {
++    return Tracks::Smooth(Gpu::EngineImage(texture));
+ }
+ 
+ } // namespace Rb4::Renderer
+diff --git a/src/rb4/renderer/stage.h b/src/rb4/renderer/stage.h
+index 4136c8d6..89190cfc 100644
+--- a/src/rb4/renderer/stage.h
++++ b/src/rb4/renderer/stage.h
+@@ -27,9 +27,15 @@ bool ShowKept(const void* texture, Filter filter, float seconds);
+ // Draws a picture (one without mips: black) over all of `texture`.
+ bool ShowPicture(const void* texture, const std::shared_ptr<const Bitmap>& picture);
+ 
+-// Around the drawing of the venue, for AMD FSR 3.1 (temporal.h).
+-void VenueBegins();
+-void VenueEnds();
++// Around the drawing of the venue, or of the menus' background, for AMD FSR 3.1 (temporal.h). VenueEnds: whether it was
++// smoothed.
++void VenueBegins(bool menus = false);
++bool VenueEnds();
++// Around the drawing of each note track over `texture`'s picture (tracks.h). False: it is to be drawn as ever.
++bool TrackBegins(const void* entity, const void* texture);
++void TrackEnds();
++// After the last of them: smooths them. False when some were drawn and are not smoothed.
++bool TracksEnd(const void* texture);
+ // The picture being drawn is not to be seen: the screen keeps the one before it.
+ void RepeatPicture();
+ // Of the frame being drawn: each is one more than the last.
+diff --git a/src/rb4/renderer/temporal.cpp b/src/rb4/renderer/temporal.cpp
+index c3a6bf7d..3828974a 100644
+--- a/src/rb4/renderer/temporal.cpp
++++ b/src/rb4/renderer/temporal.cpp
+@@ -11,6 +11,7 @@
+ #include <cstring>
+ #include <map>
+ #include <tuple>
++#include <utility>
+ 
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+@@ -165,6 +166,7 @@ float Apart(const std::array<float, 3>& a, const std::array<float, 3>& b) {
+ 
+ struct Scene {
+     bool active = false, shifted = false;
++    u32 kind = 0; // the venue, the menus' background
+     u32 phases = kPhases;
+     std::array<float, 2> jitter{};      // pixels
+     std::array<float, 2> jitter_clip{}; // the same in the clip space
+@@ -181,6 +183,7 @@ Scene g_scene;
+ 
+ struct {
+     bool valid = false;
++    u32 kind = 0;
+     View view;
+     Seen seen;
+     Clock::time_point when{};
+@@ -188,7 +191,9 @@ struct {
+     u32 now = 0;
+ } g_before;
+ u32 g_picture = 0; // counts them, for the shift
+-u32 g_missed = 0;  // scenes shifted and then not smoothed: no more are shifted after a few
++std::array<u32, 2> g_missed{}; // scenes shifted and then not smoothed: no more of that kind are shifted after a few
++bool g_smoothed = false;       // the last scene
++Gpu::ImageRef g_motion;        // its motion, until it is taken
+ 
+ // --- Programs ---
+ 
+@@ -462,10 +467,9 @@ struct Pictures {
+     Gpu::ImageRef none, info, atomic, dilated_depth, dilated_motion, depth_before, output;
+     FsrConstants constants{};
+     u32 odd = 0;
+-} g_pictures;
++} g_pictures, g_part; // the scene's, and the note tracks' (SmoothPart)
+ 
+-void MakePictures(u32 width, u32 height, u32 big_width, u32 big_height) {
+-    auto& p = g_pictures;
++void MakePictures(Pictures& p, u32 width, u32 height, u32 big_width, u32 big_height) {
+     p = {.width = width, .height = height, .big_width = big_width, .big_height = big_height};
+     const auto make = [](const char* name, F format, u32 w, u32 h, u32 mips = 1, bool target = false) {
+         return Gpu::CreateImage(
+@@ -473,7 +477,9 @@ void MakePictures(u32 width, u32 height, u32 big_width, u32 big_height) {
+             {});
+     };
+     const u32 half_width = width / 2, half_height = height / 2;
+-    p.motion = make("FSR 3 Motion", F::eR16G16Sfloat, width, height, 1, true);
++    if (&p != &g_part) { // (that is given its own)
++        p.motion = make("FSR 3 Motion", F::eR16G16Sfloat, width, height, 1, true);
++    }
+     for (u32 i = 0; i < 2; ++i) {
+         p.accumulation[i] = make("FSR 3 Accumulation", F::eR8Unorm, width, height);
+         p.luma[i] = make("FSR 3 Luma", F::eR16Sfloat, width, height);
+@@ -503,9 +509,9 @@ void MakePictures(u32 width, u32 height, u32 big_width, u32 big_height) {
+     c.least_added = -1.0f / 3.0f;
+ }
+ 
+-void Smooth(vk::CommandBuffer commands, const Gpu::ImageRef& light, const Gpu::ImageRef& depth, const View& view,
+-            const std::array<float, 2>& jitter, u32 phases, float milliseconds, bool reset, float sharpness) {
+-    auto& p = g_pictures;
++void Smooth(vk::CommandBuffer commands, Pictures& p, const Gpu::ImageRef& light, const Gpu::ImageRef& depth,
++            const View& view, const std::array<float, 2>& jitter, u32 phases, float milliseconds, bool reset,
++            float sharpness, const std::array<float, 2>& motion_scale = {1.0f, 1.0f}) {
+     const auto& programs = ThePrograms();
+     const std::array<s32, 2> size{s32(p.width), s32(p.height)}, big{s32(p.big_width), s32(p.big_height)};
+ 
+@@ -521,7 +527,7 @@ void Smooth(vk::CommandBuffer commands, const Gpu::ImageRef& light, const Gpu::I
+     const float q = view.nearest / (view.farthest - view.nearest);
+     c.device_to_view_depth = {-q, q * view.farthest, view.tan_half_height * aspect, view.tan_half_height};
+     c.tan_half_fov = view.tan_half_height * aspect;
+-    c.motion_scale = {1.0f, 1.0f}; // the motion is in parts of the screen
++    c.motion_scale = motion_scale; // the motion is in parts of the screen
+     c.downscale = {float(p.width) / float(p.big_width), float(p.height) / float(p.big_height)};
+     c.phases = float(phases);
+     c.seconds = std::clamp(milliseconds / 1000.0f, 0.0f, 1.0f);
+@@ -551,7 +557,8 @@ void Smooth(vk::CommandBuffer commands, const Gpu::ImageRef& light, const Gpu::I
+         Run(commands, program, bound, groups_x, groups_y);
+     };
+     run(programs.inputs, x, y,
+-        {Read(p.motion), ReadDepth(depth), Read(light), Write(p.dilated_motion), Write(p.dilated_depth),
++        {Read(p.motion), Gpu::IsDepth(Gpu::DescOf(depth).format) ? ReadDepth(depth) : Read(depth), Read(light),
++         Write(p.dilated_motion), Write(p.dilated_depth),
+          Write(p.depth_before), Write(p.half_float), Write(p.luma[odd]), constants});
+     run(programs.luma_pyramid, groups[0], groups[1],
+         {Read(p.luma[odd]), Read(p.half_float), Write(p.atomic), Write(p.info), Write(p.mips, 0), Write(p.mips, 1),
+@@ -666,14 +673,16 @@ void KeepSkeletons(vk::CommandBuffer commands) {
+ 
+ } // namespace
+ 
+-void Begin() {
+-    g_scene = {};
++void Begin(bool menus) {
++    g_scene = {.kind = menus ? 1u : 0u};
++    g_smoothed = false;
++    g_motion = nullptr;
+     if (!LauncherPicture().fsr3) {
+         g_before.valid = false;
+-        g_missed = 0;
++        g_missed = {};
+         return;
+     }
+-    g_scene.active = g_missed < 3;
++    g_scene.active = g_missed[g_scene.kind] < 3;
+ }
+ 
+ bool DrawSize(u32& width, u32& height) {
+@@ -690,14 +699,15 @@ bool DrawSize(u32& width, u32& height) {
+     return true;
+ }
+ 
+-void End() {
++bool End() {
+     if (g_scene.active && g_scene.shifted) {
+-        if (++g_missed == 3) {
++        if (++g_missed[g_scene.kind] == 3) {
+             LOG_WARNING(Render_Vulkan, "rb4 FSR 3: this scene's light is not made into a picture as expected: left off");
+         }
+         g_before.valid = false;
+     }
+     g_scene = {};
++    return g_smoothed;
+ }
+ 
+ bool Active() {
+@@ -827,10 +837,10 @@ Gpu::ImageRef Resolve(const Gpu::ImageRef& light, u32 width, u32 height) {
+     const auto& desc = Gpu::DescOf(light);
+     const auto& depth = Gpu::DescOf(s.depth);
+     if (desc.width != depth.width || desc.height != depth.height || desc.width < 128 || desc.height < 128) {
+-        ++g_missed;
++        ++g_missed[s.kind];
+         return nullptr;
+     }
+-    g_missed = 0;
++    g_missed[s.kind] = 0;
+     const auto commands = Gpu::EndPass();
+     Gpu::Mark(Gpu::Moment::Smooth);
+     if (!g_before.skeletons[0]) {
+@@ -841,7 +851,7 @@ Gpu::ImageRef Resolve(const Gpu::ImageRef& light, u32 width, u32 height) {
+     if (g_pictures.width != desc.width || g_pictures.height != desc.height || g_pictures.big_width != width ||
+         g_pictures.big_height != height) {
+         LOG_INFO(Render_Vulkan, "rb4 FSR 3: on, from {}x{} to {}x{}", desc.width, desc.height, width, height);
+-        MakePictures(desc.width, desc.height, width, height);
++        MakePictures(g_pictures, desc.width, desc.height, width, height);
+         g_before.valid = false;
+     }
+ 
+@@ -854,9 +864,9 @@ Gpu::ImageRef Resolve(const Gpu::ImageRef& light, u32 width, u32 height) {
+         moved += (view.place[i] - g_before.view.place[i]) * (view.place[i] - g_before.view.place[i]);
+         turned += view.ahead[i] * g_before.view.ahead[i];
+     }
+-    const bool reset = !g_before.valid || milliseconds > 250.0f || moved > 1.0 || turned < 0.95;
++    const bool reset = !g_before.valid || g_before.kind != s.kind || milliseconds > 250.0f || moved > 1.0 || turned < 0.95;
+     DrawMotion(commands, s.depth, view, reset ? view : g_before.view, s.jitter_clip);
+-    Smooth(commands, light, s.depth, view, s.jitter, s.phases, reset ? 16.7f : milliseconds, reset,
++    Smooth(commands, g_pictures, light, s.depth, view, s.jitter, s.phases, reset ? 16.7f : milliseconds, reset,
+            LauncherPicture().fsr3_sharpness);
+     KeepSkeletons(commands);
+     Gpu::OrderPass();
+@@ -871,11 +881,40 @@ Gpu::ImageRef Resolve(const Gpu::ImageRef& light, u32 width, u32 height) {
+                  count, s.moving.size(), s.skeletons.size(), s.seen.size(), milliseconds);
+     }
+     g_before.valid = true;
++    g_before.kind = s.kind;
+     g_before.view = view;
+     g_before.when = now;
+     g_before.seen = std::move(s.seen);
+     g_before.now ^= 1;
++    g_smoothed = true;
++    g_motion = g_pictures.motion;
+     return g_pictures.output;
+ }
+ 
++Gpu::ImageRef TakeMotion() {
++    return std::exchange(g_motion, nullptr);
++}
++
++Gpu::ImageRef SmoothPart(const Part& part) {
++    const auto& desc = Gpu::DescOf(part.color);
++    const auto commands = Gpu::EndPass();
++    bool reset = part.reset;
++    if (g_part.width != desc.width || g_part.height != desc.height) {
++        LOG_INFO(Render_Vulkan, "rb4 FSR 3: on for the note tracks, {}x{}", desc.width, desc.height);
++        MakePictures(g_part, desc.width, desc.height, desc.width, desc.height);
++        reset = true;
++    }
++    g_part.motion = part.motion;
++    const View view{.nearest = part.nearest, .farthest = part.farthest, .tan_half_height = part.tan_half_height};
++    Smooth(commands, g_part, part.color, part.depth, view, part.jitter, part.phases, reset ? 16.7f : part.milliseconds,
++           reset, LauncherPicture().fsr3_sharpness,
++           {float(part.whole_width) / float(desc.width), float(part.whole_height) / float(desc.height)});
++    Gpu::OrderPass();
++    return g_part.output;
++}
++
++void ReleasePart() {
++    g_part = {};
++}
++
+ } // namespace Rb4::Renderer::Temporal
+diff --git a/src/rb4/renderer/temporal.h b/src/rb4/renderer/temporal.h
+index 8df1c59f..be178a86 100644
+--- a/src/rb4/renderer/temporal.h
++++ b/src/rb4/renderer/temporal.h
+@@ -3,11 +3,13 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include "rb4/renderer/gpu.h"
+ 
+-// AMD FSR 3.1 (rb4_fsr3) for the venue, the band and the crowd: a picture made from several, which has finer edges
+-// than one can. The game draws the venue as a scene of its own, before the highway, so nothing here touches the
+-// highway and what is over it.
++// AMD FSR 3.1 (rb4_fsr3) for the venue, the band and the crowd, and for the menus' background: a picture made from
++// several, which has finer edges than one can. The game draws the venue as a scene of its own, before the highway, so
++// what is here for it does not touch the highway and what is over it: the note tracks are smoothed after it, by the same
++// programs (tracks.h).
+ //
+ // The venue can be drawn smaller than the picture, which AMD's programs then enlarge (DrawSize; gpu.cpp, "The venue,
+ // smaller"): less work for the GPU than in the picture's own size.
+@@ -20,9 +22,10 @@
+ // All of it on the thread the engine renders on.
+ namespace Rb4::Renderer::Temporal {
+ 
+-// The venue's scene begins and has been drawn (stage.cpp, for rb4native/host/stage.cpp).
+-void Begin();
+-void End();
++// The venue's scene, or the menus' background, begins and has been drawn (stage.cpp, for rb4native/host/stage.cpp).
++// End: whether it was smoothed.
++void Begin(bool menus);
++bool End();
+ // Whether a draw is the venue's, its light not made into a picture yet.
+ bool Active();
+ 
+@@ -48,4 +51,20 @@ bool DrawSize(u32& width, u32& height);
+ // The venue's light, smoothed, in the picture's size; null when it cannot be. The venue is no longer Active then.
+ Gpu::ImageRef Resolve(const Gpu::ImageRef& light, u32 width, u32 height);
+ 
++// For tracks.cpp. The motion of the venue in this picture, once; null when it was not smoothed.
++Gpu::ImageRef TakeMotion();
++// A part of a finished picture, smoothed in its own size, with the pictures before of that part. The images are all of
++// its size, and may be another's in the next picture (that begins anew).
++struct Part {
++    Gpu::ImageRef color, depth, motion;  // depth: 1 the nearest; motion: rb4_motion.comp's, in parts of the whole
++    u32 whole_width = 0, whole_height = 0; // the picture it is a part of
++    std::array<float, 2> jitter{};      // pixels, right and down
++    u32 phases = 0;                     // how many of those there are
++    float milliseconds = 0;             // since the picture before
++    bool reset = false;                 // it has nothing to do with that
++    float nearest = 0, farthest = 0, tan_half_height = 0;
++};
++Gpu::ImageRef SmoothPart(const Part& part);
++void ReleasePart();
++
+ } // namespace Rb4::Renderer::Temporal
+diff --git a/src/rb4/renderer/tracks.cpp b/src/rb4/renderer/tracks.cpp
+new file mode 100644
+index 00000000..1a75c644
+--- /dev/null
++++ b/src/rb4/renderer/tracks.cpp
+@@ -0,0 +1,798 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "rb4/renderer/tracks.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <map>
++#include <tuple>
++#include <utility>
++#include <vector>
++#include <fmt/format.h>
++#include "common/assert.h"
++#include "common/logging/log.h"
++#include "rb4/launcher_mode.h"
++#include "rb4/renderer/temporal.h"
++#include "video_core/host_shaders/rb4_motion_track_frag.h"
++#include "video_core/host_shaders/rb4_motion_vert.h"
++#include "video_core/host_shaders/rb4_tracks_fill_comp.h"
++#include "video_core/host_shaders/rb4_tracks_mask_comp.h"
++#include "video_core/host_shaders/rb4_tracks_put_comp.h"
++
++namespace Rb4::Renderer::Tracks {
++namespace {
++
++using Matrix = std::array<float, 16>; // rows, each times a point
++using Transform = std::array<float, 12>;
++using Clock = std::chrono::steady_clock;
++constexpr size_t kInstanceStride = 120;
++constexpr size_t kCameraFloats = 52; // near, far; 8: the view's corners; 24: the view-projection; 40: the transform
++constexpr size_t kCorners = 8, kViewProjection = 24, kTransform = 40;
++using CameraData = std::array<float, kCameraFloats>;
++constexpr u32 kPhases = 32; // places in a pixel
++
++template <typename T>
++T Check(vk::ResultValue<T> result, const char* what) {
++    ASSERT_MSG(result.result == vk::Result::eSuccess, "rb4 FSR 3: the tracks: {}: {}", what, vk::to_string(result.result));
++    return std::move(result.value);
++}
++
++float Halton(u32 index, u32 base) {
++    float result = 0.0f, share = 1.0f;
++    for (; index > 0; index /= base) {
++        share /= float(base);
++        result += share * float(index % base);
++    }
++    return result;
++}
++
++bool IsIdentity(const float* m) {
++    for (u32 i = 0; i < 16; ++i) {
++        if (std::abs(m[i] - (i % 5 == 0 ? 1.0f : 0.0f)) > 1e-6f) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// --- What is drawn ---
++
++struct Thing {
++    Drawn draw;
++    std::vector<Transform> transforms;
++    bool with_camera = false; // moves with the camera, not with the notes
++};
++using Mesh = std::tuple<const void*, const void*, u32, u32>; // its buffers, the part of them drawn
++Mesh MeshOf(const Drawn& draw) {
++    return {draw.vertices.get(), draw.indices.get(), draw.first_index, draw.index_count};
++}
++
++// The camera flies along the track, whose notes stay where they are; what the player hits them with flies with it.
++struct Track {
++    const void* entity = nullptr;
++    CameraData camera{};
++    std::vector<Thing> things;
++};
++
++struct Moved {
++    vk::Buffer buffer;
++    u64 offset;
++    vk::DescriptorBufferInfo now;
++};
++struct { // the track being drawn, and the picture's size
++    u32 width = 0, height = 0;
++    bool seen = false; // its camera
++    CameraData camera{};
++    Gpu::ImageRef depth;
++    float jitter_x = 0, jitter_y = 0; // in pixels, right and down
++    std::vector<Moved> moved;         // constants with the shift in them
++} g_view;
++
++std::vector<Track> g_tracks, g_before;
++bool g_begun, g_moved; // in this picture: the first of them, and the motion of one
++bool g_reset;
++bool g_holds; // any of the pictures
++u32 g_picture;
++Clock::time_point g_drawn_before;
++Gpu::ImageRef g_behind;          // the venue's motion in this picture
++Gpu::ImageRef g_motion, g_depth; // of the whole picture
++
++// The part of the picture the tracks are in, and what is only as large.
++struct Area {
++    s32 left = 0, top = 0, right = 0, bottom = 0;
++    bool operator==(const Area&) const = default;
++    u32 Width() const {
++        return u32(right - left);
++    }
++    u32 Height() const {
++        return u32(bottom - top);
++    }
++    bool Empty() const {
++        return right <= left || bottom <= top;
++    }
++    void Add(const Area& other) {
++        *this = Empty()         ? other
++                : other.Empty() ? *this
++                                : Area{std::min(left, other.left), std::min(top, other.top), std::max(right, other.right),
++                                       std::max(bottom, other.bottom)};
++    }
++};
++Area g_area, g_area_seen; // in this picture; what was in it
++Gpu::ImageRef g_under, g_part, g_part_motion, g_part_depth, g_mask;
++
++void Release() {
++    if (!std::exchange(g_holds, false)) {
++        return;
++    }
++    g_tracks.clear();
++    g_before.clear();
++    g_begun = false;
++    g_view = {};
++    g_area = g_area_seen = {};
++    g_behind = g_motion = g_depth = nullptr;
++    g_under = g_part = g_part_motion = g_part_depth = g_mask = nullptr;
++    Temporal::ReleasePart();
++}
++
++void Keep(Gpu::ImageRef& image, const char* name, vk::Format format, u32 width, u32 height, bool target) {
++    const Gpu::ImageDesc desc{
++        .name = name, .format = format, .width = width, .height = height, .target = target, .writable = true};
++    if (!image || !Gpu::SameShape(image, desc)) {
++        image = Gpu::CreateImage(desc, {});
++    }
++}
++
++// --- Programs ---
++
++struct Cameras { // rb4_motion.vert's
++    Matrix now, before;
++    std::array<float, 4> jitter;
++};
++constexpr float kNearer = 1e-4f; // so that what has the same depth passes the test (rb4_motion_track.frag's too)
++
++struct Programs {
++    vk::PipelineLayout things_layout, pictures_layout;
++    vk::Pipeline fill, mask, put;
++    std::map<std::pair<u32, vk::Format>, vk::Pipeline> things; // by vertex type and the format of the engine's depth
++    vk::ShaderModule vertex, pixel;
++};
++
++Programs& ThePrograms() {
++    static Programs programs = [] {
++        Programs p;
++        const auto device = Gpu::GetDevice().device;
++        const auto module = [&](const auto& code) {
++            return Check(device.createShaderModule({.codeSize = sizeof(code), .pCode = code}), "createShaderModule");
++        };
++        const auto layout = [&](std::initializer_list<vk::DescriptorType> types, vk::ShaderStageFlags stages,
++                                u32 push_size) {
++            std::vector<vk::DescriptorSetLayoutBinding> bindings;
++            for (const auto type : types) {
++                bindings.push_back({.binding = u32(bindings.size()),
++                                    .descriptorType = type,
++                                    .descriptorCount = 1,
++                                    .stageFlags = stages});
++            }
++            const auto set = Check(device.createDescriptorSetLayout(
++                                       {.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
++                                        .bindingCount = u32(bindings.size()),
++                                        .pBindings = bindings.data()}),
++                                   "createDescriptorSetLayout");
++            const vk::PushConstantRange push{.stageFlags = stages, .size = push_size};
++            return Check(device.createPipelineLayout({.setLayoutCount = 1,
++                                                      .pSetLayouts = &set,
++                                                      .pushConstantRangeCount = push_size ? 1u : 0u,
++                                                      .pPushConstantRanges = &push}),
++                         "createPipelineLayout");
++        };
++        using D = vk::DescriptorType;
++        using S = vk::ShaderStageFlagBits;
++        p.things_layout = layout({D::eUniformBuffer}, S::eVertex, 0);
++        p.pictures_layout =
++            layout({D::eSampledImage, D::eSampledImage, D::eStorageImage, D::eStorageImage}, S::eCompute, 16);
++        const auto compute = [&](const auto& code) {
++            return Check(device.createComputePipeline({}, {.stage{.stage = S::eCompute, .module = module(code), .pName = "main"},
++                                                           .layout = p.pictures_layout}),
++                         "createComputePipeline");
++        };
++        p.fill = compute(RB4_TRACKS_FILL_COMP);
++        p.mask = compute(RB4_TRACKS_MASK_COMP);
++        p.put = compute(RB4_TRACKS_PUT_COMP);
++        p.vertex = module(RB4_MOTION_VERT);
++        p.pixel = module(RB4_MOTION_TRACK_FRAG);
++        return p;
++    }();
++    return programs;
++}
++
++constexpr bool Moves(u32 vertex_type) { // (No part of a track has a skeleton.)
++    return vertex_type == 2 || vertex_type == 6;
++}
++
++vk::Pipeline ThingsPipeline(u32 vertex_type, vk::Format depth_format) {
++    auto& p = ThePrograms();
++    auto& pipeline = p.things[{vertex_type, depth_format}];
++    if (pipeline) {
++        return pipeline;
++    }
++    const std::array<vk::VertexInputBindingDescription, 2> bindings{{
++        {0, Gpu::VertexStride(vertex_type), vk::VertexInputRate::eVertex},
++        {1, 2 * sizeof(Transform), vk::VertexInputRate::eInstance},
++    }};
++    std::vector<vk::VertexInputAttributeDescription> attributes{{0, 0, vk::Format::eR32G32B32Sfloat, 0}};
++    for (u32 row = 0; row < 6; ++row) {
++        attributes.push_back({3 + row, 1, vk::Format::eR32G32B32A32Sfloat, row * 16});
++    }
++    const vk::PipelineVertexInputStateCreateInfo vertex_input{
++        .vertexBindingDescriptionCount = u32(bindings.size()),
++        .pVertexBindingDescriptions = bindings.data(),
++        .vertexAttributeDescriptionCount = u32(attributes.size()),
++        .pVertexAttributeDescriptions = attributes.data(),
++    };
++    const std::array<vk::PipelineShaderStageCreateInfo, 2> stages{{
++        {.stage = vk::ShaderStageFlagBits::eVertex, .module = p.vertex, .pName = "main"},
++        {.stage = vk::ShaderStageFlagBits::eFragment, .module = p.pixel, .pName = "main"},
++    }};
++    const vk::PipelineInputAssemblyStateCreateInfo assembly{.topology = vk::PrimitiveTopology::eTriangleList};
++    const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
++    const vk::PipelineRasterizationStateCreateInfo rasterization{.lineWidth = 1.0f};
++    const vk::PipelineMultisampleStateCreateInfo multisample{.rasterizationSamples = vk::SampleCountFlagBits::e1};
++    const vk::PipelineDepthStencilStateCreateInfo depth{.depthCompareOp = vk::CompareOp::eGreaterOrEqual};
++    const std::array<vk::PipelineColorBlendAttachmentState, 2> writes{{
++        {.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG},
++        {.colorWriteMask = vk::ColorComponentFlagBits::eR},
++    }};
++    const vk::PipelineColorBlendStateCreateInfo blend{.attachmentCount = u32(writes.size()), .pAttachments = writes.data()};
++    using D = vk::DynamicState;
++    constexpr std::array dynamic{D::eViewport,          D::eScissor,           D::eCullMode,
++                                 D::eFrontFace,         D::eDepthTestEnable,   D::eStencilTestEnable,
++                                 D::eStencilOp,         D::eStencilCompareMask, D::eStencilWriteMask,
++                                 D::eStencilReference};
++    const vk::PipelineDynamicStateCreateInfo dynamic_state{.dynamicStateCount = u32(dynamic.size()),
++                                                           .pDynamicStates = dynamic.data()};
++    constexpr std::array formats{vk::Format::eR16G16Sfloat, vk::Format::eR32Sfloat};
++    const vk::PipelineRenderingCreateInfo rendering{
++        .colorAttachmentCount = u32(formats.size()),
++        .pColorAttachmentFormats = formats.data(),
++        .depthAttachmentFormat = depth_format,
++        .stencilAttachmentFormat = depth_format == vk::Format::eD32SfloatS8Uint ? depth_format : vk::Format::eUndefined};
++    pipeline = Check(Gpu::GetDevice().device.createGraphicsPipeline({}, {.pNext = &rendering,
++                                                                         .stageCount = u32(stages.size()),
++                                                                         .pStages = stages.data(),
++                                                                         .pVertexInputState = &vertex_input,
++                                                                         .pInputAssemblyState = &assembly,
++                                                                         .pViewportState = &viewport,
++                                                                         .pRasterizationState = &rasterization,
++                                                                         .pMultisampleState = &multisample,
++                                                                         .pDepthStencilState = &depth,
++                                                                         .pColorBlendState = &blend,
++                                                                         .pDynamicState = &dynamic_state,
++                                                                         .layout = p.things_layout}),
++                     "createGraphicsPipeline");
++    return pipeline;
++}
++
++// --- Where things were ---
++
++std::array<float, 3> PositionOf(const Transform& t) {
++    return {t[3], t[7], t[11]};
++}
++
++std::array<float, 3> PositionOf(const CameraData& camera) {
++    return {camera[kTransform + 3], camera[kTransform + 7], camera[kTransform + 11]};
++}
++
++// NativeRenderer's CalcVsInputBillboarding.
++void TurnToCamera(Thing& thing, const u8* instances) {
++    using Vector = std::array<float, 3>;
++    const auto length = [](const Vector& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
++    const auto normal = [&](Vector v) {
++        const float by = 1.0f / std::max(length(v), 1e-12f);
++        return Vector{v[0] * by, v[1] * by, v[2] * by};
++    };
++    const auto cross = [](const Vector& a, const Vector& b) {
++        return Vector{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
++    };
++    constexpr size_t kBillboard = 84;
++    const auto camera = PositionOf(g_view.camera);
++    for (size_t i = 0; i < thing.transforms.size(); ++i) {
++        u32 type;
++        std::memcpy(&type, instances + i * kInstanceStride + kBillboard, sizeof(type));
++        if (type < 1 || type > 3) {
++            continue;
++        }
++        auto& t = thing.transforms[i];
++        const Vector columns[3] = {{t[0], t[4], t[8]}, {t[1], t[5], t[9]}, {t[2], t[6], t[10]}};
++        const auto at = PositionOf(t);
++        const Vector forward = normal({at[0] - camera[0], at[1] - camera[1], at[2] - camera[2]});
++        const Vector level = normal({forward[0], forward[1], 0.0f});
++        Vector axes[3];
++        axes[0] = {level[1], -level[0], 0.0f};
++        if (type == 1) {
++            axes[1] = forward;
++            axes[2] = cross(axes[0], axes[1]);
++        } else if (type == 2) {
++            axes[1] = level;
++            axes[2] = {0.0f, 0.0f, 1.0f};
++        } else {
++            axes[2] = normal(columns[2]);
++            axes[0] = normal(cross(forward, axes[2]));
++            axes[1] = cross(axes[2], axes[0]);
++        }
++        for (u32 column = 0; column < 3; ++column) {
++            const float scale = length(columns[column]);
++            for (u32 row = 0; row < 3; ++row) {
++                t[row * 4 + column] = axes[column][row] * scale;
++            }
++        }
++    }
++}
++
++// Where the instances of `now` were in `before`, the same track's picture before.
++std::vector<std::vector<Transform>> TransformsBefore(Track& now, const Track& before) {
++    using Vector = std::array<float, 3>;
++    constexpr float kSame = 0.05f, kNear = 3.0f; // the lanes are 3.7 apart
++    const Vector eye = PositionOf(now.camera), eye_before = PositionOf(before.camera);
++    const Vector flown{eye[0] - eye_before[0], eye[1] - eye_before[1], eye[2] - eye_before[2]};
++    struct Same {
++        std::vector<const Transform*> before;
++        bool with_camera = false;
++        u32 stayed = 0, flew = 0;
++    };
++    std::map<Mesh, Same> meshes;
++    std::map<Mesh, float> scrolled;
++    for (const auto& thing : before.things) {
++        auto& same = meshes[MeshOf(thing.draw)];
++        same.with_camera = thing.with_camera;
++        for (const auto& t : thing.transforms) {
++            same.before.push_back(&t);
++        }
++        if (thing.draw.surface == Drawn::Surface::Pattern) {
++            scrolled[MeshOf(thing.draw)] = thing.draw.scrolled;
++        }
++    }
++    const auto nearest = [&](const Same& same, const Transform& t, bool flew, float within) {
++        const Vector at = PositionOf(t);
++        const Transform* best = nullptr;
++        float least = within * within;
++        for (const Transform* other : same.before) {
++            const Vector o = PositionOf(*other);
++            float distance = 0.0f;
++            for (u32 k = 0; k < 3; ++k) {
++                const float d = at[k] - (flew ? flown[k] : 0.0f) - o[k];
++                distance += d * d;
++            }
++            if (distance < least) {
++                least = distance;
++                best = other;
++            }
++        }
++        return best;
++    };
++    for (const auto& thing : now.things) {
++        if (const auto found = meshes.find(MeshOf(thing.draw)); found != meshes.end()) {
++            for (const auto& t : thing.transforms) {
++                found->second.stayed += nearest(found->second, t, false, kSame) != nullptr;
++                found->second.flew += nearest(found->second, t, true, kSame) != nullptr;
++            }
++        }
++    }
++    std::vector<std::vector<Transform>> result;
++    for (auto& thing : now.things) {
++        const auto found = meshes.find(MeshOf(thing.draw));
++        const Same* same = found == meshes.end() ? nullptr : &found->second;
++        thing.with_camera = same && (same->stayed == same->flew ? same->with_camera : same->flew > same->stayed);
++        auto& old = result.emplace_back(thing.transforms);
++        for (size_t i = 0; i < old.size(); ++i) {
++            const auto move = [&](float x, float y, float z) {
++                old[i][3] -= x;
++                old[i][7] -= y;
++                old[i][11] -= z;
++            };
++            if (thing.draw.surface == Drawn::Surface::Pattern) {
++                const auto was = scrolled.find(MeshOf(thing.draw));
++                if (was != scrolled.end()) {
++                    move(flown[0], flown[1] - (thing.draw.scrolled - was->second), flown[2]);
++                }
++                continue;
++            }
++            const Transform* t = !same               ? nullptr
++                                 : thing.with_camera ? nearest(*same, thing.transforms[i], true, kNear)
++                                                     : nearest(*same, thing.transforms[i], false, kSame);
++            if (t) {
++                old[i] = *t;
++            } else if (thing.with_camera || thing.draw.surface == Drawn::Surface::Picture) {
++                move(flown[0], flown[1], flown[2]);
++            }
++        }
++    }
++    return result;
++}
++
++void RunOnPictures(vk::Pipeline program, const Gpu::ImageRef& from, const Gpu::ImageRef& other, const Gpu::ImageRef& to,
++                 const Gpu::ImageRef& depth = nullptr) {
++    const auto commands = Gpu::EndPass();
++    const auto read = [](const Gpu::ImageRef& image) {
++        return vk::DescriptorImageInfo{.imageView = Gpu::ReadView(image),
++                                       .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
++    };
++    const auto written = [](const Gpu::ImageRef& image) {
++        return vk::DescriptorImageInfo{.imageView = Gpu::WriteView(image), .imageLayout = vk::ImageLayout::eGeneral};
++    };
++    const std::array<vk::DescriptorImageInfo, 4> images{read(from), read(other), written(to),
++                                                        depth ? written(depth) : vk::DescriptorImageInfo{}};
++    std::vector<vk::WriteDescriptorSet> writes(depth ? 4 : 3);
++    for (u32 i = 0; i < writes.size(); ++i) {
++        writes[i] = {.dstBinding = i,
++                     .descriptorCount = 1,
++                     .descriptorType = i < 2 ? vk::DescriptorType::eSampledImage : vk::DescriptorType::eStorageImage,
++                     .pImageInfo = &images[i]};
++    }
++    Gpu::OrderPass();
++    commands.bindPipeline(vk::PipelineBindPoint::eCompute, program);
++    commands.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, ThePrograms().pictures_layout, 0, writes);
++    const std::array<s32, 4> push{g_area.left, g_area.top, s32(g_area.Width()), s32(g_area.Height())};
++    commands.pushConstants(ThePrograms().pictures_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), push.data());
++    commands.dispatch((g_area.Width() + 7) / 8, (g_area.Height() + 7) / 8, 1);
++}
++
++// Its motion and depth, over those of the tracks before it. (Most of a track leaves no depth of its own, and the next
++// one clears what there is.)
++void DrawTrackMotion(Track& track) {
++    auto& p = ThePrograms();
++    const bool first = !std::exchange(g_moved, true);
++    const auto old = std::ranges::find(g_before, track.entity, &Track::entity);
++    if (old == g_before.end()) {
++        g_reset = true;
++    }
++    const Track& before = old == g_before.end() ? track : *old;
++    const auto transforms = TransformsBefore(track, before);
++    if (first && g_behind) {
++        RunOnPictures(p.fill, g_behind, g_behind, g_motion, g_depth);
++    }
++    const auto load = first && !g_behind ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
++    const auto commands = Gpu::EndPass();
++    const vk::Format format = Gpu::DescOf(g_view.depth).format;
++    std::array<vk::RenderingAttachmentInfo, 2> targets;
++    for (u32 i = 0; i < 2; ++i) {
++        targets[i] = {.imageView = Gpu::DrawView(i == 0 ? g_motion : g_depth),
++                      .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
++                      .loadOp = load,
++                      .storeOp = vk::AttachmentStoreOp::eStore};
++    }
++    const vk::RenderingAttachmentInfo depth{.imageView = Gpu::DepthTestView(g_view.depth),
++                                            .imageLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal,
++                                            .loadOp = vk::AttachmentLoadOp::eLoad,
++                                            .storeOp = vk::AttachmentStoreOp::eNone};
++    Gpu::OrderPass();
++    const vk::Rect2D area{.offset{g_area.left, g_area.top}, .extent{g_area.Width(), g_area.Height()}};
++    commands.beginRendering({.renderArea = area,
++                             .layerCount = 1,
++                             .colorAttachmentCount = u32(targets.size()),
++                             .pColorAttachments = targets.data(),
++                             .pDepthAttachment = &depth,
++                             .pStencilAttachment = format == vk::Format::eD32SfloatS8Uint ? &depth : nullptr});
++    commands.setViewport(0, vk::Viewport{0.0f, float(g_view.height), float(g_view.width), -float(g_view.height), 0.0f, 1.0f});
++    commands.setScissor(0, area);
++    Cameras cameras{.jitter = {2.0f * g_view.jitter_x / float(g_view.width), -2.0f * g_view.jitter_y / float(g_view.height), kNearer}};
++    std::memcpy(cameras.now.data(), &track.camera[kViewProjection], sizeof(Matrix));
++    std::memcpy(cameras.before.data(), &before.camera[kViewProjection], sizeof(Matrix));
++    for (size_t k = 0; k < 4; ++k) { // the shift, as Camera gives it to what is drawn
++        cameras.now[k] += cameras.jitter[0] * cameras.now[12 + k];
++        cameras.now[4 + k] += cameras.jitter[1] * cameras.now[12 + k];
++    }
++    const auto constants = Gpu::Allocate(sizeof(cameras));
++    std::memcpy(constants.data, &cameras, sizeof(cameras));
++    const vk::DescriptorBufferInfo camera{constants.buffer, constants.offset, sizeof(cameras)};
++    const vk::WriteDescriptorSet write{.dstBinding = 0,
++                                       .descriptorCount = 1,
++                                       .descriptorType = vk::DescriptorType::eUniformBuffer,
++                                       .pBufferInfo = &camera};
++    constexpr auto kFaces = vk::StencilFaceFlagBits::eFrontAndBack;
++    for (size_t i = 0; i < track.things.size(); ++i) {
++        const auto& [draw, now, with_camera] = track.things[i];
++        const auto instances = Gpu::Allocate(now.size() * 2 * sizeof(Transform));
++        auto* to = static_cast<u8*>(instances.data);
++        for (size_t k = 0; k < now.size(); ++k, to += 2 * sizeof(Transform)) {
++            std::memcpy(to, now[k].data(), sizeof(Transform));
++            std::memcpy(to + sizeof(Transform), transforms[i][k].data(), sizeof(Transform));
++        }
++        commands.bindPipeline(vk::PipelineBindPoint::eGraphics, ThingsPipeline(draw.vertex_type, format));
++        commands.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, p.things_layout, 0, write);
++        commands.setCullMode(draw.cull);
++        commands.setFrontFace(draw.front);
++        commands.setDepthTestEnable(draw.depth_test);
++        commands.setStencilTestEnable(draw.stencil_test);
++        commands.setStencilOp(kFaces, vk::StencilOp::eKeep, vk::StencilOp::eKeep, vk::StencilOp::eKeep, draw.stencil_compare);
++        commands.setStencilCompareMask(kFaces, draw.stencil_read);
++        commands.setStencilWriteMask(kFaces, 0);
++        commands.setStencilReference(kFaces, draw.stencil_reference);
++        commands.bindVertexBuffers(0, {Gpu::HandleOf(draw.vertices), instances.buffer}, {0, instances.offset});
++        commands.bindIndexBuffer(Gpu::HandleOf(draw.indices), 0,
++                                 draw.wide_indices ? vk::IndexType::eUint32 : vk::IndexType::eUint16);
++        commands.drawIndexed(draw.index_count, u32(now.size()), draw.first_index, 0, 0);
++        if (Gpu::Dumping()) {
++            const auto& t = now[0];
++            const auto& o = transforms[i][0];
++            Gpu::NoteLine(fmt::format("track part: {} indices, {} times, at {} {} {} from {} {} {}{}{}, stencil {} {:#x}",
++                                      draw.index_count, now.size(), t[3], t[7], t[11], o[3], o[7], o[11],
++                                      with_camera ? ", with the camera" : "",
++                                      draw.surface == Drawn::Surface::No
++                                          ? ""
++                                          : fmt::format(", the surface, scrolled {}", draw.scrolled),
++                                      draw.stencil_reference, draw.stencil_read));
++        }
++    }
++    commands.endRendering();
++}
++
++} // namespace
++
++void Prepare() {
++    for (const u32 type : {2u, 6u}) {
++        ThingsPipeline(type, vk::Format::eD32SfloatS8Uint);
++    }
++}
++
++void See(u32 width, u32 height, const Gpu::ImageRef& depth, const float* camera) {
++    auto& v = g_view;
++    if (v.seen || !depth || !camera || width != v.width || height != v.height || IsIdentity(camera + kViewProjection)) {
++        return;
++    }
++    std::memcpy(v.camera.data(), camera, sizeof(v.camera));
++    v.depth = depth;
++    v.seen = true;
++}
++
++vk::DescriptorBufferInfo Camera(const vk::DescriptorBufferInfo& constants, const float* data, u32 width, u32 height) {
++    auto& v = g_view;
++    if (!v.seen || !data || constants.range < sizeof(CameraData) || (width != 0 && (width != v.width || height != v.height))) {
++        return constants;
++    }
++    for (const auto& moved : v.moved) {
++        if (moved.buffer == constants.buffer && moved.offset == constants.offset) {
++            return moved.now;
++        }
++    }
++    Moved moved{constants.buffer, constants.offset, constants};
++    if (std::memcmp(data + kCorners, &v.camera[kCorners], 16 * sizeof(float)) == 0) {
++        std::vector<float> now(data, data + constants.range / 4);
++        const float x = v.jitter_x / float(v.width), y = v.jitter_y / float(v.height);
++        // What is drawn moves right and down by the shift: a place on the screen shows what is left and up of it.
++        for (u32 k = 0; k < 4; ++k) {
++            const auto corner = [&](u32 i) { return data[kCorners + i * 4 + k]; };
++            const float right = corner(1) - corner(0), down = corner(2) - corner(0);
++            const float right_below = corner(3) - corner(2), down_right = corner(3) - corner(1);
++            now[kCorners + k] = corner(0) - x * right - y * down;
++            now[kCorners + 4 + k] = corner(1) - x * right - y * down_right;
++            now[kCorners + 8 + k] = corner(2) - x * right_below - y * down;
++            now[kCorners + 12 + k] = corner(3) - x * right_below - y * down_right;
++        }
++        // (A full screen's pass has no camera here.)
++        if (!IsIdentity(data + kViewProjection)) {
++            float* rows = &now[kViewProjection];
++            for (u32 k = 0; k < 4; ++k) {
++                rows[k] += 2.0f * x * rows[12 + k];
++                rows[4 + k] -= 2.0f * y * rows[12 + k];
++            }
++        }
++        const auto memory = Gpu::Allocate(now.size() * 4);
++        std::memcpy(memory.data, now.data(), now.size() * 4);
++        moved.now = {memory.buffer, memory.offset, constants.range};
++    }
++    v.moved.push_back(moved);
++    return moved.now;
++}
++
++void Capture(const Drawn& draw) {
++    if (!g_view.seen || !draw.vertices || !draw.indices || !draw.instances || draw.index_count < 3 ||
++        !Moves(draw.vertex_type)) {
++        return;
++    }
++    Thing thing{.draw = draw};
++    thing.transforms.resize(draw.instance_count);
++    for (u32 i = 0; i < draw.instance_count; ++i) {
++        std::memcpy(thing.transforms[i].data(), draw.instances + i * kInstanceStride, sizeof(Transform));
++    }
++    thing.draw.instances = nullptr;
++    TurnToCamera(thing, draw.instances);
++    g_tracks.back().things.push_back(std::move(thing));
++}
++
++void Cover(const float* bounds, const u8* instances, u32 count) {
++    if (!g_view.seen) {
++        return;
++    }
++    const float* m = &g_view.camera[kViewProjection];
++    const float width = float(g_view.width), height = float(g_view.height);
++    constexpr float kClosest = 1.0f, kBelow = 1.05f;
++    float left = width, top = height, right = 0.0f, bottom = 0.0f;
++    const auto add = [&](const std::array<float, 3>& p) { // clip space's x, y and w
++        const float x = (p[0] / p[2] * 0.5f + 0.5f) * width, y = (0.5f - p[1] / p[2] * 0.5f) * height;
++        left = std::min(left, x);
++        right = std::max(right, x);
++        top = std::min(top, y);
++        bottom = std::max(bottom, y);
++    };
++    for (u32 i = 0; i < count; ++i) {
++        Transform t;
++        std::memcpy(t.data(), instances + i * kInstanceStride, sizeof(t));
++        std::array<std::array<float, 3>, 8> corners;
++        for (u32 c = 0; c < 8; ++c) {
++            const float x = bounds[c & 1 ? 3 : 0], y = bounds[c & 2 ? 4 : 1], z = bounds[c & 4 ? 5 : 2];
++            const std::array<float, 3> at{t[0] * x + t[1] * y + t[2] * z + t[3], t[4] * x + t[5] * y + t[6] * z + t[7],
++                                          t[8] * x + t[9] * y + t[10] * z + t[11]};
++            const auto row = [&](u32 r) {
++                return m[r * 4] * at[0] + m[r * 4 + 1] * at[1] + m[r * 4 + 2] * at[2] + m[r * 4 + 3];
++            };
++            corners[c] = {row(0), row(1), row(3)};
++        }
++        for (u32 c = 0; c < 8; ++c) {
++            for (const u32 axis : {1u, 2u, 4u}) {
++                if (c & axis) {
++                    continue;
++                }
++                // Each edge, as far as it is before the camera and not below the picture: a track goes on under both.
++                const auto &from = corners[c], &to = corners[c | axis];
++                float begin = 0.0f, end = 1.0f;
++                const auto keep = [&](float a, float b) { // where what goes from a to b is not negative
++                    if (a < 0.0f && b < 0.0f) {
++                        end = -1.0f;
++                    } else if (a < 0.0f) {
++                        begin = std::max(begin, a / (a - b));
++                    } else if (b < 0.0f) {
++                        end = std::min(end, a / (a - b));
++                    }
++                };
++                keep(from[2] - kClosest, to[2] - kClosest);
++                keep(from[1] + kBelow * from[2], to[1] + kBelow * to[2]);
++                for (const float s : {begin, end}) {
++                    if (begin <= end) {
++                        add({std::lerp(from[0], to[0], s), std::lerp(from[1], to[1], s), std::lerp(from[2], to[2], s)});
++                    }
++                }
++            }
++        }
++    }
++    // Sparks and flames have no mesh: there is some room for them. It only grows, in steps, as a picture of another
++    // part has nothing before it.
++    const float room = height / 34.0f;
++    constexpr float kStep = 256.0f;
++    const auto down = [](float v) { return s32(std::floor(v / kStep)) * s32(kStep); };
++    const Area area{.left = down(std::clamp(left - room, 0.0f, width)),
++                    .top = down(std::clamp(top - room, 0.0f, height)),
++                    .right = std::min(down(std::clamp(right + room, 0.0f, width) + kStep - 1.0f), s32(g_view.width)),
++                    .bottom = std::min(down(std::clamp(bottom + room, 0.0f, height) + kStep - 1.0f), s32(g_view.height))};
++    if (right > left && bottom > top) {
++        g_area_seen.Add(area);
++    }
++}
++
++bool Begin(const void* entity, const Gpu::ImageRef& picture) {
++    if (!LauncherPicture().fsr3) {
++        if (!g_begun) {
++            Release();
++        }
++        return false;
++    }
++    if (!picture || !Gpu::CanWrite(picture)) {
++        return false;
++    }
++    const auto& desc = Gpu::DescOf(picture);
++    if (!std::exchange(g_begun, true)) {
++        g_holds = true;
++        g_moved = false;
++        g_behind = Temporal::TakeMotion();
++        if (g_view.width != desc.width || g_view.height != desc.height) {
++            g_view.width = desc.width;
++            g_view.height = desc.height;
++            g_area_seen = {};
++        }
++        g_reset = std::exchange(g_area, g_area_seen) != g_area_seen;
++        const u32 phase = ++g_picture % kPhases + 1;
++        g_view.jitter_x = g_area.Empty() ? 0.0f : Halton(phase, 2) - 0.5f;
++        g_view.jitter_y = g_area.Empty() ? 0.0f : Halton(phase, 3) - 0.5f;
++        if (!g_area.Empty()) {
++            Keep(g_under, "under the tracks", desc.format, g_area.Width(), g_area.Height(), false);
++            Gpu::CopyPart(picture, u32(g_area.left), u32(g_area.top), g_under);
++        }
++    }
++    g_view.seen = false;
++    g_view.depth = nullptr;
++    g_view.moved.clear();
++    g_tracks.push_back({.entity = entity});
++    g_drawing = true;
++    return true;
++}
++
++void End() {
++    g_drawing = false;
++    auto& track = g_tracks.back();
++    if (!g_view.seen) { // nothing of it was drawn
++        g_tracks.pop_back();
++        return;
++    }
++    track.camera = g_view.camera;
++    if (g_area.Empty()) { // the first picture, which only says where they are
++        return;
++    }
++    Keep(g_motion, "track motion", vk::Format::eR16G16Sfloat, g_view.width, g_view.height, true);
++    Keep(g_depth, "track depth", vk::Format::eR32Sfloat, g_view.width, g_view.height, true);
++    DrawTrackMotion(track);
++}
++
++bool Smooth(const Gpu::ImageRef& picture) {
++    if (!std::exchange(g_begun, false)) {
++        if (!LauncherPicture().fsr3) { // switched off: no track may come to say so
++            Release();
++        }
++        return true;
++    }
++    g_behind = nullptr;
++    const auto now = Clock::now();
++    const float milliseconds = std::chrono::duration<float, std::milli>(now - std::exchange(g_drawn_before, now)).count();
++    const auto before = std::exchange(g_before, std::move(g_tracks));
++    g_tracks.clear();
++    if (g_before.empty()) { // nothing of them was drawn
++        return true;
++    }
++    if (!picture || !Gpu::CanWrite(picture) || Gpu::DescOf(picture).width != g_view.width ||
++        Gpu::DescOf(picture).height != g_view.height) {
++        g_before.clear();
++        return false;
++    }
++    if (before.size() != g_before.size()) { // they have other places
++        g_area_seen = {};
++    }
++    if (g_area.Empty()) {
++        return false;
++    }
++    bool reset = g_reset || milliseconds > 300.0f || before.size() != g_before.size();
++    for (const auto& track : g_before) {
++        const auto old = std::ranges::find(before, track.entity, &Track::entity);
++        if (!reset) {
++            const float flown = PositionOf(track.camera)[1] - PositionOf(old->camera)[1];
++            reset = flown > 30.0f || flown < -1.0f; // it starts again, or skips a part
++        }
++    }
++    const auto part = [&](Gpu::ImageRef& image, const char* name, const Gpu::ImageRef& from) {
++        Keep(image, name, Gpu::DescOf(from).format, g_area.Width(), g_area.Height(), false);
++        Gpu::CopyPart(from, u32(g_area.left), u32(g_area.top), image);
++    };
++    part(g_part, "tracks", picture);
++    part(g_part_motion, "tracks' motion", g_motion);
++    part(g_part_depth, "tracks' depth", g_depth);
++    Keep(g_mask, "track mask", vk::Format::eR8Unorm, g_area.Width(), g_area.Height(), false);
++    const auto& camera = g_before.front().camera;
++    const float share = float(g_area.Height()) / float(g_view.height); // of what the camera sees
++    const auto smooth = Temporal::SmoothPart(
++        {.color = g_part,
++         .depth = g_part_depth,
++         .motion = g_part_motion,
++         .whole_width = g_view.width,
++         .whole_height = g_view.height,
++         .jitter = {g_view.jitter_x, g_view.jitter_y},
++         .phases = kPhases,
++         .milliseconds = milliseconds,
++         .reset = reset,
++         .nearest = camera[0],
++         .farthest = camera[1],
++         .tan_half_height = std::abs(camera[kCorners + 3] - camera[kCorners + 11]) * 0.5f * share / camera[1]});
++    RunOnPictures(ThePrograms().mask, g_part, g_under, g_mask);
++    if (Gpu::Dumping()) {
++        Gpu::NoteLine(fmt::format("FSR 3: {} tracks in {} {} {}x{}{}, shift {} {}", g_before.size(), g_area.left, g_area.top,
++                                  g_area.Width(), g_area.Height(), reset ? ", a cut" : "", g_view.jitter_x, g_view.jitter_y));
++        Gpu::DumpPicture(g_part, "tracks");
++        Gpu::DumpPicture(g_part_motion, "tracks' motion");
++        Gpu::DumpPicture(smooth, "tracks, smoothed");
++        Gpu::DumpPicture(g_mask, "track mask");
++    }
++    RunOnPictures(ThePrograms().put, smooth, g_mask, picture);
++    return true;
++}
++
++} // namespace Rb4::Renderer::Tracks
+diff --git a/src/rb4/renderer/tracks.h b/src/rb4/renderer/tracks.h
+new file mode 100644
+index 00000000..160c5033
+--- /dev/null
++++ b/src/rb4/renderer/tracks.h
+@@ -0,0 +1,59 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "rb4/renderer/gpu.h"
++
++// AMD FSR 3.1 (rb4_fsr3) for the note tracks too. The engine draws each as a scene of its own, with its own camera, over
++// the finished picture of the venue and in the picture's size. So the part of the picture they are in is smoothed in
++// that size, after the last of them, by temporal.h's programs with pictures before of its own. The lyrics, the scores and
++// the menus are drawn afterwards, and stay as they are.
++//
++// stage.cpp says when the engine draws one (Begin, End) and when all are drawn (Smooth); gpu.cpp asks for the camera it
++// is drawn with (See, Camera) and shows what is drawn (Capture, Cover). All on the thread the engine renders on.
++namespace Rb4::Renderer::Tracks {
++
++// Around the drawing of each track over `picture`. False: it is to be drawn as ever.
++bool Begin(const void* entity, const Gpu::ImageRef& picture);
++void End();
++// After the last of them. False when some were drawn and are not smoothed.
++bool Smooth(const Gpu::ImageRef& picture);
++// Makes what the first track needs, before a song begins.
++void Prepare();
++
++// --- For gpu.cpp ---
++
++inline bool g_drawing = false; // between Begin and End
++inline bool Drawing() {
++    return g_drawing;
++}
++
++// A draw to a target of this size comes: the first with a camera has the track's. `camera`: its constants.
++void See(u32 width, u32 height, const Gpu::ImageRef& depth, const float* camera);
++// The camera's constants with this picture's shift, when these are the track's and what is drawn to has the picture's size
++// (0: a compute program); others stay as they are.
++vk::DescriptorBufferInfo Camera(const vk::DescriptorBufferInfo& constants, const float* data, u32 width, u32 height);
++
++struct Drawn {
++    Gpu::BufferRef vertices, indices;
++    u32 vertex_type = 0;
++    u32 first_index = 0, index_count = 0;
++    bool wide_indices = false;
++    vk::CullModeFlags cull;
++    vk::FrontFace front;
++    const u8* instances = nullptr; // 120 bytes each, a transform's three rows first
++    u32 instance_count = 0;
++    // The tests that decide where it is seen.
++    bool depth_test = false, stencil_test = false;
++    vk::CompareOp stencil_compare = vk::CompareOp::eAlways;
++    u8 stencil_reference = 0, stencil_read = 0xFF;
++    // Of the track's surface: a pattern that scrolls, or a picture, which stays where the camera is.
++    enum class Surface : u8 { No, Pattern, Picture } surface = Surface::No;
++    float scrolled = 0; // the pattern, in the scene's units
++};
++void Capture(const Drawn& drawn);
++// Where it is in the picture: the lowest and the highest corner of its mesh.
++void Cover(const float* bounds, const u8* instances, u32 count);
++
++} // namespace Rb4::Renderer::Tracks
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index 474c8dd6..d8b04163 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -373,7 +373,7 @@ const std::vector<Category>& Categories() {
+                  {Row::Choice, "Sharpening", "rb4_sharpening",
+                   {{"off", "Off"}, {"low", "Low"}, {"medium", "Medium"}, {"high", "High"}}, "off"},
+                  {Row::Toggle, "AMD FSR 1 Upscaling", "rb4_fsr", kFalseTrue, "false"},
+-                 {Row::Choice, "AMD FSR 3.1 (Stage)", "rb4_fsr3",
++                 {Row::Choice, "AMD FSR 3.1", "rb4_fsr3",
+                   {{"off", "Off"}, {"native", "Native"}, {"quality", "Quality"}, {"balanced", "Balanced"},
+                    {"performance", "Performance"}},
+                   "off"},
+diff --git a/src/rb4native/host/stage.cpp b/src/rb4native/host/stage.cpp
+index dc5d771f..759b77c7 100644
+--- a/src/rb4native/host/stage.cpp
++++ b/src/rb4native/host/stage.cpp
+@@ -33,6 +33,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "rb4/launcher_mode.h"
+ #include "rb4/renderer/stage.h"
+ #include "rb4native/host/camera_shake.h"
+ #include "rb4native/host/options.h"
+@@ -193,7 +194,8 @@ struct DrawParams {
+     u8 unk_10[0x34];
+     bool first, last;
+     u8 unk_46[0x2A];
+-    bool only_mask;
++    bool only_mask;  // of the scene, its part of the "Scene Mask" and nothing else
++    // (More that is not known: not to be copied.)
+ };
+ static_assert(offsetof(DrawParams, only_mask) == 0x70);
+ static_assert(offsetof(DrawParams, first) == 0x44 && offsetof(DrawParams, last) == 0x45);
+@@ -235,6 +237,7 @@ float Seconds() {
+ // kept picture in those that come too early.
+ struct VenueClock {
+     const void* scene = nullptr;  // whose the kept picture is
++    bool smooth = false;          // it was smoothed
+     s32* rate = nullptr;          // its clock's own
+     s32 own_rate = 0;
+     double next = 0.0;
+@@ -251,18 +254,19 @@ struct VenueClock {
+     }
+ };
+ VenueClock g_clock;
++VenueClock g_menu_clock;  // of the menus' background: its rate alone
+ 
+-void SetRate(u8* entity, const void* drawer, bool full) {
++void SetRate(u8* entity, const void* drawer, bool full, VenueClock& clock = g_clock) {
+     u8* scene = SceneOf(entity, drawer);
+     u8* timelines = scene ? At<u8*>(scene, 0x188) : nullptr;
+     s32* rate = timelines ? &At<s32>(timelines, 0x50) : nullptr;
+     if (!rate) return;
+     // Another scene's, or a new one at this address, which is not as we left it.
+-    if (rate != g_clock.rate || *rate != 0) {
+-        g_clock.rate = rate;
+-        g_clock.own_rate = *rate;
++    if (rate != clock.rate || *rate != 0) {
++        clock.rate = rate;
++        clock.own_rate = *rate;
+     }
+-    *rate = full ? 0 : g_clock.own_rate;
++    *rate = full ? 0 : clock.own_rate;
+ }
+ 
+ // Whether a venue or menu background comes to the screen: it is not the last one that was, or there was none for some
+@@ -288,6 +292,8 @@ bool LeaveOutFirst(bool begins, u8* entity, const Targets* result) {
+     Log("stage: %s begins: its first picture is left out", At<const char*>(At<void*>(entity, 0x120), 0x08));
+     return true;
+ }
++// All of the song's picture so far is smoothed by FSR 3.1 (VenueEnds, TracksEnd): it needs no more antialiasing.
++bool g_smooth = false;
+ 
+ Targets* DrawVenue(Targets* result, void* drawer, u8* entity, DrawParams* params, const Targets* previous) {
+     auto* draw = Game<DrawScene>(kDrawScene);
+@@ -295,20 +301,25 @@ Targets* DrawVenue(Targets* result, void* drawer, u8* entity, DrawParams* params
+     const int fps = kRates[g_rate];
+     const bool limited = fps != 0 && fps != kUncapped;
+     const Filter filter = kFilters[g_filter].filter;
+-    SetRate(entity, drawer, fps != 0);
++    // (With FSR 3.1 it is drawn whole in every frame too: at its own rate the engine draws a half of it in each.)
++    SetRate(entity, drawer, fps != 0 || Rb4::LauncherPicture().fsr3);
+     const u64 before = previous && previous->size ? previous->data[0].drawn : 0;
+     if (!params->last) {
+         if (IsOn(PlayOption::BlackBackground)) {
+             g_clock.scene = nullptr;
+-            if (Rb4::Renderer::ShowPicture(TextureOf(params, before), nullptr)) return StayAt(result, previous);
++            if (Rb4::Renderer::ShowPicture(TextureOf(params, before), nullptr)) {
++                g_smooth = Rb4::LauncherPicture().fsr3;  // black has no edges
++                return StayAt(result, previous);
++            }
+         } else if (limited && !g_clock.Due(entity, fps) &&
+                    Rb4::Renderer::ShowKept(TextureOf(params, before), filter, Seconds())) {
++            g_smooth = g_clock.smooth;
+             return StayAt(result, previous);
+         }
+     }
+     Rb4::Renderer::VenueBegins();
+     draw(result, drawer, entity, params, previous);
+-    Rb4::Renderer::VenueEnds();
++    g_smooth = Rb4::Renderer::VenueEnds();
+     g_clock.scene = nullptr;
+     if (LeaveOutFirst(begins, entity, result)) return result;  // (Nor is it to be shown again.)
+     if ((!limited && filter == Filter::Off) || result->size != 1) return result;
+@@ -320,6 +331,7 @@ Targets* DrawVenue(Targets* result, void* drawer, u8* entity, DrawParams* params
+     }
+     if (kept) {
+         g_clock.scene = entity;
++        g_clock.smooth = g_smooth;
+         if (filter != Filter::Off) Rb4::Renderer::ShowKept(texture, filter, Seconds());
+     }
+     return result;
+@@ -333,11 +345,20 @@ Targets* DrawMenuBackground(Targets* result, void* drawer, u8* entity, DrawParam
+     const Filter filter = g_theme_filter;
+     const bool replaces = g_theme_replaces;
+     lock.unlock();
++    g_smooth = false;  // (The menus keep the game's antialiasing.)
+     if (replaces && params->first && !params->last) {
+         const u64 before = previous && previous->size ? previous->data[0].drawn : 0;
+         if (Rb4::Renderer::ShowPicture(TextureOf(params, before), picture)) return StayAt(result, previous);
+     }
++    // At its own rate the engine draws one picture of it in two frames, a half in each: FSR 3.1 needs it whole.
++    static bool whole = false;
++    if (Rb4::LauncherPicture().fsr3 || whole) {
++        whole = Rb4::LauncherPicture().fsr3;
++        SetRate(entity, drawer, whole, g_menu_clock);
++    }
++    Rb4::Renderer::VenueBegins(true);
+     draw(result, drawer, entity, params, previous);
++    Rb4::Renderer::VenueEnds();
+     LeaveOutFirst(begins, entity, result);
+     if (filter == Filter::Off || result->size != 1) return result;
+     const void* texture = TextureOf(params, result->data[0].drawn);
+@@ -351,6 +372,20 @@ SYSV Targets* Draw(Targets* result, void* drawer, u8* entity, DrawParams* params
+     const char* path = file ? At<const char*>(file, 0x08) : nullptr;
+     if (path && params && params->num_buffers == 1 && params->buffers[0]) {
+         const std::string_view name(path);
++        // The note tracks come one after another over the venue, then the antialiasing, the vocals and the menus.
++        const void* const before = TextureOf(params, previous && previous->size ? previous->data[0].drawn : 0);
++        const bool track = name == "track/guitar_unlit.scene" || name == "track/drums_unlit.scene";
++        if (!params->only_mask) {
++            if (track && !params->last && Rb4::Renderer::TrackBegins(entity, before)) {
++                Game<DrawScene>(kDrawScene)(result, drawer, entity, params, previous);
++                Rb4::Renderer::TrackEnds();
++                return result;
++            }
++            // A track that is not smoothed needs the game's antialiasing.
++            if (!Rb4::Renderer::TracksEnd(before) || track) g_smooth = false;
++            // The game's CMAA, a scene of its own.
++            if (name == "shared/scene/antialias.scene" && std::exchange(g_smooth, false)) return StayAt(result, previous);
++        }
+         if (name.starts_with("venue/") && !name.starts_with("venue/shared/")) {
+             StageKitVenue(name);
+             return DrawVenue(result, drawer, entity, params, previous);
+diff --git a/src/video_core/host_shaders/CMakeLists.txt b/src/video_core/host_shaders/CMakeLists.txt
+index 40f8260c..f62ddec4 100644
+--- a/src/video_core/host_shaders/CMakeLists.txt
++++ b/src/video_core/host_shaders/CMakeLists.txt
+@@ -46,6 +46,7 @@ add_host_shader(rb4_motion.comp rb4_motion_comp)
+ add_host_shader(rb4_motion.vert rb4_motion_vert)
+ add_host_shader(rb4_motion.vert rb4_motion_skinned_vert SKINNED=1)
+ add_host_shader(rb4_motion.frag rb4_motion_frag)
++add_host_shader(rb4_motion_track.frag rb4_motion_track_frag)
+ add_host_shader(rb4_rt_lamps.comp rb4_rt_lamps_comp)
+ add_host_shader(rb4_rt_learn.comp rb4_rt_learn_comp)
+ add_host_shader(rb4_rt_light.comp rb4_rt_light_comp)
+@@ -54,6 +55,9 @@ add_host_shader(rb4_rt_skin.comp rb4_rt_skin_comp)
+ add_host_shader(rb4_rt_smooth.comp rb4_rt_smooth_comp)
+ add_host_shader(rb4_smaller.comp rb4_smaller_comp)
+ add_host_shader(rb4_stage.comp rb4_stage_comp)
++add_host_shader(rb4_tracks.comp rb4_tracks_fill_comp FILL=1)
++add_host_shader(rb4_tracks.comp rb4_tracks_mask_comp MASK=1)
++add_host_shader(rb4_tracks.comp rb4_tracks_put_comp)
+ 
+ # AMD FSR 3.1.4 (fsr3/LICENSE.txt), the options as rb4/renderer/temporal.cpp uses it.
+ set(FSR3_OPTIONS
+diff --git a/src/video_core/host_shaders/rb4_motion.vert b/src/video_core/host_shaders/rb4_motion.vert
+index 364314f1..96686c6a 100644
+--- a/src/video_core/host_shaders/rb4_motion.vert
++++ b/src/video_core/host_shaders/rb4_motion.vert
+@@ -21,7 +21,7 @@ layout(location = 8) in vec4 before2;
+ layout(binding = 0, std140) uniform Cameras {
+     vec4 view_now[4]; // the view and projection's rows, with the shift
+     vec4 view_before[4];
+-    vec4 jitter;
++    vec4 jitter; // x, y; z: how much nearer it is than the depth it is tested against
+ };
+ #ifdef SKINNED
+ layout(binding = 1, std430) readonly buffer BonesNow {
+@@ -59,4 +59,5 @@ void main() {
+     gl_Position = vec4(dot(view_now[0], world), dot(view_now[1], world), dot(view_now[2], world), dot(view_now[3], world));
+     to_now = vec3(gl_Position.xy - jitter.xy * gl_Position.w, gl_Position.w);
+     to_before = vec3(dot(view_before[0], old), dot(view_before[1], old), dot(view_before[3], old));
++    gl_Position.z += jitter.z * gl_Position.w;
+ }
+diff --git a/src/video_core/host_shaders/rb4_motion_track.frag b/src/video_core/host_shaders/rb4_motion_track.frag
+new file mode 100644
+index 00000000..73a789b5
+--- /dev/null
++++ b/src/video_core/host_shaders/rb4_motion_track.frag
+@@ -0,0 +1,22 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 450
++
++// The motion and the depth of a note track's parts, most of which the engine draws without writing their depth
++// (rb4/renderer/tracks.cpp; rb4_motion.vert).
++
++layout(location = 0) in vec3 to_now;
++layout(location = 1) in vec3 to_before;
++layout(location = 0) out vec2 motion;
++layout(location = 1) out float depth;
++
++const float kNearer = 1e-4; // tracks.cpp's
++
++void main() {
++    motion = vec2(0.0);
++    if (to_before.z > 0.0) {
++        motion = clamp((to_before.xy / to_before.z - to_now.xy / to_now.z) * vec2(0.5, -0.5), -4.0, 4.0);
++    }
++    depth = max(gl_FragCoord.z - kNearer, 0.0);
++}
+diff --git a/src/video_core/host_shaders/rb4_tracks.comp b/src/video_core/host_shaders/rb4_tracks.comp
+new file mode 100644
+index 00000000..a8f9645c
+--- /dev/null
++++ b/src/video_core/host_shaders/rb4_tracks.comp
+@@ -0,0 +1,50 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Around FSR 3.1's picture of the note tracks (rb4/renderer/tracks.cpp).
++// FILL: the motion of the venue behind them, before theirs is drawn over it.
++// MASK: where the tracks changed the picture that was there, and a pixel around it.
++// Neither: FSR 3.1's picture, there alone.
++#version 460
++#extension GL_EXT_samplerless_texture_functions : require
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(binding = 0) uniform texture2D from;
++layout(binding = 1) uniform texture2D other;
++#ifdef MASK
++layout(binding = 2, r8) uniform image2D to;
++#else
++layout(binding = 2) uniform writeonly image2D to;
++#endif
++layout(binding = 3) uniform writeonly image2D depth;
++layout(push_constant) uniform Push {
++    ivec2 corner; // of the tracks' part in the whole picture
++    ivec2 size;
++};
++
++void main() {
++    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(p, size))) {
++        return;
++    }
++#if defined(FILL)
++    const ivec2 have = textureSize(from, 0), q = corner + p;
++    imageStore(to, q, texelFetch(from, min(q * have / imageSize(to), have - 1), 0));
++    imageStore(depth, q, vec4(0.0));
++#elif defined(MASK)
++    bool changed = false;
++    for (int y = -1; y <= 1 && !changed; ++y) {
++        for (int x = -1; x <= 1; ++x) {
++            const ivec2 q = clamp(p + ivec2(x, y), ivec2(0), size - 1);
++            changed = changed || any(notEqual(texelFetch(from, q, 0).rgb, texelFetch(other, q, 0).rgb));
++        }
++    }
++    // It stays for the next pictures: what the jitter moves over an edge would come and go.
++    imageStore(to, p, vec4(changed ? 1.0 : max(imageLoad(to, p).r - 0.125, 0.0)));
++#else
++    if (texelFetch(other, p, 0).r > 0.0) {
++        imageStore(to, corner + p, vec4(max(texelFetch(from, p, 0).rgb, 0.0), 1.0));
++    }
++#endif
++}
+-- 
+2.43.0
+

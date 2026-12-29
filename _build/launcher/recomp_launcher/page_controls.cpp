@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "app.h"
@@ -349,9 +350,28 @@ constexpr int kSongTilt = 10;
 constexpr int kSongKick = 11;
 constexpr int kSongYellowCymbal = 12;  // then blue and green: Rock Band 4's, on no button by default
 // Which buttons for songs: Guitar Hero III's layout, strummed as a guitar, a drum kit's.
-enum SongSet { kSetGh3, kSetStrum, kSetDrums };
+// kSetKit: a real drum kit's pads (kKitPads), in gamepad_drum_song_binds too.
+enum SongSet { kSetGh3, kSetStrum, kSetDrums, kSetKit };
 constexpr int kInputLeftStick = 34;
 constexpr int kInputRightStick = 35;
+// What can be hit on a real Rock Band kit: its token in gamepad_drum_song_binds (the emulator's
+// src/rb4/controller_remap.cpp, KitPadsOf) and its name. Inputs 48-56.
+constexpr int kInputKitFirst = 48;
+struct KitPad {
+  const char* token;
+  const char* name;
+};
+constexpr KitPad kKitPads[] = {
+    {"kit_red", "Red pad"},
+    {"kit_yellow", "Yellow pad"},
+    {"kit_blue", "Blue pad"},
+    {"kit_green", "Green pad"},
+    {"kit_yellow_cymbal", "Yellow cymbal"},
+    {"kit_blue_cymbal", "Blue cymbal"},
+    {"kit_green_cymbal", "Green cymbal"},
+    {"kit_kick", "Kick pedal"},
+    {"kit_pedal", "2nd pedal"},
+};
 constexpr int kSongOpen = 5;
 constexpr int kSongStar = 6;
 constexpr int kSongWhammy = 7;
@@ -365,6 +385,18 @@ SongTokens DefaultSongTokens(SongSet set = kSetGh3) {
   if (set == kSetDrums) {
     return {{{"south", ""}, {"east", ""}, {"north", ""}, {"west", ""}, {"rb", ""}, {"", ""},
              {"back", ""}, {"", ""}, {"", ""}, {"", ""}, {"", ""}, {"lb", ""}}};
+  }
+  if (set == kSetKit) {
+    SongTokens own;
+    own[0][0] = "kit_green";
+    own[1][0] = "kit_red";
+    own[2][0] = "kit_yellow";
+    own[3][0] = "kit_blue";
+    own[kSongKick] = {"kit_kick", "kit_pedal"};
+    own[kSongYellowCymbal][0] = "kit_yellow_cymbal";
+    own[kSongYellowCymbal + 1][0] = "kit_blue_cymbal";
+    own[kSongYellowCymbal + 2][0] = "kit_green_cymbal";
+    return own;
   }
   return {{{"lt", ""},
            {"lb", ""},
@@ -392,6 +424,9 @@ uint64_t TokenBits(std::string_view token) {
   }
   if (token == "lstick") return Bit(kInputLeftStick);
   if (token == "rstick") return Bit(kInputRightStick);
+  for (size_t i = 0; i < std::size(kKitPads); ++i) {
+    if (EqualsCI(token, kKitPads[i].token)) return Bit(kInputKitFirst + int(i));
+  }
   for (const InputName& n : kInputNames) {
     if (EqualsCI(token, n.name)) return Bit(n.input);
   }
@@ -412,8 +447,12 @@ SongTokens SongTokensOf(std::string_view text, std::string_view key, SongSet set
         std::array<std::string, 2> chips;
         size_t n = 0;
         ForEachPiece(entry.substr(equals + 1), '|', [&](std::string_view input) {
-          if (!input.empty() && n < 2 && TokenBits(input)) chips[n++] = std::string(input);
+          const uint64_t bits = TokenBits(input);
+          // A real kit has its pads only, a controller its buttons only.
+          if (n < 2 && bits && (set == kSetKit) == (bits >= Bit(kInputKitFirst))) chips[n++] = std::string(input);
         });
+        // A real kit's entry from before its pads had rows: none of its own (RB4.exe's KitPadsOf).
+        if (set == kSetKit && n == 0 && !Trim(entry.substr(equals + 1)).empty()) continue;
         tokens[size_t(a)] = chips;
       }
     });
@@ -487,6 +526,62 @@ std::vector<Pad> ConnectedPads() {
   }
   SDL_free(ids);
   return pads;
+}
+
+// What is being hit on the real kit `id`, as its token; empty when nothing is. The colors are on the face buttons; which
+// buttons say pad or cymbal, and the second pedal's, depend on the console (the emulator's src/input/instruments.cpp):
+//   Xbox 360: pad on the right stick's click, cymbal on RB, second pedal on the left stick's click
+//   PS3, Wii: pad on the left stick's click, cymbal on the right one's, second pedal on R1
+// SDL has the whole report's buttons by the time its first event comes, so the color and its flag are read together.
+// As RB4.exe has them: a color is the one its button is on in the saved `layout`, a PS3 or Wii kit's flags and pedals are its
+// own, an Xbox 360 kit's go by the layout too, and with "Swap drum pads and cymbals" on (`swapped`) the two flags change
+// places first.
+std::string KitHit(SDL_JoystickID id, const Sources& layout, bool swapped) {
+  SDL_Gamepad* gamepad = SDL_GetGamepadFromID(id);
+  if (!gamepad) return {};
+  const bool ps3 = SDL_GetRealGamepadTypeForID(id) == SDL_GAMEPAD_TYPE_PS3 &&
+                   !(SDL_GetGamepadVendorForID(id) == 0x12BA && SDL_GetGamepadProductForID(id) == 0x0120);
+  // (Buttons only: a kit has no triggers, and its sticks are how hard its pads are hit.)
+  auto down_in = [&](const Sources& sources, Control control) {
+    for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+      if ((sources[size_t(control)] & Bit(b)) && SDL_GetGamepadButton(gamepad, SDL_GamepadButton(b))) return true;
+    }
+    return false;
+  };
+  // (On a PS3 or Wii kit a layout moves the four colors among themselves only: RB4.exe's instruments.cpp, ApplyLayoutToKit.)
+  Sources colors = layout;
+  if (ps3) {
+    for (Control color : {kA, kB, kX, kY}) {
+      colors[size_t(color)] &= Bit(SDL_GAMEPAD_BUTTON_SOUTH) | Bit(SDL_GAMEPAD_BUTTON_EAST) |
+                               Bit(SDL_GAMEPAD_BUTTON_WEST) | Bit(SDL_GAMEPAD_BUTTON_NORTH);
+    }
+  }
+  auto down = [&](Control color) { return down_in(colors, color); };
+  auto other = [&](Control control) { return down_in(ps3 ? kDefaultSources : layout, control); };
+  bool pad = other(ps3 ? kLS : kRS);
+  bool cymbal = other(ps3 ? kRS : kRB);
+  if (swapped) std::swap(pad, cymbal);
+  cymbal = cymbal && !pad;
+  if (down(kB)) return "kit_red";
+  if (down(kY)) return cymbal ? "kit_yellow_cymbal" : "kit_yellow";
+  if (down(kX)) return cymbal ? "kit_blue_cymbal" : "kit_blue";
+  if (down(kA)) return cymbal ? "kit_green_cymbal" : "kit_green";
+  if (other(kLB)) return "kit_kick";
+  if (other(ps3 ? kRB : kLS)) return "kit_pedal";
+  return {};
+}
+
+// Whether KitHit can tell what is hit on the real kit `id`: an Xbox 360, PS3 or Wii Rock Band one. The PS4's, the PS5's and the
+// Xbox One's (which GameInput reads) say it another way, so their pads stay where they are. A Guitar Hero kit has no flags;
+// a wireless one for the Xbox 360 has its receiver's IDs and can't be told apart.
+bool HasMovablePads(SDL_JoystickID id) {
+  const Uint8 driver = SDL_GetJoystickGUIDForID(id).data[14];
+  const SDL_GamepadType type = SDL_GetRealGamepadTypeForID(id);
+  if (type == SDL_GAMEPAD_TYPE_PS3) {
+    return !(SDL_GetGamepadVendorForID(id) == 0x12BA && SDL_GetGamepadProductForID(id) == 0x0120);  // Guitar Hero's
+  }
+  if (SDL_GetGamepadVendorForID(id) == 0x1430) return false;  // RedOctane: Guitar Hero's
+  return driver == 'x' || (type == SDL_GAMEPAD_TYPE_XBOX360 && driver != 'g');
 }
 
 enum class Family { kXbox, kPlayStation, kNintendo };
@@ -620,6 +715,9 @@ Label SongLabelOf(std::string_view token, SDL_GamepadType type, const Texts& t) 
   if (token == "dpad") return {t.pad_buttons[12]};
   if (token == "lstick") return {t.song_left_stick};
   if (token == "rstick") return {t.song_right_stick};
+  for (const KitPad& pad : kKitPads) {
+    if (EqualsCI(token, pad.token)) return {pad.name};
+  }
   for (const InputName& n : kInputNames) {
     if (EqualsCI(token, n.name)) return LabelOf(n.input, type);
   }
@@ -810,7 +908,17 @@ bool App::OnPadCapture(const SDL_Event& event) {
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
       // Only the controller being edited.
       if (event.gbutton.which == pad_listen_id_) {
-        if (song_listen_ >= 0) {
+        if (song_listen_ >= 0 && song_listen_set_ == int(kSetKit)) {
+          // A real kit: the pad, cymbal or pedal hit.
+          bool swapped = false;
+          for (size_t i = 0; i < game::kToggles.size(); ++i) {
+            if (std::string_view(game::kToggles[i].cvar) == "rb4_swap_cymbals") swapped = settings_.o.toggles[i];
+          }
+          const Sources layout = DeviceSources(settings_.o.gamepad_remap, settings_.o.device_remap,
+                                               TypeKey(SDL_GetGamepadTypeForID(pad_listen_id_)), PadKey(pad_listen_id_));
+          const std::string hit = KitHit(pad_listen_id_, layout, swapped);
+          if (!hit.empty()) AssignSong(hit);
+        } else if (song_listen_ >= 0) {
           auto n = std::find_if(std::begin(kInputNames), std::end(kInputNames),
                                 [&](const InputName& i) { return i.input == event.gbutton.button; });
           if (n != std::end(kInputNames)) AssignSong(n->name);
@@ -820,6 +928,8 @@ bool App::OnPadCapture(const SDL_Event& event) {
       }
       return true;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+      // A real kit's axes are how hard its pads are hit.
+      if (song_listen_ >= 0 && song_listen_set_ == int(kSetKit)) return true;
       // A trigger counts when it was released as the wait began and is then pressed nearly all the way: an Xbox 360
       // Guitar Hero guitar's accelerometer is on its triggers, at half when still and at either end as the guitar
       // turns, and a trigger that rests pressed only ever leaves the end.
@@ -948,8 +1058,9 @@ void App::AssignPad(int input) {
 // The input given to the control of the song being assigned. It leaves any other chip it was on, so that one input
 // never plays two controls (the D-pad's chip goes when one of its directions is taken).
 std::string& App::SongBindsText(int set) {
-  return set == kSetStrum ? settings_.o.strum_song_binds : set == kSetDrums ? settings_.o.drum_song_binds
-                                                                            : settings_.o.song_binds;
+  return set == kSetStrum                      ? settings_.o.strum_song_binds
+         : set == kSetDrums || set == kSetKit ? settings_.o.drum_song_binds
+                                              : settings_.o.song_binds;
 }
 
 void App::AssignSong(const std::string& token) {
@@ -2372,18 +2483,81 @@ void App::PadControlRows(const ControlDevice& device, std::vector<ControlRow>& r
   };
   // The Xbox 360 controller's buttons (the menus'): each its own row, the D-pad's four directions last (GHWoRRecomp
   // issue #19: a guitar's strum through an adapter may be on other buttons).
-  auto xbox_rows = [&]() {
+  // `movable_pads`: a real kit whose pads have rows of their own, so only Start, Back and any other that is changed.
+  auto xbox_rows = [&](bool movable_pads = false) {
+    auto shown = [&](int c) {
+      return !movable_pads || c == kStart || c == kBack || sources[size_t(c)] != base[size_t(c)];
+    };
     for (int r = 0; r < kRows; ++r) {
-      if (kRowControl[r] < 0) continue;
-      pad_bind(kRowControl[r], t_.pad_buttons[r], 0, Format(t_.bind_desc_nav, t_.pad_buttons[r]));
+      if (kRowControl[r] < 0 || !shown(kRowControl[r])) continue;
+      std::string desc = Format(t_.bind_desc_nav, t_.pad_buttons[r]);
+      if (movable_pads && r < 4) desc += " It moves this color's pad and cymbal in songs too.";
+      pad_bind(kRowControl[r], t_.pad_buttons[r], 0, desc);
     }
     constexpr std::pair<int, Bind> kDirections[] = {
         {kDUp, Bind::kDpadUp}, {kDDown, Bind::kDpadDown}, {kDLeft, Bind::kDpadLeft}, {kDRight, Bind::kDpadRight}};
     for (const auto& [control, bind] : kDirections) {
+      if (!shown(control)) continue;
       const char* name = t_.binds[int(bind)];
       pad_bind(control, name, 0, Format(t_.bind_desc_nav, name));
     }
   };
+
+#ifdef GAME_PS4_TITLE_ID
+  // A real Rock Band kit: each lane of the game with the pad, cymbal or pedal that plays it, assigned by hitting it
+  // (RB4.exe's controller_remap.cpp, KitPadsOf), then the kit's buttons.
+  if (real_kit && HasMovablePads(id)) {
+    start_section(t_.section_song);
+    const SongTokens hits = SongTokensOf(settings_.o.drum_song_binds, key, kSetKit);
+    const SongTokens own_hits = DefaultSongTokens(kSetKit);
+    int cymbal = kSongYellowCymbal;  // yellow, blue, green, as the game's list has them
+    for (const game::GameControlGroup& pads : game::GameDrumPadsFor(language_)) {
+      start_group(pads.title, ps4_drums ? "" : "Set this player's instrument to Drums to play them.");
+      for (const game::GameControl& pad : pads.controls) {
+        int a = -1;
+        switch (ControlOf(pad.bind)) {
+          case kA: a = 0; break;
+          case kB: a = 1; break;
+          case kY: a = 2; break;
+          case kX: a = 3; break;
+          case kLB: a = kSongKick; break;
+          default: a = cymbal++; break;
+        }
+        ControlRow row;
+        row.kind = ControlRow::Kind::kBind;
+        row.id = "kit:" + std::to_string(a);
+        row.label = a == kSongKick ? "Kick" : pad.name;
+        row.dot = Hex(pad.chip_color);
+        row.desc = "What you hit on the kit to play this. Choose it, then hit the pad, cymbal or pedal you want.";
+        row.affects = "A pad plays one thing: assigned here, it leaves the row it was on.";
+        row.slot_name = "Pad";
+        row.listen_text = "Hit a pad\xE2\x80\xA6";
+        for (int slot = 0; slot < 2; ++slot) {
+          const std::string& token = hits[size_t(a)][size_t(slot)];
+          row.slots.push_back(token.empty() ? ControlSlot{} : SlotOf(SongLabelOf(token, type, t_)));
+          const std::string& own_token = own_hits[size_t(a)][size_t(slot)];
+          if (!own_token.empty()) {
+            row.default_text += (row.default_text.empty() ? "" : " / ") + SongLabelOf(own_token, type, t_).text;
+          }
+        }
+        if (song_listen_ == a && pad_listen_id_ == id && song_listen_set_ == int(kSetKit)) row.listening = song_listen_slot_;
+        row.listen = [this, id, a](int slot) { StartSongListen(id, a, slot, int(kSetKit)); };
+        row.clear = [this, key, a](int slot) {
+          std::string& text = settings_.o.drum_song_binds;
+          SongTokens now = SongTokensOf(text, key, kSetKit);
+          now[size_t(a)][size_t(slot)].clear();
+          text = WithSongTokens(text, key, now, kSetKit);
+          Changed();
+        };
+        push(std::move(row));
+      }
+    }
+    start_section(t_.section_menus);
+    start_group(t_.group_buttons);
+    xbox_rows(true);
+    return;
+  }
+#endif
 
   // A real guitar or drum kit: its own controls, the game's functions on its buttons (the sensors first).
   if (real_guitar || real_kit) {

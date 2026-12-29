@@ -47,6 +47,7 @@
 namespace launcher {
 struct OptionRow;
 }
+#include "hue.h"
 #include "settings.h"
 #include "stage_kit.h"
 #include "texts.h"
@@ -651,6 +652,7 @@ class App {
   ImTextureID game_icon_ = ImTextureID_Invalid;
   ImTextureID home_logo_ = ImTextureID_Invalid;  // the Home page's, in the place of the name
   int home_logo_shown_ = -1;                     // which one (game.h's kLogoValues); -1 none read yet
+  bool home_logo_waiting_ = false;               // for the game's files, which it is read from
   float home_logo_aspect_ = 0.0f;                // its height by its width
   std::vector<uint8_t> game_icon_png_;  // for the profiles' store
   bool game_icon_asked_ = false;
@@ -669,6 +671,9 @@ class App {
   void WledPower(bool on);
   std::string wled_on_;  // the device turned on for the game, to turn off after it
   std::future<void> wled_power_;
+  // Settings > Stage Kit > Philips Hue (Rock Band 4; hue.h): the connection to the bridge, saved once it is made.
+  void PollHue();
+  HueConnection hue_;
   std::optional<UpdateCheck> updates_;
   Update update_;
   OnlineRun online_;           // the Online tab's switch (Options::online_play)

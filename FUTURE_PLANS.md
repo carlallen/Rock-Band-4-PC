@@ -10,7 +10,6 @@ Last revised 2026-12-21. Items are numbered for discussion; the numbers can chan
 
 ## Known bugs
 
-4. The game can crash when moving between some song previews (*Beetlebum* to *Lithium*).
 5. The `/addcont130` add-on's files fail to open. This comes from an old log note and is unverified; it is possibly the song *Juice*.
 6. Custom characters' hair doesn't swing.
 7. Character mods without a `.ske.xen` (Guitar Hero skeleton) can't be added.

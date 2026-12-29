@@ -1,0 +1,251 @@
+From f25c969363b31d069ae5c3040e367d0f727aa27b Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:20:51 -0800
+Subject: [PATCH] input: each pad, cymbal and pedal of a real kit can play
+ another lane
+
+For Xbox 360, PS3 and Wii Rock Band kits. The launcher's Controls tab writes them to
+gamepad_drum_song_binds ("controller:yellow_cymbal=kit_blue_cymbal,blue_cymbal=,..."). A
+lane named there plays from the pads it lists only; the other lanes keep their own.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/input/instrument_report.cpp | 19 ++++++++++
+ src/input/instrument_report.h   |  5 +++
+ src/input/instruments.cpp       | 24 ++++++++++++
+ src/rb4/controller_remap.cpp    | 67 +++++++++++++++++++++++++++++++++
+ src/rb4/controller_remap.h      | 10 +++++
+ 5 files changed, 125 insertions(+)
+
+diff --git a/src/input/instrument_report.cpp b/src/input/instrument_report.cpp
+index 723829b0..b107a34e 100644
+--- a/src/input/instrument_report.cpp
++++ b/src/input/instrument_report.cpp
+@@ -100,6 +100,25 @@ DrumState FourLaneDrums(u8 hits, u8 red, u8 yellow, u8 blue, u8 green) {
+     return state;
+ }
+ 
++DrumState MovePads(const DrumState& hit, std::span<const u16, NumDrumLanes + 2> lanes) {
++    DrumState moved;
++    const auto play = [&](size_t pad, u8 velocity) {
++        for (size_t lane = 0; velocity != 0 && lane < NumDrumLanes; lane++) {
++            if (lanes[pad] & (1 << lane)) {
++                moved.velocities[lane] = std::max(moved.velocities[lane], velocity);
++            }
++        }
++        moved.kick1 |= velocity != 0 && (lanes[pad] & (1 << NumDrumLanes));
++        moved.kick2 |= velocity != 0 && (lanes[pad] & (1 << (NumDrumLanes + 1)));
++    };
++    for (size_t pad = 0; pad < NumDrumLanes; pad++) {
++        play(pad, hit.velocities[pad]);
++    }
++    play(NumDrumLanes, hit.kick1 ? 255 : 0);
++    play(NumDrumLanes + 1, hit.kick2 ? 255 : 0);
++    return moved;
++}
++
+ u8 PickupNotch(u8 raw, u8& last_notch) {
+     if (raw != 0x7F) {
+         last_notch = std::min<u8>(raw / (255 / 5), 4);
+diff --git a/src/input/instrument_report.h b/src/input/instrument_report.h
+index e45b3c52..7c577777 100644
+--- a/src/input/instrument_report.h
++++ b/src/input/instrument_report.h
+@@ -5,6 +5,7 @@
+ 
+ #include <array>
+ #include <optional>
++#include <span>
+ 
+ #include "common/types.h"
+ 
+@@ -82,6 +83,10 @@ void SetSwappedCymbals(bool swapped);
+ // hit together with the pad of its color reports its velocity in the red one.
+ DrumState FourLaneDrums(u8 hits, u8 red, u8 yellow, u8 blue, u8 green);
+ 
++// The hits as the player has the kit's pads play them: for each lane, then for the kick and the second kick, the lanes
++// it plays as bits, in the same order.
++DrumState MovePads(const DrumState& hit, std::span<const u16, NumDrumLanes + 2> lanes);
++
+ // The notch of a five position pickup switch reported as a byte. PS3 and Wii guitars report 0x7F
+ // when the switch rests, which keeps the last notch.
+ u8 PickupNotch(u8 raw, u8& last_notch);
+diff --git a/src/input/instruments.cpp b/src/input/instruments.cpp
+index 94e8d5fa..5d9a73db 100644
+--- a/src/input/instruments.cpp
++++ b/src/input/instruments.cpp
+@@ -332,6 +332,26 @@ static void ApplyLayoutToKit(SDL_Gamepad* gamepad, const ControllerState& contro
+     }
+ }
+ 
++// The kit's hits on the lanes the player gave its pads, cymbals and pedals, once a layout has moved their colors.
++static void ApplyKitPads(SDL_Gamepad* gamepad, OrbisPadData& data) {
++    const auto lanes = Rb4::Remap::KitPads(gamepad);
++    if (!lanes) {
++        return;
++    }
++    const auto pressed = [&data](OrbisPadButtonDataOffset button) { return (data.buttons & button) == button; };
++    DrumState hit{.kick1 = pressed(OrbisPadButtonDataOffset::L1), .kick2 = pressed(OrbisPadButtonDataOffset::R1)};
++    for (size_t lane = 0; lane < NumDrumLanes; ++lane) {
++        if (u8& encoded = data.deviceUniqueData[lane]; encoded != 0) {
++            hit.velocities[lane] = static_cast<u8>(std::max(255 - encoded, 1)); // as EncodeDrums has it
++            encoded = 0;
++        }
++    }
++    data.buttons = data.buttons & ~(OrbisPadButtonDataOffset::Circle | OrbisPadButtonDataOffset::Square |
++                                    OrbisPadButtonDataOffset::Triangle | OrbisPadButtonDataOffset::Cross |
++                                    OrbisPadButtonDataOffset::L1 | OrbisPadButtonDataOffset::R1);
++    EncodeDrums(MovePads(hit, *lanes), data);
++}
++
+ // Xbox 360 Rock Band drums: pads on the face buttons with pad (right stick click) and cymbal
+ // (right bumper) flags, kicks on the left bumper and left stick click, and velocities on the
+ // sticks. A PS3 or Wii kit whose own report is not read has the flags on the left and right stick click, the second kick
+@@ -458,6 +478,7 @@ void Apply(s32 player, SDL_Gamepad* gamepad, OrbisPadData& data) {
+             if (layout) {
+                 ApplyLayoutToKit(gamepad, controller, data);
+             }
++            ApplyKitPads(gamepad, data);
+             LogKit(player, gamepad, layout ? "its own report, with a layout of the player's" : "its own report", data);
+             break;
+         }
+@@ -468,6 +489,9 @@ void Apply(s32 player, SDL_Gamepad* gamepad, OrbisPadData& data) {
+             if (HidInstrument::IsPs3Drums(SDL_GetGamepadID(gamepad)) && Rb4::Remap::HasLayout(gamepad)) {
+                 ApplyLayoutToKit(gamepad, controller, data);
+             }
++            if (SDL_GetJoystickType(SDL_GetGamepadJoystick(gamepad)) == SDL_JOYSTICK_TYPE_DRUM_KIT) {
++                ApplyKitPads(gamepad, data);
++            }
+         }
+         LogKit(player, gamepad, Rb4::Remap::HasLayout(gamepad) ? "a controller with a layout of the player's" : "a controller",
+                data);
+diff --git a/src/rb4/controller_remap.cpp b/src/rb4/controller_remap.cpp
+index a7c7fdde..1af350a9 100644
+--- a/src/rb4/controller_remap.cpp
++++ b/src/rb4/controller_remap.cpp
+@@ -225,6 +225,61 @@ std::array<u64, 3> CymbalsOf(std::string_view text, SDL_Gamepad* gamepad) {
+     return cymbals;
+ }
+ 
++// The controller's section of gamepad_drum_song_binds: a real kit's pads ("kit_...") on the lanes.
++// A lane named there plays from the pads it lists only; the others keep their own.
++KitPadLanes KitPadsOf(std::string_view text, SDL_Gamepad* gamepad) {
++    constexpr const char* kLanes[] = {"red",         "blue",         "yellow", "green", "yellow_cymbal",
++                                      "blue_cymbal", "green_cymbal", "kick"};
++    constexpr const char* kPads[NumKitPads] = {
++        "kit_red",         "kit_blue",         "kit_yellow", "kit_green", "kit_yellow_cymbal",
++        "kit_blue_cymbal", "kit_green_cymbal", "kit_kick",   "kit_pedal"};
++    KitPadLanes lanes{};
++    for (size_t pad = 0; pad < lanes.size(); ++pad) {
++        lanes[pad] = u16(1 << pad);
++    }
++    ForEachPiece(text, ';', [&](std::string_view section) {
++        const size_t colon = section.rfind(':');
++        if (colon == std::string_view::npos || !SameController(gamepad, Trim(section.substr(0, colon)))) {
++            return;
++        }
++        ForEachPiece(section.substr(colon + 1), ',', [&](std::string_view entry) {
++            const size_t equals = entry.find('=');
++            if (equals == std::string_view::npos) {
++                return;
++            }
++            const std::string_view name = Trim(entry.substr(0, equals));
++            const auto lane = std::find_if(std::begin(kLanes), std::end(kLanes),
++                                           [&](const char* n) { return EqualsCI(name, n); });
++            if (lane == std::end(kLanes)) {
++                return;
++            }
++            const std::string_view inputs = Trim(entry.substr(equals + 1));
++            u32 pads = 0;
++            ForEachPiece(inputs, '|', [&](std::string_view input) {
++                for (size_t pad = 0; pad < NumKitPads; ++pad) {
++                    if (EqualsCI(input, kPads[pad])) {
++                        pads |= 1u << pad;
++                    }
++                }
++            });
++            // A gamepad's buttons, from before the kit's pads had rows of their own.
++            if (pads == 0 && !inputs.empty()) {
++                return;
++            }
++            const size_t bit = size_t(lane - std::begin(kLanes));
++            const bool kick = bit == KitKick;
++            const u16 taken = u16(kick ? (1 << KitKick) | (1 << KitPedal) : 1 << bit);
++            for (size_t pad = 0; pad < NumKitPads; ++pad) {
++                lanes[pad] = u16(lanes[pad] & ~taken);
++                if (pads & (1u << pad)) {
++                    lanes[pad] = u16(lanes[pad] | (1 << (kick && pad == KitPedal ? size_t(KitPedal) : bit)));
++                }
++            }
++        });
++    });
++    return lanes;
++}
++
+ // --- The whammy bar's and tilt's calibration ---
+ 
+ // (gip: an Xbox One guitar's tilt, 0 to 255, which the game's SDL has on the right trigger's axis.)
+@@ -279,6 +334,7 @@ struct Device {
+     Sources song_sources = kDefaultSources; // playing guitar in a song
+     bool in_song = false;
+     bool song_custom = false; // song_sources differs from the menus' layout
++    std::optional<KitPadLanes> kit_pads; // a real kit's, when some pad plays another lane
+     bool custom = false; // its layout differs from the standard one
+     Calibration whammy;
+     Calibration tilt;
+@@ -358,6 +414,12 @@ Device& DeviceOf(SDL_Gamepad* gamepad) {
+     if (device.song_custom) {
+         LOG_INFO(Input, "rb4: controller {} has a layout of its own in songs", key);
+     }
++    const KitPadLanes kit_pads = KitPadsOf(g_cymbals, gamepad);
++    for (size_t pad = 0; pad < kit_pads.size(); ++pad) {
++        if (kit_pads[pad] != u16(1 << pad)) {
++            device.kit_pads = kit_pads;
++        }
++    }
+     if (device.custom || device.whammy.axis >= 0 || device.tilt.axis >= 0 || device.tilt.off) {
+         LOG_INFO(Input, "rb4: controller {} ({}) uses the launcher's layout{}{}", key,
+                  type ? type : "standard", device.whammy.axis >= 0 ? ", whammy calibrated" : "",
+@@ -527,6 +589,11 @@ u8 Cymbals(SDL_Gamepad* gamepad, bool playing) {
+     return pressed;
+ }
+ 
++std::optional<KitPadLanes> KitPads(SDL_Gamepad* gamepad) {
++    std::scoped_lock lock{g_mutex};
++    return DeviceOf(gamepad).kit_pads;
++}
++
+ bool RewriteEvent(const SDL_Event& event, std::vector<SDL_Event>& out) {
+     SDL_JoystickID id;
+     if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+diff --git a/src/rb4/controller_remap.h b/src/rb4/controller_remap.h
+index 9676f6f3..00cdd776 100644
+--- a/src/rb4/controller_remap.h
++++ b/src/rb4/controller_remap.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+@@ -50,6 +51,15 @@ u8 Cymbals(SDL_Gamepad* gamepad, bool playing);
+ // While `playing` a guitar in a song, Button and Axis read the controller's layout for songs
+ // (gamepad_strum_song_binds, gamepad_device_remap's format: what differs from the menus').
+ void SetInSong(SDL_Gamepad* gamepad, bool playing);
++
++// A real drum kit's pads, each with the lanes it plays as bits: 0-6 are the input/instrument_report.h
++// DrumLanes (red, blue, yellow, green, then the yellow, blue and green cymbals), then the kick and
++// the second kick.
++enum KitPad : u8 { KitKick = 7, KitPedal = 8, NumKitPads = 9 };
++using KitPadLanes = std::array<u16, NumKitPads>;
++// The lanes given to the kit's pads on the launcher's Controls tab (gamepad_drum_song_binds too,
++// "controller:yellow_cymbal=kit_blue_cymbal,..."); none while every pad plays its own.
++std::optional<KitPadLanes> KitPads(SDL_Gamepad* gamepad);
+ // A trigger (`target` LEFT_TRIGGER or RIGHT_TRIGGER) as the layout presses it; other axes as they are.
+ int Axis(SDL_Gamepad* gamepad, SDL_GamepadAxis target);
+ 
+-- 
+2.43.0
+

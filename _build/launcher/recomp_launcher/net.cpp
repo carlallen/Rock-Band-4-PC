@@ -158,9 +158,9 @@ struct Request {
 };
 
 // One request to a LAN address (a router): no proxy, short timeouts. The status (0 when it did not answer) and the
-// body (WinHTTP joins a chunked one).
+// body (WinHTTP joins a chunked one). `device`: HTTPS too, whatever its certificate says.
 int LanRequest(const std::string& url, const wchar_t* method, const std::wstring& headers, const std::string& body,
-               std::string* reply) {
+               std::string* reply, bool device = false) {
   std::wstring wide_url = Wide(url);
   URL_COMPONENTS parts = {sizeof(parts)};
   wchar_t host[256] = {};
@@ -169,9 +169,9 @@ int LanRequest(const std::string& url, const wchar_t* method, const std::wstring
   parts.dwHostNameLength = DWORD(std::size(host));
   parts.lpszUrlPath = path;
   parts.dwUrlPathLength = DWORD(std::size(path));
-  if (!WinHttpCrackUrl(wide_url.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTP) {
-    return 0;
-  }
+  if (!WinHttpCrackUrl(wide_url.c_str(), 0, 0, &parts)) return 0;
+  const bool secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
+  if (secure && !device) return 0;
   Handle session, connection, request;
   session.h = WinHttpOpen(L"RecompLauncher", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
                           WINHTTP_NO_PROXY_BYPASS, 0);
@@ -180,8 +180,18 @@ int LanRequest(const std::string& url, const wchar_t* method, const std::wstring
   connection.h = WinHttpConnect(session.h, host, parts.nPort, 0);
   if (!connection.h) return 0;
   request.h = WinHttpOpenRequest(connection.h, method, std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength).c_str(),
-                                 nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+                                 nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                 secure ? WINHTTP_FLAG_SECURE : 0);
   if (!request.h) return 0;
+  if (secure) {
+    DWORD any = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                SECURITY_FLAG_IGNORE_CERT_DATE_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+    WinHttpSetOption(request.h, WINHTTP_OPTION_SECURITY_FLAGS, &any, sizeof(any));
+  }
+  if (device) {
+    DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    WinHttpSetOption(request.h, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof(never));
+  }
   if (!WinHttpSendRequest(request.h, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
                           headers.empty() ? 0 : DWORD(-1L), body.empty() ? nullptr : const_cast<char*>(body.data()),
                           DWORD(body.size()), DWORD(body.size()), 0) ||
@@ -310,6 +320,16 @@ Response Get(const std::string& url, const char* accept, int seconds) {
     response.status = 0;
     response.error = request.error;
   }
+  return response;
+}
+
+Response AskDevice(const std::string& url, const char* method, const std::vector<std::string>& headers,
+                   const std::string& body) {
+  std::wstring lines;
+  for (const std::string& header : headers) lines += Wide(header) + L"\r\n";
+  Response response;
+  response.status = LanRequest(url, Wide(method).c_str(), lines, body, &response.body, true);
+  if (response.status == 0) response.error = "no answer";
   return response;
 }
 

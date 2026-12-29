@@ -1,0 +1,328 @@
+From 270b77ad62b85fd4292bd642e487c7341b9f377e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 16:36:55 -0500
+Subject: [PATCH] rb4native: online, each player's track has the note colors
+ they chose
+
+Each game drew all of the band's tracks in its own player's. Now it says its colors to the band's server, which tells
+them to the others with the player's place, and a track takes those of its RBTrack's track_slot.
+---
+ src/rb4/renderer/backend.cpp       | 10 ++++++---
+ src/rb4/renderer/gpu.cpp           |  2 +-
+ src/rb4/renderer/look.cpp          | 21 +++++++++++++++--
+ src/rb4/renderer/look.h            | 28 ++++++++++++++++++++---
+ src/rb4native/host/online_show.cpp | 36 +++++++++++++++++++++++++++++-
+ src/rb4native/host/stage.cpp       | 33 +++++++++++++++++++++++++++
+ src/rb4native/host/visuals.cpp     | 10 +++------
+ 7 files changed, 123 insertions(+), 17 deletions(-)
+
+diff --git a/src/rb4/renderer/backend.cpp b/src/rb4/renderer/backend.cpp
+index d1e1d374..90e4e4f2 100644
+--- a/src/rb4/renderer/backend.cpp
++++ b/src/rb4/renderer/backend.cpp
+@@ -535,18 +535,22 @@ void PS4_SYSV_ABI SelectConstants(void* object, void*) {
+     struct Copy {
+         Gpu::Transient memory;
+         u64 frame = 0;
++        const LaneColors* colors = nullptr;
+     };
+     static std::unordered_map<const void*, Copy> copies;
+     const u32 slot = At<u32>(object, 20), stages = At<u32>(object, 24);
+     const u64 size = At<u64>(object, 96);
+     Copy& copy = copies[object];
+-    if (copy.frame != g_frames_begun || At<void*>(object, 80) != copy.memory.data) {
++    // (Online the players' tracks have the same materials, each with colors of its own.)
++    constexpr u32 kMaterial = 8;
++    const LaneColors* colors = slot == kMaterial ? &ColorsNow() : nullptr;
++    if (copy.frame != g_frames_begun || At<void*>(object, 80) != copy.memory.data || copy.colors != colors) {
++        copy.colors = colors;
+         copy.memory = Gpu::Allocate(size);
+         copy.frame = g_frames_begun;
+         At<void*>(object, 80) = copy.memory.data;
+         std::memcpy(copy.memory.data, At<void*>(object, 88), size);
+-        constexpr u32 kMaterial = 8;
+-        if (slot == kMaterial && GetLook().recolor) {
++        if (colors && colors->any) {
+             for (u64 at = 0; at + 12 <= size; at += 16) {
+                 float rgb[3];
+                 std::memcpy(rgb, At<const u8*>(object, 88) + at, sizeof(rgb));
+diff --git a/src/rb4/renderer/gpu.cpp b/src/rb4/renderer/gpu.cpp
+index 5ec11a58..c6989f2c 100644
+--- a/src/rb4/renderer/gpu.cpp
++++ b/src/rb4/renderer/gpu.cpp
+@@ -2800,7 +2800,7 @@ void DrawMesh(const Draw& draw) {
+     const Transient instances = Allocate(instance_bytes);
+     if (draw.instances) {
+         std::memcpy(instances.data, draw.instances, instance_bytes);
+-        if (GetLook().recolor) {
++        if (ColorsNow().any) {
+             // Gems, tails and lanes have their color in the instance's "extra_data" (two of four floats).
+             const auto* from = static_cast<const u8*>(draw.instances);
+             for (size_t at = 0; at < instance_bytes; at += kInstanceStride) {
+diff --git a/src/rb4/renderer/look.cpp b/src/rb4/renderer/look.cpp
+index 2fb859eb..b4d136d5 100644
+--- a/src/rb4/renderer/look.cpp
++++ b/src/rb4/renderer/look.cpp
+@@ -99,6 +99,23 @@ Look& GetLook() {
+     return look;
+ }
+ 
++namespace {
++const LaneColors* g_track_colors = nullptr;
++}
++
++const LaneColors& ColorsNow() {
++    return g_track_colors ? *g_track_colors : GetLook().colors;
++}
++void BeginTrackColors(int track_slot) {
++    auto& others = GetLook().others;
++    g_track_colors = track_slot >= 0 && size_t(track_slot) < others.size() && others[size_t(track_slot)].there
++                         ? &others[size_t(track_slot)].colors
++                         : nullptr;
++}
++void EndTrackColors() {
++    g_track_colors = nullptr;
++}
++
+ bool Recolor(float* rgb) {
+     // As the game's gems, tails, smashers and lanes have them (track\*.entity); some have a second one.
+     struct LaneColor {
+@@ -112,7 +129,7 @@ bool Recolor(float* rgb) {
+     constexpr float kNear = 0.0005f;
+     for (const LaneColor& c : kLaneColors) {
+         if (std::abs(rgb[0] - c.r) < kNear && std::abs(rgb[1] - c.g) < kNear && std::abs(rgb[2] - c.b) < kNear) {
+-            const u32 color = GetLook().colors[c.lane];
++            const u32 color = ColorsNow().lanes[c.lane];
+             if (color == kGameColor) {
+                 return false;
+             }
+@@ -131,7 +148,7 @@ float TailColor(float game_color) {
+     if (number < 1 || number > long(std::size(kLanes))) {
+         return 0.0f;
+     }
+-    const u32 color = GetLook().colors[kLanes[number - 1]];
++    const u32 color = ColorsNow().lanes[kLanes[number - 1]];
+     if (color == kGameColor) {
+         return 0.0f;
+     }
+diff --git a/src/rb4/renderer/look.h b/src/rb4/renderer/look.h
+index b3ac6632..d7dbbed7 100644
+--- a/src/rb4/renderer/look.h
++++ b/src/rb4/renderer/look.h
+@@ -18,15 +18,37 @@ namespace Rb4::Renderer {
+ constexpr size_t kNumLanes = 5; // green, red, yellow, blue, orange
+ constexpr u32 kGameColor = ~0u;
+ 
++struct LaneColors {
++    std::atomic<bool> any = false; // of them is not the game's
++    std::array<std::atomic<u32>, kNumLanes> lanes{kGameColor, kGameColor, kGameColor, kGameColor, kGameColor}; // 0xRRGGBB
++    void Set(const std::array<u32, kNumLanes>& to) {
++        bool changed = false;
++        for (size_t i = 0; i < kNumLanes; ++i) {
++            lanes[i] = to[i];
++            changed |= to[i] != kGameColor;
++        }
++        any = changed;
++    }
++};
++
+ struct Look {
+     std::atomic<bool> flat_track = false; // no reflection on the highway
+     std::atomic<bool> no_streak = false;  // no blue pattern on the highway at the highest multiplier
+-    std::atomic<bool> recolor = false;    // any of `colors` is not the game's
+-    std::array<std::atomic<u32>, kNumLanes> colors{kGameColor, kGameColor, kGameColor, kGameColor,
+-                                                   kGameColor}; // 0xRRGGBB
++    LaneColors colors;
++    // Online, the colors of the band's other players, by the place of their track (its "track_slot").
++    struct Other {
++        std::atomic<bool> there = false;
++        LaneColors colors;
++    };
++    std::array<Other, 4> others;
+ };
+ Look& GetLook();
+ 
++// The colors of what is drawn now, on the thread the engine renders on: a track's own in between, else the player's.
++const LaneColors& ColorsNow();
++void BeginTrackColors(int track_slot);
++void EndTrackColors();
++
+ // A lane's color in the game's materials and instances (three linear floats) to the player's. False, and
+ // nothing changed, when it is none.
+ bool Recolor(float* rgb);
+diff --git a/src/rb4native/host/online_show.cpp b/src/rb4native/host/online_show.cpp
+index 47f68b41..9f32d722 100644
+--- a/src/rb4native/host/online_show.cpp
++++ b/src/rb4native/host/online_show.cpp
+@@ -20,6 +20,8 @@
+ #include <map>
+ #include <mutex>
+ #include <string>
++#include <tuple>
++#include <type_traits>
+ #include <utility>
+ #include <vector>
+ 
+@@ -28,6 +30,7 @@
+ #include "common/types.h"
+ #include "core/libraries/pad/pad.h"
+ #include "imgui/imgui_layer.h"
++#include "rb4/renderer/look.h"
+ #include "rb4/replacements/online_message.h"
+ #include "rb4native/host/log.h"
+ #include "rb4native/host/online_show.h"
+@@ -172,6 +175,28 @@ SYSV void OnTwoGuitars(void* stream, void*) {
+     g_note_until = Clock::now() + seconds(10);
+ }
+ 
++// The note colors of the band's other players: their place in the band, then a color for each lane.
++SYSV void OnNoteColors(void* stream, void*) {
++    using namespace Rb4::Renderer;
++    constexpr size_t kEach = 1 + kNumLanes;
++    const std::vector<u32> numbers = ReadNumbers(stream);
++    auto& others = GetLook().others;
++    if (numbers.size() % kEach) return;
++    std::array<bool, 4> there{};
++    static_assert(there.size() == std::tuple_size_v<std::remove_reference_t<decltype(others)>>);
++    for (size_t at = 0; at < numbers.size(); at += kEach) {
++        const u32 slot = numbers[at];
++        if (slot >= others.size()) continue;
++        std::array<u32, kNumLanes> colors;
++        std::copy_n(numbers.begin() + s64(at) + 1, kNumLanes, colors.begin());
++        others[slot].colors.Set(colors);
++        there[slot] = true;
++    }
++    for (size_t i = 0; i < others.size(); ++i) {
++        if (others[i].there.exchange(there[i]) != there[i]) Log("online: the player of place %zu: %s note colors", i, there[i] ? "their own" : "no");
++    }
++}
++
+ void(PS4_SYSV_ABI* original_register)(u8* client);
+ 
+ void PS4_SYSV_ABI RegisterMessages(u8* client) {
+@@ -184,6 +209,7 @@ void PS4_SYSV_ABI RegisterMessages(u8* client) {
+     add("RB4PC_ShowVoters", &OnVoters);
+     add("RB4PC_ShowOver", &OnOver);
+     add("RB4PC_BandTwoGuitars", &OnTwoGuitars);
++    add("RB4PC_BandNoteColors", &OnNoteColors);
+ }
+ RB4_REPLACE_ONLINE(0x9879a0, "OnlineShow::RegisterMessages", RegisterMessages, &original_register);
+ 
+@@ -249,6 +275,7 @@ void PS4_SYSV_ABI Poll(u8* session) {
+     if (!client || !Load<bool>(session, kInSession)) {
+         told = kNone;
+         SetBandTwoGuitars(-1);
++        for (auto& other : Rb4::Renderer::GetLook().others) other.there = false;
+         {
+             std::lock_guard lock(g_mutex);
+             g_vote.until = {};
+@@ -260,12 +287,19 @@ void PS4_SYSV_ABI Poll(u8* session) {
+     ShowVoteScene();
+     // Said again now and then: whoever leads the band may change.
+     const auto now = Clock::now();
+-    if (told != kLengths[g_length] || now - told_at > seconds(5)) {
++    static std::array<u32, Rb4::Renderer::kNumLanes> told_colors{};
++    std::array<u32, Rb4::Renderer::kNumLanes> colors;
++    std::ranges::copy(Rb4::Renderer::GetLook().colors.lanes, colors.begin());
++    if (told != kLengths[g_length] || told_colors != colors || now - told_at > seconds(5)) {
+         told = kLengths[g_length];
++        told_colors = colors;
+         told_at = now;
+         Message{}.Number(1).Send(client, "RB4PC_ShowMore", Message::kReliable);
+         Message{}.Number(told).Send(client, "RB4PC_Show", Message::kReliable);
+         Message{}.Number(IsOn(PlayOption::TwoGuitars)).Send(client, "RB4PC_TwoGuitars", Message::kReliable);
++        Message of_colors;
++        for (const u32 color : colors) of_colors.Number(color);
++        of_colors.Send(client, "RB4PC_NoteColors", Message::kReliable);
+     }
+     std::vector<u32> asked;
+     u32 number = 0;
+diff --git a/src/rb4native/host/stage.cpp b/src/rb4native/host/stage.cpp
+index 759b77c7..2d26085e 100644
+--- a/src/rb4native/host/stage.cpp
++++ b/src/rb4native/host/stage.cpp
+@@ -14,6 +14,7 @@
+ //
+ //   an entity: +0xb0 its objects (+0x08 their list; the first the root), +0x120 its file (+0x08 the path)
+ //   an object: +0x38 and +0x40 its components (24 bytes: address, class, kind) and their number
++//   a note track ("RBTrack" of one of its scene's objects): +0x21c "track_slot": 0 and 3 guitar or bass, 1 drums, 2 vocals
+ //   a scene ("Scene" of the root): +0x150 its drawer, +0x188 its clock ("Timelines"), or null: +0x50 0 drawn every
+ //            frame, 1 every second one
+ //   what to draw to: +0x00 the buffers, +0x08 how many, +0x44 the first scene of the screen, +0x45 the last, +0x70 of
+@@ -34,6 +35,7 @@
+ #include <vector>
+ 
+ #include "rb4/launcher_mode.h"
++#include "rb4/renderer/look.h"
+ #include "rb4/renderer/stage.h"
+ #include "rb4native/host/camera_shake.h"
+ #include "rb4native/host/options.h"
+@@ -227,6 +229,36 @@ u8* SceneOf(u8* entity, const void* drawer) {
+     return nullptr;
+ }
+ 
++// Whose track a scene is: the "track_slot" of its "RBTrack". -1: not known.
++int TrackSlot(u8* entity) {
++    u8* layers = At<u8*>(entity, 0xB0);
++    u8* const* objects = layers ? At<u8* const*>(layers, 0x08) : nullptr;
++    for (u32 i = 0, count = objects ? At<u32>(layers, 0x10) : 0; i < count; ++i) {
++        if (!objects[i]) continue;
++        u8* entry = At<u8*>(objects[i], 0x38);
++        for (u32 left = At<u32>(objects[i], 0x40); left > 0; --left, entry += 24) {
++            const char* name = At<const char*>(entry, 8);
++            if (name && std::strcmp(name, "RBTrack") == 0) return At<s32>(At<u8*>(entry, 0), 0x21C);
++        }
++    }
++    return -1;
++}
++
++// Online, a track in the colors its player chose (online_show.cpp).
++class TrackColors {
++public:
++    TrackColors(u8* entity, bool track) {
++        if (!track || !Online()) return;
++        const int slot = TrackSlot(entity);
++        static bool told = false;
++        if (slot < 0 && !std::exchange(told, true)) Log("stage: a track without a place: in this player's colors");
++        Rb4::Renderer::BeginTrackColors(slot);
++    }
++    ~TrackColors() { Rb4::Renderer::EndTrackColors(); }
++    TrackColors(const TrackColors&) = delete;
++    TrackColors& operator=(const TrackColors&) = delete;
++};
++
+ float Seconds() {
+     using Clock = std::chrono::steady_clock;
+     static const auto start = Clock::now();
+@@ -375,6 +407,7 @@ SYSV Targets* Draw(Targets* result, void* drawer, u8* entity, DrawParams* params
+         // The note tracks come one after another over the venue, then the antialiasing, the vocals and the menus.
+         const void* const before = TextureOf(params, previous && previous->size ? previous->data[0].drawn : 0);
+         const bool track = name == "track/guitar_unlit.scene" || name == "track/drums_unlit.scene";
++        const TrackColors colors(entity, track);
+         if (!params->only_mask) {
+             if (track && !params->last && Rb4::Renderer::TrackBegins(entity, before)) {
+                 Game<DrawScene>(kDrawScene)(result, drawer, entity, params, previous);
+diff --git a/src/rb4native/host/visuals.cpp b/src/rb4native/host/visuals.cpp
+index 47a9b21f..4a53936e 100644
+--- a/src/rb4native/host/visuals.cpp
++++ b/src/rb4native/host/visuals.cpp
+@@ -452,13 +452,9 @@ std::array<size_t, kNoteLanes> g_note_colors{};
+ static_assert(kNoteLanes == Rb4::Renderer::kNumLanes);
+ 
+ void ApplyNoteColors() {
+-    auto& look = Rb4::Renderer::GetLook();
+-    bool any = false;
+-    for (size_t i = 0; i < kNoteLanes; ++i) {
+-        look.colors[i] = kNoteColors[g_note_colors[i]].rgb;
+-        any |= g_note_colors[i] != 0;
+-    }
+-    look.recolor = any;
++    std::array<u32, kNoteLanes> colors;
++    for (size_t i = 0; i < kNoteLanes; ++i) colors[i] = kNoteColors[g_note_colors[i]].rgb;
++    Rb4::Renderer::GetLook().colors.Set(colors);
+ }
+ 
+ // ---- The highway ----
+-- 
+2.43.0
+

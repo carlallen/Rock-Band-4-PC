@@ -591,6 +591,18 @@ void App::MidiControlRows(std::vector<ControlRow>& rows) {
   const midi_kit::Hit hit = midi_kit::LastHit();
   std::map<int, int> notes = NotesOf(o.midi_notes);
   const std::map<int, int> velocities = VelocitiesOf(o.midi_pad_velocity);
+  static uint64_t shown_hit_count = 0;
+  static int shown_hit_pad = -1;
+  static int shown_hit_velocity = 0;
+  static auto shown_hit_at = std::chrono::steady_clock::time_point{};
+  if (hit.count != shown_hit_count) {
+    shown_hit_count = hit.count;
+    shown_hit_pad = hit.count == 0 ? -1 : PadOf(notes, hit.note);
+    shown_hit_velocity = hit.velocity;
+    shown_hit_at = std::chrono::steady_clock::now();
+  }
+  const float hit_fade = std::clamp(1.0f - std::chrono::duration<float>(std::chrono::steady_clock::now() - shown_hit_at).count() / 0.75f,
+                                    0.0f, 1.0f);
 
   // The pad waiting for its note takes the first one hit.
   std::map<int, int> menu_notes = MenuNotesOf(o.midi_menu_notes);
@@ -840,11 +852,12 @@ void App::MidiControlRows(std::vector<ControlRow>& rows) {
     row.id = std::string("midi_velocity_") + pads[size_t(p)].piece;
     if (p == 0) {
       row.group = "Lightest hit of each pad";
-      row.group_note = "for a pad that plays too easily, or not easily enough";
+      row.group_note = "hit each pad to test its response";
     }
     row.label = pads[size_t(p)].label;
-    row.desc = "Softer hits on this pad are ignored. Hit it as softly as you play and watch Last hit, above, then choose a "
-               "little less. The kit's own is Lightest hit that counts.";
+    row.desc = "The red part is this pad's lightest hit; the green part is above it. The lower bar shows the last hit on "
+               "this pad: red if it was too soft, green if it counts. Hit it as softly as you play, then set the red "
+               "part a little lower. The kit's own is Lightest hit that counts.";
     row.dot = pads[size_t(p)].dot;
     row.wrap = false;
     const auto own_velocity = velocities.find(p);
@@ -855,6 +868,10 @@ void App::MidiControlRows(std::vector<ControlRow>& rows) {
     }
     row.index = index;
     row.default_index = 0;
+    row.threshold = float(own_velocity == velocities.end() ? o.midi_min_velocity : own_velocity->second) / 127.0f;
+    row.live_hit = shown_hit_pad == p ? float(shown_hit_velocity) / 127.0f * hit_fade : 0.0f;
+    row.live_hit_below_threshold = shown_hit_pad == p &&
+                                   shown_hit_velocity < (own_velocity == velocities.end() ? o.midi_min_velocity : own_velocity->second);
     row.apply = [this, p](int i) {
       std::map<int, int> kept = VelocitiesOf(settings_.o.midi_pad_velocity);
       kept.erase(p);

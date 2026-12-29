@@ -1,0 +1,615 @@
+From 60be917e1f767a0d36371899b18c454c6a00587d Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 09:26:03 -0800
+Subject: [PATCH] rb4native: Menu music can be the player's own library, on the
+ title screen and in the menus
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                       |   1 +
+ src/rb4native/host/library_music.cpp | 524 +++++++++++++++++++++++++++
+ src/rb4native/host/menu_music.h      |   3 +-
+ src/rb4native/host/preview_mixer.cpp |   3 +-
+ src/rb4native/host/runtime.cpp       |   5 +-
+ 5 files changed, 532 insertions(+), 4 deletions(-)
+ create mode 100644 src/rb4native/host/library_music.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d4f795eb..61339786 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1240,6 +1240,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/lib_services.cpp
+     src/rb4native/host/lib_time.cpp
+     src/rb4native/host/lib_trophy.cpp
++    src/rb4native/host/library_music.cpp
+     src/rb4native/host/log.cpp
+     src/rb4native/host/log.h
+     src/rb4native/host/mounts.cpp
+diff --git a/src/rb4native/host/library_music.cpp b/src/rb4native/host/library_music.cpp
+new file mode 100644
+index 00000000..86164071
+--- /dev/null
++++ b/src/rb4native/host/library_music.cpp
+@@ -0,0 +1,524 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The launcher's Settings > General > Menu music on "Your library" (rb4_menu_music = "library"): songs of the player's
++// library as the music of the title screen and the menus. Its other choices are menu_music.h's.
++//
++//   bc4d6a  the property "current_bg_music_state" that the menus' music follows (LAYOUT_MUSIC_STATES: 0 none, 1 the
++//           title screen's, 2 the menus', 3 the band's): none once a first song of the library was heard, so the game's
++//           own stops by itself. What it would have been, ours follows: bc4140, the same question for any layout, which
++//           the game never asks.
++//   284     the main loop's poll of theRBMetaState (bb58c0), every frame: ours after it, on the game's main thread.
++//
++// A song is played as the song list plays a preview (SongPreviewMusicCom: cccd50, cce400): its add-on is mounted, its
++// .mogg loaded by the game's loader and given to the game's sound system. Disc, add-on and custom songs are the same
++// here. It starts where its preview does and plays on to its end: the preview's loop (497c0) is not taken over.
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++#include <random>
++#include <string>
++#include <unordered_set>
++#include <vector>
++
++#include "rb4native/host/options.h"
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++namespace {
++
++constexpr u64 kPollMetaCall = 0x284, kPollMeta = 0xBB58C0;
++constexpr u64 kMusicStateJump = 0xBC4D6A, kMusicState = 0xBB17C0;  // by layout
++constexpr u64 kWantedMusic = 0xBC4140;                             // by layout, the Rock Shop's too
++constexpr u64 kIsDucked = 0xBB1AE0;                                // by layout (LAYOUTS_WITH_DUCKED_MUSIC)
++constexpr size_t kLayout = 0x18;                                   // of theRBMetaState
++
++constexpr u64 kEmptySymbol = 0x18EFB28;
++constexpr u64 kContentMgr = 0x18FB600;  // +0x108: its state
++constexpr u64 kSongMgr = 0x1B43A10;     // +0x60: how many songs there are
++constexpr u64 kLibrarySongs = 0xF30C80, kNextNode = 0x253100, kFreeNodes = 0x990290;
++constexpr u64 kRefreshContent = 0x393260;  // of the ContentMgr
++constexpr u64 kGetMetadata = 0xF2E650, kShortName = 0xF2B520;
++constexpr size_t kPreviewStart = 0x18, kSongLength = 0x36C;  // of a song's metadata, in milliseconds
++
++constexpr u64 kProfileMgr = 0x1B1F7F0;  // +0x138 to +0x140: the profiles of the users signed in, joined or not
++constexpr u64 kSettings = 0x158, kBackgroundMusic = 0xE8;  // in the ProfileMgr; the slider of Volume Controls: 0 to 11
++constexpr u64 kBackgroundDb = 0x13139E0;                   // what the game has a song's backing at for each: -8 to 0
++constexpr u64 kSongRating = 0xD58D70;   // of a profile, by a song's number: 1 to 5, 0 for none
++constexpr size_t kProfiles = 0x138, kProfilesEnd = 0x140, kProfileUser = 0xC0, kProfileLoaded = 0x28, kProfileMutex = 0xCD0;
++
++constexpr u64 kMakeMount = 0xF32060, kMount = 0xF32100, kPollMount = 0xF325B0, kUnmount = 0xF32550;
++constexpr u64 kSongPath = 0xF2B3B0, kFullPath = 0x364E40, kPathSymbol = 0x1AF950;
++constexpr u64 kStartLoading = 0x1167F10, kEndLoading = 0x1168010;
++constexpr u64 kAsMogg = 0xC40D50, kRelease = 0x1ADEF0;
++
++constexpr u64 kSounds = 0x19C5638, kPlayer = 0x5C50, kMakeSound = 0x34560, kFindSound = 0x5FB0;
++constexpr u64 kMoggClass = 0x19C85C0, kMuteChannel = 0x498B0;
++constexpr u64 kChannels = 0xC9510, kChannel = 0xC9580;
++
++constexpr u64 kLockMutex = 0x1243310, kUnlockMutex = 0x1243320;
++
++constexpr s32 kTitleMusic = 1;  // of LAYOUT_MUSIC_STATES
++
++// As loud as the game's own menu music, measured over many songs. (Its previews: -8 dB, 6 dB more.)
++constexpr float kLevelDb = -14.0f;
++constexpr float kDuckedDb = -6.0f;  // more, on the screens where the game lowers its own
++// As the game's own menu music, measured: it just starts, and goes with 55 dB less each second, over after two, the next
++// one already playing. With a kFadeIn it would come in as a preview does (theirs: 1 second).
++constexpr float kFadeIn = 0.0f, kFadeOut = 2.0f, kFadeOutDb = -55.0f, kDuckFade = 0.5f;  // seconds, dB a second
++constexpr float kFadeStep = 0.1f;  // the way out goes in steps of that length, or a slow frame would be heard
++constexpr u64 kProfilePatienceMs = 10000;  // for the players' saves
++constexpr u64 kPatienceMs = 20000;     // for an add-on, a file, or the first sound of a song
++constexpr float kLeastLeftMs = 15000.0f;  // of a song from its preview on: with less it starts at its beginning
++constexpr u64 kTooShortMs = 3000;      // a song over sooner than that did not play
++constexpr u64 kWaitMs = 250;           // before the library or the next song is tried again
++constexpr int kMostFailures = 8;       // one after the other: the game's own music is back
++
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++template <typename T>
++T& At(void* object, size_t offset) {
++    return *reinterpret_cast<T*>(static_cast<u8*>(object) + offset);
++}
++const char* EmptySymbol() {
++    return *Game<const char*>(kEmptySymbol);
++}
++
++std::atomic<bool> g_gave_up{false};  // until the game is started again
++std::atomic<bool> g_no_song{false};  // the last time one was looked for
++std::atomic<bool> g_started{false};  // a first song was heard: the game's own music plays until then
++
++bool PlaysLibrary() {
++    return !g_gave_up;
++}
++
++SYSV s32 MusicState(s32 layout) {
++    return PlaysLibrary() && !g_no_song && g_started ? 0 : Game<SYSV s32(s32)>(kMusicState)(layout);
++}
++
++// ---- A sound that plays ----
++// By its number, as the game does: the sound is gone when the number finds none. Used, it stays until it is let go.
++class Sound {
++public:
++    explicit Sound(u32 number) : m_sound(Game<SYSV void*(void*, u32)>(kFindSound)(Game<void>(kSounds), number)) {}
++    ~Sound() {
++        if (m_sound) _InterlockedDecrement(&At<volatile long>(m_sound, 0x20));
++    }
++    Sound(const Sound&) = delete;
++    Sound& operator=(const Sound&) = delete;
++
++    explicit operator bool() const {
++        return m_sound != nullptr;
++    }
++    bool Gone() const {
++        return !m_sound || State() == 5;
++    }
++    bool Over() const {
++        return !m_sound || State() == 5 || State() == 6;  // 6: about to be gone
++    }
++    void Play() {
++        Virtual<SYSV void(void*)>(0x08)(m_sound);
++    }
++    void StartAt(float milliseconds) {  // before it plays
++        Virtual<SYSV void(void*, float)>(0x38)(m_sound, milliseconds);
++    }
++    void Stop() {
++        Virtual<SYSV void(void*)>(0x10)(m_sound);
++    }
++    float Milliseconds() {
++        return Virtual<SYSV float(void*)>(0x28)(m_sound);
++    }
++    void Fade(float db, float seconds) {
++        FadeTo(std::pow(10.0f, db / 20.0f), seconds, false);
++    }
++    void FadeTo(float volume, float seconds, bool then_stop) {
++        Virtual<SYSV void(void*, float, float, s32)>(0x60)(m_sound, volume, seconds, then_stop);
++    }
++    void* AsMogg() {
++        return Virtual<SYSV void*(void*, const char*)>(0xF0)(m_sound, *Game<const char*>(kMoggClass));
++    }
++
++private:
++    s32 State() const {
++        return At<volatile s32>(m_sound, 0x1C);
++    }
++    template <typename F>
++    F* Virtual(size_t offset) const {
++        return *reinterpret_cast<F**>(At<u64>(m_sound, 0) + offset);
++    }
++    void* m_sound;
++};
++
++// ---- The songs now ----
++// Two: the one that plays, or is about to, and the one before it on its way out. All of this is the game's main thread's.
++enum class Step { None, Mounting, Loading, Playing, Stopping };
++struct Track {
++    Step step = Step::None;
++    s32 kind = 0;   // of music: a new song for another, as the game has it, but the title screen's goes on into the menus
++    u64 since = 0;  // when the step began, GetTickCount64
++    s32 song = 0;
++    std::string name;
++    alignas(16) u8 mount[0x48];
++    bool mount_made = false;
++    u8* loader = nullptr;
++    void* mogg = nullptr;  // the resource: held until its sound is gone
++    u32 sound = 0;
++    bool ducked = false, stop_now = false;
++    float volume_db = 0.0f;  // of the Background Music slider, as it was last set
++    u64 heard = 0;       // when sound of it came: only then does it fade in, as a fade goes on while the file is opened
++    float start = 0.0f;  // where in the song it began, in milliseconds
++    float out_db = 0.0f;  // its level as its way out began
++};
++Track g_tracks[2];
++int g_now = 0;
++u64 g_not_before = 0;  // the next song
++s32 g_last_song = 0;
++int g_failures = 0;
++std::unordered_set<s32> g_played, g_bad;
++
++void Go(Track& t, Step step) {
++    t.step = step;
++    t.stop_now = false;
++    t.since = GetTickCount64();
++}
++
++// Everything of a song whose sound is gone, or never was.
++void PutAway(Track& t) {
++    if (t.loader) Game<SYSV void(u8**)>(kEndLoading)(&t.loader);  // one that still loads is ended by the game later
++    t.loader = nullptr;
++    if (t.mogg) Game<SYSV void(void*)>(kRelease)(t.mogg);
++    t.mogg = nullptr;
++    if (t.mount_made) Game<SYSV void(u8*)>(kUnmount)(t.mount);
++    t.sound = 0;
++    Go(t, Step::None);
++}
++
++void Bad(const Track& t, const char* why) {
++    Log("library music: %s: %s", t.name.c_str(), why);
++    g_bad.insert(t.song);
++    if (++g_failures < kMostFailures) return;
++    Log("library music: %d songs in a row did not play: the game's own instead", g_failures);
++    g_gave_up = true;
++}
++
++void Wait() {
++    g_not_before = GetTickCount64() + kWaitMs;
++}
++
++void Failed(Track& t, const char* why) {
++    Bad(t, why);
++    PutAway(t);
++    Wait();
++}
++
++// 1: the add-ons were looked through, 5: one song's is being mounted. Before that there are no songs, and nothing is
++// mounted while they are looked through (3949b0).
++bool LibraryIsThere() {
++    u8* content = *Game<u8*>(kContentMgr);
++    u8* songs = *Game<u8*>(kSongMgr);
++    if (!content || !songs) return false;
++    const s32 state = At<s32>(content, 0x108);
++    return (state == 1 || state == 5) && At<u64>(songs, 0x60) != 0;
++}
++
++// At its start the game knows its songs from the list it saved, those of add-ons gone since too, and can open none of
++// the add-ons: it looks through them itself on the way to the song list (b583c9). The same here, once, for the title
++// screen to have them all. Asked again until it does: the first time it only notes that it is to (+0x0a).
++bool AddOnsAreThere() {
++    static int asked = 0;
++    static bool there = false;
++    if (there || asked >= 10) return true;
++    u8* content = *Game<u8*>(kContentMgr);
++    ++asked;
++    Game<SYSV void(u8*)>(kRefreshContent)(content);
++    const s32 state = At<s32>(content, 0x108);
++    there = state >= 2 && state <= 4;
++    if (asked == 10 && !there) Log("library music: the add-ons are not looked through: the songs the game has now");
++    return false;
++}
++
++// Whether every player's save was read, their ratings in it. One that cannot be read never says so.
++bool ProfilesAreThere() {
++    static const u64 began = GetTickCount64();
++    u8* profiles = *Game<u8*>(kProfileMgr);
++    if (GetTickCount64() - began > kProfilePatienceMs) return true;
++    if (!profiles) return false;
++    for (u8** at = At<u8**>(profiles, kProfiles); at != At<u8**>(profiles, kProfilesEnd); ++at) {
++        if (*at && At<s32>(*at, kProfileUser) != -1 && At<volatile u8>(*at, kProfileLoaded) == 0) return false;
++    }
++    return true;
++}
++
++// Rated 1 by a player: what the song list's "Hide 1-Rated Songs" leaves out (c758e7), here with that off too.
++bool IsRatedOne(s32 song) {
++    u8* profiles = *Game<u8*>(kProfileMgr);
++    if (!profiles) return false;
++    for (u8** at = At<u8**>(profiles, kProfiles); at != At<u8**>(profiles, kProfilesEnd); ++at) {
++        u8* profile = *at;
++        if (!profile || At<volatile u8>(profile, kProfileLoaded) == 0) continue;
++        Game<SYSV s32(void*)>(kLockMutex)(profile + kProfileMutex);
++        const u8 rating = Game<SYSV u8(void*, s32)>(kSongRating)(profile, song);
++        Game<SYSV s32(void*)>(kUnlockMutex)(profile + kProfileMutex);
++        if (rating == 1) return true;
++    }
++    return false;
++}
++
++// The songs there are now, but those rated 1: read each time, for new songs and new ratings.
++std::vector<s32> Library() {
++    void* songs = *Game<void*>(kSongMgr);
++    alignas(16) u8 set[0x40] = {};  // the game's std::set<int>: +0x08 its end, +0x10 the first node, +0x18 the root
++    Game<SYSV void*(void*, void*)>(kLibrarySongs)(set, songs);
++    std::vector<s32> ids;
++    for (u8* node = At<u8*>(set, 0x10); node != set + 8; node = Game<SYSV u8*(u8*)>(kNextNode)(node)) {
++        ids.push_back(At<s32>(node, 0x20));
++    }
++    Game<SYSV void(void*, void*)>(kFreeNodes)(set, At<void*>(set, 0x18));
++    std::erase_if(ids, [&](s32 id) {
++        return !Game<SYSV void*(void*, s32, s32)>(kGetMetadata)(songs, id, 1);
++    });
++    const size_t all = ids.size();
++    const size_t rated_one = std::erase_if(ids, IsRatedOne);
++    static size_t told = 0, told_one = 0;
++    if (told != all || told_one != rated_one) Log("library music: %zu songs, %zu of them left out as rated 1", all, rated_one);
++    told = all;
++    told_one = rated_one;
++    return ids;
++}
++
++// A random one of those not heard yet; of all, but the last, when all were.
++s32 Pick() {
++    static std::mt19937 random{std::random_device{}()};
++    std::vector<s32> songs = Library();
++    std::erase_if(songs, [](s32 id) { return g_bad.contains(id); });
++    std::vector<s32> fresh;
++    std::copy_if(songs.begin(), songs.end(), std::back_inserter(fresh), [](s32 id) { return !g_played.contains(id); });
++    if (fresh.empty()) {
++        g_played.clear();
++        fresh = songs;
++        if (fresh.size() > 1) std::erase(fresh, g_last_song);
++    }
++    if (fresh.empty()) return 0;
++    return fresh[std::uniform_int_distribution<size_t>(0, fresh.size() - 1)(random)];
++}
++
++void Begin(Track& t) {
++    if (!LibraryIsThere() || !AddOnsAreThere() || !ProfilesAreThere()) {
++        g_not_before = GetTickCount64() + 20;
++        return;
++    }
++    const s32 song = Pick();
++    if (song == 0) {
++        if (!g_no_song.exchange(true)) Log("library music: no song to play: the game's own until there is one");
++        g_not_before = GetTickCount64() + 10000;
++        return;
++    }
++    g_no_song = false;
++    g_last_song = t.song = song;
++    g_played.insert(song);
++    const char* name = Game<SYSV const char*(void*, s32, s32)>(kShortName)(*Game<void*>(kSongMgr), song, 1);
++    t.name = name;
++    if (!t.mount_made) Game<SYSV void(u8*)>(kMakeMount)(t.mount);  // it stays where it is: the game has its address
++    t.mount_made = true;
++    Go(t, Step::Mounting);
++    Game<SYSV void(u8*, const char*)>(kMount)(t.mount, name);
++}
++
++// ccceb0's: the song's file by the game's name for it, and its loader started.
++void Load(Track& t) {
++    const char* empty = EmptySymbol();
++    const char* path = Game<SYSV const char*(s32, const char*, const char**)>(kSongPath)(t.song, "mogg", &empty);
++    alignas(32) char full[0x200] = {};
++    path = Game<SYSV const char*(const char*, s32, char*)>(kFullPath)(path, 1, full);
++    const char* symbol = EmptySymbol();
++    Game<SYSV void(const char**, const char*)>(kPathSymbol)(&symbol, path);
++    const bool now = true;
++    t.loader = Game<SYSV u8*(const char*, const bool*)>(kStartLoading)(symbol, &now);
++    Go(t, Step::Loading);
++}
++
++// Where its preview starts, 0 when it has none.
++float StartOfPreview(s32 song) {
++    void* metadata = Game<SYSV void*(void*, s32, s32)>(kGetMetadata)(*Game<void*>(kSongMgr), song, 1);
++    if (!metadata) return 0.0f;
++    const float start = At<float>(metadata, kPreviewStart);
++    return start > 0.0f && start + kLeastLeftMs < At<float>(metadata, kSongLength) ? start : 0.0f;
++}
++
++float Level(const Track& t) {
++    return kLevelDb + t.volume_db + (t.ducked ? kDuckedDb : 0.0f);
++}
++
++// Volume Controls' Background Music: the game sets a song's backing by it, but not its own menu music.
++float BackgroundMusicDb() {
++    u8* profiles = *Game<u8*>(kProfileMgr);
++    if (!profiles) return 0.0f;
++    return Game<float>(kBackgroundDb)[std::min(At<u32>(profiles, kSettings + kBackgroundMusic), 11u)];
++}
++
++// ccd050's and cce400's: the loaded file as a sound that plays.
++void Play(Track& t, s32 layout) {
++    void* loaded = At<void*>(t.loader, 0x18);
++    if (loaded) Game<SYSV void(void**, void**)>(kAsMogg)(&t.mogg, &loaded);  // ours to release; none if it is no use
++    Game<SYSV void(u8**)>(kEndLoading)(&t.loader);
++    t.loader = nullptr;
++    if (!t.mogg) return Failed(t, "its .mogg could not be loaded");
++    void* player = Game<SYSV void*(void*)>(kPlayer)(Game<void>(kSounds));
++    t.sound = Game<SYSV u32(void*, const char*)>(kMakeSound)(player, At<const char*>(t.mogg, 0x38));
++    Sound sound(t.sound);
++    if (!sound) return Failed(t, "no sound could be made of it");
++    t.ducked = Game<SYSV bool(s32)>(kIsDucked)(layout);
++    t.volume_db = BackgroundMusicDb();
++    if (kFadeIn > 0.0f) {
++        sound.FadeTo(0.0f, 0.0f, false);
++    } else {
++        sound.Fade(Level(t), 0.0f);
++    }
++    if (void* mogg = sound.AsMogg()) {
++        using List = SYSV void*(void*);
++        void* channels = (*reinterpret_cast<List**>(At<u64>(t.mogg, 0) + 0x68))(t.mogg);
++        const s32 count = Game<SYSV s32(void*)>(kChannels)(channels);
++        for (s32 i = 0; i < count; ++i) {
++            u8* channel = Game<SYSV u8*(void*, s32)>(kChannel)(channels, i);
++            const char* part = channel ? At<const char*>(channel, 8) : nullptr;
++            if (!part || std::strcmp(part, "crowd") != 0) continue;
++            Game<SYSV void(void*, s32, s32)>(kMuteChannel)(mogg, 1, s32(At<s8>(channel, 0)));
++        }
++    }
++    t.start = StartOfPreview(t.song);
++    if (t.start > 0.0f) sound.StartAt(t.start);
++    sound.Play();
++    t.heard = 0;
++    Log("library music: %s, from %.1f s", t.name.c_str(), t.start / 1000.0f);
++    Go(t, Step::Playing);
++}
++
++// Its way out, from the level it has.
++void Leave(Track& t) {
++    t.out_db = Level(t);
++    if (t.heard != 0 && kFadeIn > 0.0f) {  // still on its way in: that goes evenly to its level
++        const float in = std::min(float(GetTickCount64() - t.heard) / (kFadeIn * 1000.0f), 1.0f);
++        t.out_db += 20.0f * std::log10(std::max(in, 0.001f));
++    }
++    if (t.heard != 0) Sound(t.sound).FadeTo(0.0f, kFadeOut, false);  // should the next frames be long in coming
++    Go(t, Step::Stopping);
++}
++
++void PollLeaving(Track& t) {
++    Sound sound(t.sound);
++    if (sound.Gone()) return PutAway(t);
++    const u64 waited = GetTickCount64() - t.since;
++    if (t.stop_now) {
++        if (waited > 10000 && PlaysLibrary()) {
++            Log("library music: %s does not end: the game's own instead", t.name.c_str());
++            g_gave_up = true;  // it is put away when it does
++        }
++        return;
++    }
++    if (sound.Over() && waited < 1000) return;  // it goes by itself
++    const float seconds = float(waited) / 1000.0f;
++    if (t.heard != 0 && !sound.Over() && seconds < kFadeOut) {
++        return sound.Fade(t.out_db + kFadeOutDb * (seconds + kFadeStep), kFadeStep);
++    }
++    t.stop_now = true;
++    sound.FadeTo(0.0f, 0.0f, false);
++    sound.Stop();
++}
++
++void PollMusic(s32 layout) {
++    for (Track& t : g_tracks) {
++        if (t.step == Step::Stopping) PollLeaving(t);
++    }
++    if (g_tracks[g_now].step == Step::Stopping) {
++        if (g_tracks[1 - g_now].step != Step::None) return;  // both on their way out: the next one waits for a place
++        g_now = 1 - g_now;
++    }
++    Track& t = g_tracks[g_now];
++    if (t.step == Step::None && !PlaysLibrary()) return;
++    const s32 kind = PlaysLibrary() ? Game<SYSV s32(s32)>(kWantedMusic)(layout) : 0;
++    const bool wanted = kind > 0;
++    const u64 now = GetTickCount64();
++    const bool too_long = now - t.since > kPatienceMs;
++    switch (t.step) {
++    case Step::None:
++        if (!wanted || now < g_not_before) return;
++        t.kind = kind;
++        return Begin(t);
++    case Step::Mounting: {
++        if (!wanted) return PutAway(t);
++        t.kind = kind;
++        const s32 state = At<s32>(t.mount, 0x10);  // 0 on its way, 1 there, 2 not to be had
++        if (state == 1) return Load(t);
++        if (!LibraryIsThere()) {  // looked through again: this one's turn is over
++            PutAway(t);
++            return Wait();
++        }
++        if (state != 0 || too_long) return Failed(t, "its add-on could not be opened");
++        return Game<SYSV void(u8*)>(kPollMount)(t.mount);
++    }
++    case Step::Loading:
++        if (!wanted) return PutAway(t);
++        t.kind = kind;
++        if (At<volatile u8>(t.loader, 8) != 0) return Play(t, layout);
++        if (too_long) Failed(t, "its .mogg took too long");
++        return;
++    case Step::Playing: {
++        Sound sound(t.sound);
++        if (sound.Over()) {
++            if (now - t.since < kTooShortMs) {
++                Bad(t, "over as soon as it began");
++            } else {
++                g_failures = 0;
++            }
++            return Go(t, Step::Stopping);
++        }
++        if (t.heard == 0 && sound.Milliseconds() > t.start + 1.0f) {
++            t.heard = now;
++            g_started = true;
++            if (kFadeIn > 0.0f) sound.Fade(Level(t), kFadeIn);
++        }
++        if (wanted && t.kind == kTitleMusic) t.kind = kind;
++        const bool silent = too_long && t.heard == 0;
++        if (silent) Bad(t, "no sound of it came");
++        if (!wanted || kind != t.kind || silent) {
++            if (!silent && now - t.since >= kTooShortMs) g_failures = 0;
++            return Leave(t);
++        }
++        const bool ducked = Game<SYSV bool(s32)>(kIsDucked)(layout);
++        const float volume_db = BackgroundMusicDb();
++        if (ducked == t.ducked && volume_db == t.volume_db) return;
++        t.ducked = ducked;
++        t.volume_db = volume_db;
++        if (t.heard != 0 || kFadeIn == 0.0f) sound.Fade(Level(t), kDuckFade);
++        return;
++    }
++    case Step::Stopping:
++        return;
++    }
++}
++
++SYSV void PollMeta(u8* meta) {
++    Game<SYSV void(u8*)>(kPollMeta)(meta);
++    PollMusic(At<s32>(meta, kLayout));
++}
++
++} // namespace
++
++void PatchLibraryMusic() {
++    if (Option("rb4_menu_music") != "library") return;
++    constexpr u8 kWanted[] = {0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x89, 0xFB};
++    if (std::memcmp(Game<u8>(kWantedMusic), kWanted, sizeof(kWanted)) != 0) {
++        Log("library music: not where version 2.21 has it (%#llx); left out", (unsigned long long)kWantedMusic);
++        return;
++    }
++    const GameCall calls[] = {{kPollMetaCall, kPollMeta, reinterpret_cast<void*>(&PollMeta)},
++                              {kMusicStateJump, kMusicState, reinterpret_cast<void*>(&MusicState), 0xE9}};
++    if (RedirectCalls("library music", calls)) Log("library music: on");
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/menu_music.h b/src/rb4native/host/menu_music.h
+index 9d48a799..9d1bc212 100644
+--- a/src/rb4native/host/menu_music.h
++++ b/src/rb4native/host/menu_music.h
+@@ -21,7 +21,8 @@ namespace rb4 {
+ 
+ class MenuMusic {
+ public:
+-    // `choice`: "original", "rivals", "all"; anything else leaves the game's own order.
++    // `choice`: "original", "rivals", "all"; anything else leaves the game's own order. ("library" is
++    // library_music.cpp's: the game's own order too, until its first song is heard.)
+     explicit MenuMusic(std::string_view choice) {
+         if (choice == "original" || choice == "all") m_tracks.insert(m_tracks.end(), std::begin(kOriginal), std::end(kOriginal));
+         if (choice == "rivals" || choice == "all") m_tracks.insert(m_tracks.end(), std::begin(kRivals), std::end(kRivals));
+diff --git a/src/rb4native/host/preview_mixer.cpp b/src/rb4native/host/preview_mixer.cpp
+index 42e60459..2a0153f8 100644
+--- a/src/rb4native/host/preview_mixer.cpp
++++ b/src/rb4native/host/preview_mixer.cpp
+@@ -51,10 +51,11 @@ SYSV void MixMogg(u8* self, void* out) {
+ 
+ } // namespace
+ 
+-void PatchPreviewMixer() {
++bool PatchPreviewMixer() {
+     const auto mixer = Rb4::Hooks::Install(Game<u8>(kMixMogg), reinterpret_cast<void*>(&MixMogg),
+                                            reinterpret_cast<void**>(&g_mix_mogg), GameNearMemory);
+     if (!mixer.ok) Log("song preview: %s; its channels are not looked at", mixer.error.c_str());
++    return mixer.ok;
+ }
+ 
+ } // namespace rb4
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index e6a62ff9..1425ca1e 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -101,7 +101,8 @@ void PatchSearchTyping();  // search_typing.cpp
+ void PatchMouseMenus(int player);  // mouse_menus.cpp
+ void PatchContentScan();  // content_scan.cpp
+ int MousePlayer();  // lib_pad.cpp
+-void PatchPreviewMixer();  // preview_mixer.cpp
++bool PatchPreviewMixer();  // preview_mixer.cpp
++void PatchLibraryMusic();  // library_music.cpp
+ void InstallDrumTiming(u64 base);  // drum_timing.cpp
+ void InstallExpertPlus(u64 base);  // expert_plus_menu.cpp
+ u8* GameNearMemory(size_t size, uintptr_t near_address);  // song_sources.cpp: executable, a rel32 from the game
+@@ -860,7 +861,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchTitleScreen();
+     PatchSearchTyping();
+     PatchMouseMenus(MousePlayer());
+-    PatchPreviewMixer();
++    if (PatchPreviewMixer()) PatchLibraryMusic();  // it plays songs by that mixer
+     InstallDrumTiming(g_image.base);
+     InstallExpertPlus(g_image.base);
+     PatchContentScan();
+-- 
+2.43.0
+

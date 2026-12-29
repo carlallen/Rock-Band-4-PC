@@ -1,0 +1,246 @@
+From 73f52f63bc4ca2aac61f79919f1a317639f7d7a0 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:21:32 -0800
+Subject: [PATCH] rb4: the game's text is as large above 1920x1080 as at it,
+ and its letters are sharp there
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                   |  2 +
+ src/rb4/renderer/backend.cpp     | 18 ++++++
+ src/rb4/renderer/font_enlarge.h  | 97 ++++++++++++++++++++++++++++++++
+ src/rb4native/host/runtime.cpp   |  2 +
+ src/rb4native/host/text_size.cpp | 41 ++++++++++++++
+ 5 files changed, 160 insertions(+)
+ create mode 100644 src/rb4/renderer/font_enlarge.h
+ create mode 100644 src/rb4native/host/text_size.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a279cc17..205658a4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -973,6 +973,7 @@ set(SHADPS4_OBJECT_SOURCES
+     src/rb4/renderer/raytrace.cpp
+     src/rb4/renderer/raytrace.h
+     src/rb4/renderer/programs.cpp
++    src/rb4/renderer/font_enlarge.h
+     src/rb4/renderer/look.cpp
+     src/rb4/renderer/look.h
+     src/rb4/renderer/stage.cpp
+@@ -1265,6 +1266,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/sockets.h
+     src/rb4native/host/sysv.h
+     src/rb4native/host/steam_words.h
++    src/rb4native/host/text_size.cpp
+     src/rb4native/host/title_screen.cpp
+     src/rb4native/host/visuals.cpp
+     src/rb4native/host/settings_page.cpp
+diff --git a/src/rb4/renderer/backend.cpp b/src/rb4/renderer/backend.cpp
+index f79a5f4b..2f7d341e 100644
+--- a/src/rb4/renderer/backend.cpp
++++ b/src/rb4/renderer/backend.cpp
+@@ -24,6 +24,7 @@
+ #include "common/types.h"
+ #include "rb4/hooks.h"
+ #include "rb4/launcher_mode.h"
++#include "rb4/renderer/font_enlarge.h"
+ #include "rb4/renderer/gpu.h"
+ #include "rb4/renderer/install.h"
+ #include "rb4/renderer/look.h"
+@@ -341,6 +342,23 @@ void MakeTexture(const void* object, Kind kind) {
+             AddPixels(pixels, layers[layer], layer, desc.mips, desc.format, name);
+         }
+     }
++    // The game's letters are drawn a pixel of theirs to one of 1920x1080's, in a larger picture too. (A dynamic texture
++    // stays as it is: its next pixels come in the game's size.)
++    std::vector<u8> letters;
++    if (kind == Kind::Texture2D && desc.name == "Font Page" && desc.format == vk::Format::eR8Unorm && !desc.target &&
++        !(t.Flags() & kFormatDynamic) && desc.mips == 1 && pixels.size() == 1) {
++        const u32 times = std::clamp((u32(LauncherRenderSize().second) + 1079) / 1080, 1u, 4u);
++        if (times > 1 && std::max(desc.width, desc.height) * times <= 16384) {
++            letters = EnlargeFont(static_cast<const u8*>(pixels[0].data), desc.width, desc.height, times);
++            pixels[0].data = letters.data();
++            desc.width *= times;
++            desc.height *= times;
++            static bool logged = false;
++            if (!std::exchange(logged, true)) {
++                LOG_INFO(Render_Vulkan, "rb4 renderer: the letters are drawn {} times as fine", times);
++            }
++        }
++    }
+     Texture texture{.memory = memory, .logo = LogoOf(t, kind)};
+     texture.banks[0] = Gpu::CreateImage(desc, pixels);
+     if (kind == Kind::Texture2D && (t.Flags() & kFormatDynamic)) {
+diff --git a/src/rb4/renderer/font_enlarge.h b/src/rb4/renderer/font_enlarge.h
+new file mode 100644
+index 00000000..e1c0ae5a
+--- /dev/null
++++ b/src/rb4/renderer/font_enlarge.h
+@@ -0,0 +1,97 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++#include "common/types.h"
++
++// The game's fonts are pictures of letters for 1920x1080, a byte a pixel: how much of it the letter covers. At
++// 3840x2160 each of those pixels is four of the screen's. A letter's edge through a pixel is nearly straight, so its
++// place is known from how much is covered and from which side: drawn again from that, the edge is as sharp as the
++// larger picture allows, and each pixel's share of the letter stays what it was.
++namespace Rb4::Renderer {
++
++namespace FontDetail {
++
++constexpr float kSure = 2.0f; // how clear a side must be (Sobel's, of white against black: 4)
++
++// The part of a square of side `side` that is inside a straight edge: (nx, ny) >= 0 its direction (of length 1), `t` how
++// far inside the square's middle is.
++inline float Covered(float nx, float ny, float side, float t) {
++    const float low = std::min(nx, ny) * side, high = std::max(nx, ny) * side;
++    const float u = t + (low + high) * 0.5f;
++    if (u <= 0.0f) return 0.0f;
++    if (u >= low + high) return 1.0f;
++    if (u < low) return u * u / (2.0f * low * high);
++    if (u <= high) return (u - low * 0.5f) / high;
++    const float rest = low + high - u;
++    return 1.0f - rest * rest / (2.0f * low * high);
++}
++// `t` for a square of side 1 of which `covered` is.
++inline float Inside(float nx, float ny, float covered) {
++    const float low = std::min(nx, ny), high = std::max(nx, ny);
++    const float corner = low / (2.0f * high);
++    float u;
++    if (covered < corner) {
++        u = std::sqrt(2.0f * low * high * covered);
++    } else if (covered <= 1.0f - corner) {
++        u = covered * high + low * 0.5f;
++    } else {
++        u = low + high - std::sqrt(2.0f * low * high * (1.0f - covered));
++    }
++    return u - (low + high) * 0.5f;
++}
++
++} // namespace FontDetail
++
++// `times` as wide and high.
++inline std::vector<u8> EnlargeFont(const u8* from, u32 width, u32 height, u32 times) {
++    using namespace FontDetail;
++    std::vector<u8> to(size_t(width) * times * height * times);
++    const float side = 1.0f / float(times);
++    for (u32 y = 0; y < height; ++y) {
++        const u8* const rows[] = {from + size_t(y ? y - 1 : 0) * width, from + size_t(y) * width,
++                                  from + size_t(std::min(y + 1, height - 1)) * width};
++        for (u32 x = 0; x < width; ++x) {
++            const u8 middle = rows[1][x];
++            u8* const out = to.data() + (size_t(y) * times * width + x) * times;
++            const size_t pitch = size_t(width) * times;
++            const auto fill = [&] {
++                for (u32 j = 0; j < times; ++j) std::fill_n(out + j * pitch, times, middle);
++            };
++            if (middle == 0 || middle == 255) {
++                fill();
++                continue;
++            }
++            const u32 left = x ? x - 1 : 0, right = std::min(x + 1, width - 1);
++            const auto at = [&](int row, u32 column) { return float(rows[row][column]); };
++            const float gx = (at(0, right) - at(0, left)) + 2.0f * (at(1, right) - at(1, left)) + (at(2, right) - at(2, left));
++            const float gy = (at(2, left) - at(0, left)) + 2.0f * (at(2, x) - at(0, x)) + (at(2, right) - at(0, right));
++            const float length = std::sqrt(gx * gx + gy * gy);
++            const float covered = float(middle) / 255.0f;
++            // A line thinner than a pixel has no side: as smooth as the screen would have it.
++            const float sure = std::clamp(length / (kSure * 255.0f), 0.0f, 1.0f);
++            const float nx = length > 0.0f ? std::abs(gx) / length : 1.0f, ny = length > 0.0f ? std::abs(gy) / length : 0.0f;
++            const float t = Inside(nx, ny, covered);
++            const float across = length > 0.0f ? gx / length : 1.0f, down = length > 0.0f ? gy / length : 0.0f;
++            for (u32 j = 0; j < times; ++j) {
++                for (u32 i = 0; i < times; ++i) {
++                    const float px = (float(i) + 0.5f) * side - 0.5f, py = (float(j) + 0.5f) * side - 0.5f;
++                    const float part = Covered(nx, ny, side, t + px * across + py * down);
++                    const u32 column = px < 0.0f ? left : right;
++                    const int row = py < 0.0f ? 0 : 2;
++                    const float ax = std::abs(px), ay = std::abs(py);
++                    const float smooth = ((at(1, x) * (1.0f - ax) + at(1, column) * ax) * (1.0f - ay) +
++                                          (at(row, x) * (1.0f - ax) + at(row, column) * ax) * ay) / 255.0f;
++                    out[j * pitch + i] = u8(std::lround((smooth + (part - smooth) * sure) * 255.0f));
++                }
++            }
++        }
++    }
++    return to;
++}
++
++} // namespace Rb4::Renderer
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 7058dd75..d9c962bf 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -95,6 +95,7 @@ void PatchLyrics();       // lyrics.cpp
+ void PatchResultsTitle();  // results_title.cpp
+ void PatchStageKit();     // stage_kit.cpp
+ void PatchVisuals();      // visuals.cpp
++void PatchTextSize();     // text_size.cpp
+ void PatchTitleScreen();  // title_screen.cpp
+ void PatchSearchTyping();  // search_typing.cpp
+ void PatchMouseMenus(int player);  // mouse_menus.cpp
+@@ -814,6 +815,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchResultsTitle();
+     PatchStageKit();
+     PatchVisuals();
++    PatchTextSize();
+     PatchTitleScreen();
+     PatchSearchTyping();
+     PatchMouseMenus(MousePlayer());
+diff --git a/src/rb4native/host/text_size.cpp b/src/rb4native/host/text_size.cpp
+new file mode 100644
+index 00000000..ad2938e5
+--- /dev/null
++++ b/src/rb4native/host/text_size.cpp
+@@ -0,0 +1,41 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The size of the game's text. A text marked "pixel_accurate" (nearly all of the menus' and the HUD's) is drawn a pixel
++// of its font to a pixel of the picture: its scale is the design's height (the renderer's +0x04, 1080) by the picture's
++// (+0x8c). The fonts are only there for 1920x1080, so at 3840x2160 every word is half as large. Six places work that
++// scale out (its measure, its wrapping, its meshes); above 1080 lines each reads the design's height twice instead,
++// which is 1, what it is at 1920x1080. (The larger letters stay sharp: rb4/renderer/font_enlarge.h.)
++
++#include <cstring>
++
++#include "rb4/launcher_mode.h"
++#include "rb4native/host/redirect.h"
++
++namespace rb4 {
++
++void PatchTextSize() {
++    if (Rb4::LauncherRenderSize().second <= 1080) return;
++    // add <the renderer>, 0x8c in five of them, vcvtsi2ss xmm1, xmm1, [rax+0x8c] in the other: the 0x8c.
++    struct Place {
++        u64 at;
++        u8 opcode[4];
++        u8 length;
++    };
++    constexpr Place kPlaces[] = {{0x66AC49, {0x48, 0x81, 0xC6}, 3}, {0x66AE37, {0x48, 0x81, 0xC1}, 3},
++                                 {0x66B072, {0x48, 0x81, 0xC1}, 3}, {0x671DDE, {0x48, 0x81, 0xC2}, 3},
++                                 {0x67296F, {0x48, 0x81, 0xC2}, 3}, {0x6725EB, {0xC5, 0xF2, 0x2A, 0x88}, 4}};
++    constexpr u8 kHeight[] = {0x8C, 0, 0, 0};
++    u8* const base = reinterpret_cast<u8*>(GameImageBase());
++    for (const Place& p : kPlaces) {
++        const u8* code = base + p.at;
++        if (std::memcmp(code, p.opcode, p.length) != 0 || std::memcmp(code + p.length, kHeight, 4) != 0) {
++            Log("text size: not where version 2.21 has it (%#llx); left as it is", (unsigned long long)p.at);
++            return;
++        }
++    }
++    for (const Place& p : kPlaces) base[p.at + p.length] = 0x04;
++    Log("text size: as at 1920x1080");
++}
++
++} // namespace rb4
+-- 
+2.43.0
+

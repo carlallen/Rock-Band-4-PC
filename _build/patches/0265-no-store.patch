@@ -1,0 +1,55 @@
+From cfcb4b7e82412e73ef0663ae71d5df02559b8fc5 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:20:00 -0800
+Subject: [PATCH] rb4native: no ways to the PlayStation Store in the song list
+ and the results
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/rb4native/host/runtime.cpp | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index d1e01e19..e6a62ff9 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -546,6 +546,28 @@ void PatchIntro() {
+     }
+ }
+ 
++// The ways to the PlayStation Store, which is not there on a PC (the main menu's is taken out of its scene by the
++// launcher: character_mods.cpp).
++SYSV void AskForStore(void*) {}
++
++void PatchStore() {
++    // "Get More Songs" at the top of the song list: the list leaves its row ("music_store") out by itself while songs are
++    // picked together online ("jne" past it): always, here.
++    if (PatchCode(0xC72D7C, {0x0F, 0x85, 0x18, 0x02, 0x00, 0x00}, {0x90, 0xE9, 0x18, 0x02, 0x00, 0x00},
++                  "the song list's Get More Songs")) {
++        Log("song list: Get More Songs left out");
++    }
++    // The results: 0xC54260 lists a player's pages of them. With a recommendation there (its words and its picture) one
++    // more is "See DLC Suggestions": "je" past it where the words are missing, now always. Its button (R2 or the kit's
++    // own, in the results' 0xA297A0) asks whether to leave for the store (0xA29AC0): that does nothing, on every page.
++    const GameCall ask[] = {{0xA2991A, 0xA29AC0, reinterpret_cast<void*>(&AskForStore), 0xE9}};
++    if (RedirectCalls("the results' DLC suggestions", ask) &&
++        PatchCode(0xC54B68, {0x0F, 0x84, 0x4D, 0x05, 0x00, 0x00}, {0x90, 0xE9, 0x4D, 0x05, 0x00, 0x00},
++                  "the results' DLC suggestions")) {
++        Log("results: DLC suggestions left out");
++    }
++}
++
+ // The Start menu's track speed goes by 0.05: the game's table (track_graphics.dta,
+ // breakneck_multipliers) has 1.0 to 2.5 in quarters, and the save and the online messages have the
+ // place in it. So the game's seven places stay what they are, and the 24 speeds between them get
+@@ -821,6 +843,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchBot();
+     PatchSounds();
+     if (Option("rb4_skip_intro") == "true") PatchIntro();
++    PatchStore();
+     PatchDrumNavigation();
+     PatchTrackSpeed();
+     PatchStartMenu();
+-- 
+2.43.0
+

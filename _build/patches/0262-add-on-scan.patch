@@ -1,0 +1,145 @@
+From c136a26a85447c4149a6e3823895c13520712d35 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:20:26 -0800
+Subject: [PATCH] rb4native: "Finding Downloaded Content" takes the finished
+ work for up to 12 ms of each frame, not once a frame
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                      |  1 +
+ src/rb4native/host/content_scan.cpp | 90 +++++++++++++++++++++++++++++
+ src/rb4native/host/runtime.cpp      |  2 +
+ 3 files changed, 93 insertions(+)
+ create mode 100644 src/rb4native/host/content_scan.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 205658a4..7b22a7c1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1206,6 +1206,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/loader/ps4_module.h
+     src/rb4native/loader/linker.cpp
+     src/rb4native/loader/linker.h
++    src/rb4native/host/content_scan.cpp
+     src/rb4native/host/discord_presence.cpp
+     src/rb4native/host/drum_timing.cpp
+     src/rb4native/host/expert_plus.cpp
+diff --git a/src/rb4native/host/content_scan.cpp b/src/rb4native/host/content_scan.cpp
+new file mode 100644
+index 00000000..a5d4851a
+--- /dev/null
++++ b/src/rb4native/host/content_scan.cpp
+@@ -0,0 +1,90 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The game's look through its add-ons as it starts ("Finding Downloaded Content"), without the waiting.
++//
++// ContentMgr (18fb600; its Poll: 36c870, the state at +0x108) mounts each add-on, reads what is in it and unmounts it.
++// The work is done on a thread of its own ("Hmx ThreadCall"), but what it has finished is taken once a frame, and an
++// add-on needs several of those: 42 ms for each at 120 fps, 21 s for 509 songs, nearly all of it waiting. Where the game
++// must have it done at once (3951b0) it calls Poll and ThreadCallPoll (259f90) in turn until it is; the same is done
++// here in each frame, for a part of one.
++
++#include <chrono>
++#include <cstring>
++#include <utility>
++
++#include <windows.h>
++
++#include "rb4native/host/log.h"
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++namespace {
++
++constexpr u64 kContentPoll = 0x36C870, kContentPollSlot = 0x18FB640;
++constexpr u64 kThreadCallPoll = 0x259F90, kThreadCallDone = 0x19F250A;  // a call of its thread is through
++constexpr size_t kContentState = 0x108;
++constexpr s64 kContentMs = 12;  // of a frame: the picture and its count go on
++
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++
++// The game's own test for it (393010). 2: the add-ons are asked for, 4: they are looked through, one after the other.
++// (0 not yet, 1 done, 5: one song's is mounted.)
++bool LooksThroughAddOns(const u8* content) {
++    s32 state = 0;
++    std::memcpy(&state, content + kContentState, 4);
++    return state >= 2 && state <= 4;
++}
++
++SYSV void PollContent(u8* content) {
++    const auto poll = Game<SYSV void(u8*)>(kContentPoll);
++    const auto thread_calls = Game<SYSV void()>(kThreadCallPoll);
++    const auto* done = Game<const volatile u8>(kThreadCallDone);
++    using Clock = std::chrono::steady_clock;
++    static Clock::time_point began;
++    static bool looking = false;
++    poll(content);
++    if (!LooksThroughAddOns(content)) {
++        if (std::exchange(looking, false))
++            Log("add-ons: looked through in %.1f s", std::chrono::duration<double>(Clock::now() - began).count());
++        return;
++    }
++    const Clock::time_point start = Clock::now();
++    if (!std::exchange(looking, true)) began = start;
++    const Clock::time_point end = start + std::chrono::milliseconds(kContentMs);
++    while (LooksThroughAddOns(content) && Clock::now() < end) {
++        if (*done == 0) SwitchToThread();
++        thread_calls();
++        poll(content);
++    }
++}
++
++// Its thread says that a call is through and only then writes what came of it. Asked once a frame nobody sees that;
++// asked all the time, an add-on could be taken for one that cannot be mounted. The two the other way round:
++//   lea rcx, [rcx+rcx*4]; mov [r14+rcx*8+0x20], eax; mov byte [done], 1
++constexpr u64 kThreadCallThrough = 0x259E4E;
++constexpr u8 kDoneFirst[] = {0xC6, 0x05, 0xB5, 0x86, 0x79, 0x01, 0x01, 0x48,
++                             0x8D, 0x0C, 0x89, 0x41, 0x89, 0x44, 0xCE, 0x20};
++constexpr u8 kResultFirst[] = {0x48, 0x8D, 0x0C, 0x89, 0x41, 0x89, 0x44, 0xCE,
++                               0x20, 0xC6, 0x05, 0xAC, 0x86, 0x79, 0x01, 0x01};
++static_assert(sizeof(kDoneFirst) == sizeof(kResultFirst));
++
++} // namespace
++
++void PatchContentScan() {
++    u64* slot = Game<u64>(kContentPollSlot);
++    u8* through = Game<u8>(kThreadCallThrough);
++    if (*slot != GameImageBase() + kContentPoll || std::memcmp(through, kDoneFirst, sizeof(kDoneFirst)) != 0) {
++        Log("add-ons: ContentMgr is not where version 2.21 has it; looked through as the game does");
++        return;
++    }
++    std::memcpy(through, kResultFirst, sizeof(kResultFirst));
++    FlushInstructionCache(GetCurrentProcess(), through, sizeof(kResultFirst));
++    *slot = reinterpret_cast<u64>(&PollContent);
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index d9c962bf..3e77a868 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -99,6 +99,7 @@ void PatchTextSize();     // text_size.cpp
+ void PatchTitleScreen();  // title_screen.cpp
+ void PatchSearchTyping();  // search_typing.cpp
+ void PatchMouseMenus(int player);  // mouse_menus.cpp
++void PatchContentScan();  // content_scan.cpp
+ int MousePlayer();  // lib_pad.cpp
+ void PatchPreviewMixer();  // preview_mixer.cpp
+ void InstallDrumTiming(u64 base);  // drum_timing.cpp
+@@ -822,6 +823,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchPreviewMixer();
+     InstallDrumTiming(g_image.base);
+     InstallExpertPlus(g_image.base);
++    PatchContentScan();
+     g_prepared = true;
+ }
+ 
+-- 
+2.43.0
+

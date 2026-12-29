@@ -2277,7 +2277,7 @@ constexpr const char* kMoreGameplayPage = R"(
   (view {$this get_auto_list_view})
   (enter
     {$this setup_confirm_actions 'More Options'
-      ({rb4pc_option 18} {rb4pc_option 17} {rb4pc_option 14} {rb4pc_online_show} overshell_return)})
+      ({rb4pc_option 18} {rb4pc_option 17} {rb4pc_option 14} {rb4pc_online_show} {rb4pc_option 19} overshell_return)})
   (SELECT_MSG
     {local $list_data {($objId UIListCom) get_data_in_column token}}
     {switch $list_data
@@ -2286,6 +2286,7 @@ constexpr const char* kMoreGameplayPage = R"(
       (('Drunk Mode: On (no scores)' 'Drunk Mode: Off') {rb4pc_option 14 {$this get_ui_list} 2})
       (('Online Show: Off' 'Online Show: 3 Songs' 'Online Show: 5 Songs' 'Online Show: 8 Songs')
         {rb4pc_online_show 1 {$this get_ui_list} 3})
+      (('Skip Song Outro: On' 'Skip Song Outro: Off') {rb4pc_option 19 {$this get_ui_list} 4})
       (overshell_return {$this show_state 86})}
     {$this trigger_select_effects})
   (on_cancel {$this show_state 86} {$this trigger_cancel_effects})
@@ -2550,6 +2551,27 @@ bool AddStartMenuPage(Bytes& file) {
     const char* text = page.c_str();
     root.nodes.push_back(ParseScript(text)[0]);
   }
+  file.assign(1, 1);
+  WriteScriptArray(file, root);
+  return true;
+}
+
+// "See DLC Recommendations" out of the bar with the buttons (helpbar_config.dta), on every screen of a song's results:
+// its (kAction_PageDown go_to_song_recommendations) goes, as other screens have none for a button that does nothing.
+// (The page about them and what the button did: RB4.exe's runtime.cpp, PatchStore.)
+size_t RemoveRecommendations(Script& a) {
+  size_t removed = std::erase_if(a.nodes, [](const Script& n) {
+    return n.IsArray() && n.nodes.size() == 2 && n.nodes[0].Is("kAction_PageDown") && n.nodes[1].Is("go_to_song_recommendations");
+  });
+  for (Script& n : a.nodes) if (n.IsArray()) removed += RemoveRecommendations(n);
+  return removed;
+}
+bool HideRecommendations(Bytes& file) {
+  Reader r(file, false);
+  if (r.U8() != 1) return false;
+  Script root;
+  ReadScriptArray(r, root);
+  if (r.o != file.size() || RemoveRecommendations(root) == 0) return false;
   file.assign(1, 1);
   WriteScriptArray(file, root);
   return true;
@@ -2883,6 +2905,18 @@ std::vector<std::pair<std::string, Bytes>> ScreenFixes(const ArkIndex& index, bo
     if (added) out.emplace_back(start, std::move(script));
     else Log("start menu: not as this knows it, left without our page");
   }
+  const std::string bar = "ui/shared/scripts/helpbar_config.dta_dta_ps4";
+  if (index.Has(bar)) {
+    Bytes script = index.Load(bar);
+    bool hidden = false;
+    try {
+      hidden = HideRecommendations(script);
+    } catch (const std::exception& e) {
+      Log("button bar: %s", e.what());
+    }
+    if (hidden) out.emplace_back(bar, std::move(script));
+    else Log("button bar: not as this knows it, See DLC Recommendations stays");
+  }
   const std::string title = "ui/game/song_artist_overlay.entity_ps4";
   if (song_title && index.Has(title)) {
     Bytes entity = index.Load(title);
@@ -2938,7 +2972,7 @@ void ReadState(const fs::path& folder, Character& c) {
 
 // What the built files hold beyond the characters (ScreenFixes): a new one rebuilds them once.
 constexpr const char* kStampFile = "rb4_mods.txt";
-constexpr const char* kFilesVersion = "screen fixes 21, instruments while playing";
+constexpr const char* kFilesVersion = "screen fixes 22, Skip Song Outro, no store, instruments while playing";
 std::string FilesStamp(bool song_title, ButtonArt buttons) {
   return std::string(kFilesVersion) + (song_title ? ", song title" : "") +
          (buttons == ButtonArt::kColours ? ", buttons without letters" : buttons == ButtonArt::kSteamDeck ? ", Steam Deck buttons" : buttons == ButtonArt::kSwitch ? ", Switch buttons" : "");
@@ -3203,6 +3237,82 @@ AddResult Add(const fs::path& exe_dir, Library& library, const fs::path& source)
 }
 bool AssignCostumes(const fs::path& exe_dir, Library& library, std::string* error) {
   return AssignCostumesIn(GameDataRoot(exe_dir), library, error);
+}
+
+namespace {
+
+// A 4x4 block of BC3 into `out`, whose rows are `stride` bytes.
+void DecodeBc3(const uint8_t* block, uint8_t* out, size_t stride) {
+  uint8_t alpha[8] = {block[0], block[1]};
+  for (int i = 1; i < 7; ++i) {
+    alpha[i + 1] = alpha[0] > alpha[1] ? uint8_t(((7 - i) * alpha[0] + i * alpha[1]) / 7)
+                   : i < 5             ? uint8_t(((5 - i) * alpha[0] + i * alpha[1]) / 5)
+                                       : uint8_t(i == 5 ? 0 : 255);
+  }
+  uint64_t places = 0;
+  for (int i = 0; i < 6; ++i) places |= uint64_t(block[2 + i]) << (8 * i);
+  uint8_t color[4][3];
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t c = block[8 + 2 * i] | uint32_t(block[9 + 2 * i]) << 8;
+    const uint32_t r = c >> 11, g = (c >> 5) & 63, b = c & 31;
+    color[i][0] = uint8_t(r << 3 | r >> 2), color[i][1] = uint8_t(g << 2 | g >> 4), color[i][2] = uint8_t(b << 3 | b >> 2);
+  }
+  for (int c = 0; c < 3; ++c) {
+    color[2][c] = uint8_t((2 * color[0][c] + color[1][c]) / 3);
+    color[3][c] = uint8_t((color[0][c] + 2 * color[1][c]) / 3);
+  }
+  for (size_t i = 0; i < 16; ++i) {
+    uint8_t* pixel = out + i / 4 * stride + i % 4 * 4;
+    std::memcpy(pixel, color[(block[12 + i / 4] >> (2 * (i % 4))) & 3], 3);
+    pixel[3] = alpha[(places >> (3 * i)) & 7];
+  }
+}
+
+}  // namespace
+
+std::optional<Rgba> GameLogo(const fs::path& exe_dir, bool rivals) {
+  try {
+    // A picture of the menus: its sizes at +0x84 (how many, then 20 bytes each), then each size's bytes after their
+    // number: four a pixel, or BC3.
+    const Bytes d = ReadGameIndex(GameDataRoot(exe_dir))
+                        .Load(rivals ? "ui/textures/rivals_logo_ui.png_ps4" : "ui/textures/rb4_logo_red_ui.png_ps4");
+    const auto number = [&](size_t at) -> uint32_t {
+      if (at + 4 > d.size()) Fail("the logo's file is cut short");
+      return d[at] | uint32_t(d[at + 1]) << 8 | uint32_t(d[at + 2]) << 16 | uint32_t(d[at + 3]) << 24;
+    };
+    const uint32_t sizes = number(0x84), w = number(0x88), h = number(0x8C);
+    if (sizes == 0 || sizes > 16 || w == 0 || h == 0 || w > 4096 || h > 4096 || w % 4 || h % 4)
+      Fail("the logo's file is of a kind unknown here");
+    const size_t start = 0x88 + 20 * size_t(sizes) + 8, bytes = number(start - 4), stride = size_t(w) * 4;
+    if (start + bytes > d.size() || (bytes != stride * h && bytes != size_t(w) * h))
+      Fail("the logo's file is of a kind unknown here");
+    Bytes all(stride * h);
+    if (bytes == all.size()) {
+      std::copy_n(d.begin() + std::ptrdiff_t(start), bytes, all.begin());
+    } else {
+      const uint8_t* from = d.data() + start;
+      for (uint32_t y = 0; y < h; y += 4)
+        for (uint32_t x = 0; x < w; x += 4, from += 16) DecodeBc3(from, &all[y * stride + x * 4], stride);
+    }
+    uint32_t x0 = w, y0 = h, x1 = 0, y1 = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+      for (uint32_t x = 0; x < w; ++x) {
+        if (all[y * stride + x * 4 + 3] <= 40) continue;  // (its glow is fainter)
+        x0 = std::min(x0, x), x1 = std::max(x1, x + 1), y0 = std::min(y0, y), y1 = std::max(y1, y + 1);
+      }
+    }
+    if (x0 >= x1) Fail("the logo's file is empty");
+    Rgba logo;
+    logo.width = int(x1 - x0), logo.height = int(y1 - y0);
+    for (uint32_t y = y0; y < y1; ++y) {
+      const auto row = all.begin() + std::ptrdiff_t(y * stride + x0 * 4);
+      logo.pixels.insert(logo.pixels.end(), row, row + std::ptrdiff_t(x1 - x0) * 4);
+    }
+    return logo;
+  } catch (const std::exception& e) {
+    Log("the game's logo could not be read: %s", e.what());
+    return std::nullopt;
+  }
 }
 
 Build::~Build() {

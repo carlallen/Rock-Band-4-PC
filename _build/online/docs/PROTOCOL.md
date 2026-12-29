@@ -348,6 +348,11 @@ player hit is told by the note's number. Each game says its own switch with `RB4
 seconds, as `RB4PC_Show`), and the server answers the band with `RB4PC_BandTwoGuitars`: 1 when anyone has it on and every
 game has said it. It does not change while a song is played.
 
+Every game draws all of the band's tracks, each in the note colors its own player chose. Each game says its own with
+`RB4PC_NoteColors` (green, red, yellow, blue, orange, each `0xRRGGBB` or -1 for the game's; when they change, and every 5
+seconds), and the server answers everyone in the band with `RB4PC_BandNoteColors`: for each of the others, their place in the
+band and the five colors. A game that has said nothing has the game's colors.
+
 ### Playing a song
 
 Read from the game's code, and checked by running two copies of it against our server

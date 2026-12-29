@@ -1,0 +1,65 @@
+From 6c4c2b7246c9ae321509c9bf3987bd59d9416a09 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:20:16 -0800
+Subject: [PATCH] rb4native: the venues that Rockudrama opens, all open from
+ the start (rb4_venues_unlocked)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/rb4native/host/stage.cpp | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/rb4native/host/stage.cpp b/src/rb4native/host/stage.cpp
+index fc49ec8a..af60c7bf 100644
+--- a/src/rb4native/host/stage.cpp
++++ b/src/rb4native/host/stage.cpp
+@@ -8,6 +8,7 @@
+ //           stays, so its picture can be ours.
+ //   101dc29 the choice of the next song's venue (101dc90), which then is asked (101df00) whether it may be: whether the
+ //           player has it and the song's band fits it.
++//   101d756 of a venue Rockudrama opens (rb_venues.dta, locked_venues): whether a player of the band has it (d59110)
+ //   104a88c the shake of the venue's camera (camera_shake.h)
+ //   9fe4c0  the shot that ends a show, "gig_outro": asked for by 973439, 9dd604, a26c26 and a285f0
+ //
+@@ -51,10 +52,12 @@ using Rb4::Renderer::Filter;
+ constexpr u64 kDrawScene = 0x41AA10;
+ constexpr u64 kPickVenue = 0x101DC90;
+ constexpr u64 kVenueAllowed = 0x101DF00;
++constexpr u64 kVenueOpened = 0xD59110;
+ constexpr u64 kShakeStep = 0x104C480;
+ constexpr u64 kPracticeVenue = 0x1B4F348;  // its symbol
+ constexpr u64 kMakeSymbol = 0x256FD0;
+ constexpr u64 kOnlineSession = 0x1B156A0 + 0x8990;  // as the Start menu's list reads it
++constexpr u64 kSessionClient = 0x1B156A0 + 0x28;    // the session object, 0 with none
+ 
+ template <typename F>
+ F* Game(u64 at) {
+@@ -395,6 +398,14 @@ SYSV const char* PickVenue(void* select, bool* random) {
+     return chosen;
+ }
+ 
++// The launcher's "Venues: all unlocked". The save keeps what Rockudrama opened, and its screens go on showing that. The
++// venues of Rivals still ask for Rivals. Online the band's own venues count: from when there is a session
++// object, as Online() comes only with the server's answer, and joining a band (d43410) lists the player's venues before that.
++SYSV bool VenueOpened(void* profile, const char* venue) {
++    const bool online = Online() || *Game<void* const>(kSessionClient);
++    return !online || Game<SYSV bool(void*, const char*)>(kVenueOpened)(profile, venue);
++}
++
+ size_t Step(size_t now, s32 step, size_t count) {
+     return size_t((s64(now) + step + s64(count)) % s64(count));
+ }
+@@ -490,6 +501,10 @@ void PatchStage() {
+     RedirectCalls("stage", scenes);
+     const GameCall venue[] = {{0x101DC29, kPickVenue, reinterpret_cast<void*>(&PickVenue)}};
+     RedirectCalls("venue", venue);
++    if (Option("rb4_venues_unlocked") != "false") {
++        const GameCall opened[] = {{0x101D756, kVenueOpened, reinterpret_cast<void*>(&VenueOpened)}};
++        if (RedirectCalls("venues unlocked", opened)) Log("venues: all unlocked");
++    }
+     const GameCall shake[] = {{0x104A88C, kShakeStep, reinterpret_cast<void*>(&Shake)}};
+     RedirectCalls("camera shake", shake);
+     // Two call it, two have its address ("lea rax, [rip + ...]": from its third byte on it is as long as a call).
+-- 
+2.43.0
+

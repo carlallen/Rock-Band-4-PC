@@ -120,9 +120,11 @@ void ResetGraphics(Options& o) {
 
 void ResetStageKit(Options& o) {
   ResetToggles(o, {game::ToggleGroup::kStageKit});
-  for (std::string Options::* text : {&Options::stage_kit_address, &Options::wled_address, &Options::wled_leds, &Options::wled_colors}) {
+  for (std::string Options::* text : {&Options::stage_kit_address, &Options::wled_address, &Options::wled_leds, &Options::wled_colors,
+                                     &Options::hue_area, &Options::hue_lead}) {
     (o.*text).clear();
   }
+  // The Hue bridge stays connected: its keys are no choice, and new ones need its button.
 }
 
 void ResetEffects(Options& o) { ResetToggles(o, {game::ToggleGroup::kScreenEffects}); }
@@ -801,6 +803,11 @@ Options OptionsFromConfig(const Config& c, unsigned primary_dpi) {
   o.wled_address = GetEscapedString(c, "rb4_wled_address");
   o.wled_leds = GetEscapedString(c, "rb4_wled_leds");
   o.wled_colors = GetEscapedString(c, "rb4_wled_colors");
+  o.hue_address = GetEscapedString(c, "rb4_hue_address");
+  o.hue_key = GetEscapedString(c, "rb4_hue_key");
+  o.hue_client_key = GetEscapedString(c, "rb4_hue_client_key");
+  o.hue_area = GetEscapedString(c, "rb4_hue_area");
+  o.hue_lead = GetString(c, "rb4_hue_lead");
   o.audio_device = GetEscapedString(c, "audio_output_device");
   if (o.audio_device == "default") o.audio_device.clear();
   {
@@ -1625,6 +1632,7 @@ void ReloadGameRows(Settings& s) {
   const Options read = OptionsFromConfig(config, s.primary_dpi);
   s.o.toggles = read.toggles;
   s.o.choices = read.choices;
+  s.o.hue_lead = read.hue_lead;
 #ifdef GAME_PS4_TITLE_ID
   FitKeyboardInstrument(s.o);
 #endif
@@ -1759,6 +1767,11 @@ bool SaveOptions(const Settings& s) {
   f << "rb4_wled_address = \"" << Escaped(o.wled_address) << "\"\n";
   f << "rb4_wled_leds = \"" << Escaped(o.wled_leds) << "\"\n";
   f << "rb4_wled_colors = \"" << Escaped(o.wled_colors) << "\"\n";
+  f << "rb4_hue_address = \"" << Escaped(o.hue_address) << "\"\n";
+  f << "rb4_hue_key = \"" << Escaped(o.hue_key) << "\"\n";
+  f << "rb4_hue_client_key = \"" << Escaped(o.hue_client_key) << "\"\n";
+  f << "rb4_hue_area = \"" << Escaped(o.hue_area) << "\"\n";
+  f << "rb4_hue_lead = \"" << Escaped(o.hue_lead) << "\"\n";
   // The current profile's name: player 1's user name in the game (the port's launcher_mode.cpp).
   if (!s.profile_name.empty()) {
     f << "rb4_profile_name = \"" << Escaped(s.profile_name) << "\"\n";

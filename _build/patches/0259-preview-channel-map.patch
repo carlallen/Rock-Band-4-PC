@@ -1,0 +1,115 @@
+From 191710797a1031044f98a3122840a864e4d8c933 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:20:01 -0800
+Subject: [PATCH] rb4native: the song previews' channels kept within what the
+ song has: Beetlebum to Lithium crashed
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                       |  1 +
+ src/rb4native/host/preview_mixer.cpp | 60 ++++++++++++++++++++++++++++
+ src/rb4native/host/runtime.cpp       |  2 +
+ 3 files changed, 63 insertions(+)
+ create mode 100644 src/rb4native/host/preview_mixer.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2a8b03da..a279cc17 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1255,6 +1255,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/vote_scene.h
+     src/rb4native/host/play_options.cpp
+     src/rb4native/host/play_options.h
++    src/rb4native/host/preview_mixer.cpp
+     src/rb4native/host/quit_prompt.cpp
+     src/rb4native/host/results_title.cpp
+     src/rb4native/host/redirect.h
+diff --git a/src/rb4native/host/preview_mixer.cpp b/src/rb4native/host/preview_mixer.cpp
+new file mode 100644
+index 00000000..42e60459
+--- /dev/null
++++ b/src/rb4native/host/preview_mixer.cpp
+@@ -0,0 +1,60 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The song previews' channels, kept within what the song's .mogg has.
++//
++//   cf550   the mixer of a preview: each entry of its channel map (+0x1e4, +0x1e0 of them) is a channel of its stream
++//           (+0xc0; the channels: +0x58 to +0x60). Nothing looks whether the stream has that many: one song's map on the
++//           next one's stream, with fewer channels (Beetlebum's 12, Lithium's 10), crashed the game (d00bf).
++
++#include <algorithm>
++
++#include "rb4/hooks.h"
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++namespace {
++
++constexpr u64 kMixMogg = 0xCF550, kLockMutex = 0x1243310, kUnlockMutex = 0x1243320;
++
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++template <typename T>
++T& At(void* object, size_t offset) {
++    return *reinterpret_cast<T*>(static_cast<u8*>(object) + offset);
++}
++
++SYSV void (*g_mix_mogg)(u8*, void*) = nullptr;
++
++SYSV void MixMogg(u8* self, void* out) {
++    // Under the mixer's own lock (43c20) until it is through: another song's stream and map are set under it (cf0d0).
++    // The mixer takes it a second time itself, and it is made for that (bf04a: recursive). Without the stream's channels
++    // (+0x78: 2, they are there) it plays nothing and does not look at the map.
++    Game<SYSV s32(void*)>(kLockMutex)(self + 0xB8);
++    u8* stream = At<u8*>(self, 0xC0);
++    if (stream && At<s32>(stream, 0x78) == 2) {
++        const s64 channels = At<u8**>(stream, 0x60) - At<u8**>(stream, 0x58);
++        s8* map = reinterpret_cast<s8*>(self + 0x1E4);
++        const s32 count = std::min(At<s32>(self, 0x1E0), 32);
++        for (s32 i = 0; channels > 0 && i < count; ++i) {
++            if (map[i] >= 0 && map[i] < channels) continue;
++            Log("song preview: channel %d is %d of %lld: the last one instead", i, map[i], (long long)channels);
++            map[i] = s8(channels - 1);
++        }
++    }
++    g_mix_mogg(self, out);
++    Game<SYSV s32(void*)>(kUnlockMutex)(self + 0xB8);
++}
++
++} // namespace
++
++void PatchPreviewMixer() {
++    const auto mixer = Rb4::Hooks::Install(Game<u8>(kMixMogg), reinterpret_cast<void*>(&MixMogg),
++                                           reinterpret_cast<void**>(&g_mix_mogg), GameNearMemory);
++    if (!mixer.ok) Log("song preview: %s; its channels are not looked at", mixer.error.c_str());
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index b55ae148..7058dd75 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -99,6 +99,7 @@ void PatchTitleScreen();  // title_screen.cpp
+ void PatchSearchTyping();  // search_typing.cpp
+ void PatchMouseMenus(int player);  // mouse_menus.cpp
+ int MousePlayer();  // lib_pad.cpp
++void PatchPreviewMixer();  // preview_mixer.cpp
+ void InstallDrumTiming(u64 base);  // drum_timing.cpp
+ void InstallExpertPlus(u64 base);  // expert_plus_menu.cpp
+ u8* GameNearMemory(size_t size, uintptr_t near_address);  // song_sources.cpp: executable, a rel32 from the game
+@@ -816,6 +817,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchTitleScreen();
+     PatchSearchTyping();
+     PatchMouseMenus(MousePlayer());
++    PatchPreviewMixer();
+     InstallDrumTiming(g_image.base);
+     InstallExpertPlus(g_image.base);
+     g_prepared = true;
+-- 
+2.43.0
+
