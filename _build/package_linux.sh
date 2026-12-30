@@ -43,6 +43,12 @@ for tool in forgetool/ForgeTool onyx/usr/bin/onyx; do
     [ -x "$built/$tool" ] || { echo "$built/$tool is missing: see the build's log" >&2; exit 1; }
 done
 cp -r "$built/forgetool" "$built/onyx" "$out/"
+# Online play, without what running it here left in it (Valve's library above all: it is not ours to share).
+for file in online.sh node/node somp/build/somp_server steam/build/steam_host steam/build/steam_join; do
+    [ -x "$built/online/$file" ] || { echo "$built/online/$file is missing: see the build's log" >&2; exit 1; }
+done
+cp -r "$built/online" "$out/"
+rm -f "$out/online/steam/build/libsteam_api.so"*
 cp "$root/README_package_linux.txt" "$out/README.txt"
 cp "$src/LICENSE" "$out/LICENSE.txt"
 cp "$src"/LICENSES/* "$launcher"/fonts/OFL-*.txt "$out/licenses/"

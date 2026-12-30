@@ -9,6 +9,7 @@ Rock Band 4 (PlayStation 4, USA, CUSA02084, update 2.21) on Linux, from your own
   logos/                 the logos the game shows on its title screen and in its main menu
   native_shaders/        the shader headers the game's materials are compiled against
   forgetool/, onyx/      what converts custom songs, for the launcher's DLC tab
+  online/                online play: the game server, the connection through Steam and Node.js
   licenses/, LICENSE.txt
 
 Needs a 64-bit PC, glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36, SteamOS 3 and later) and a graphics
@@ -37,7 +38,11 @@ Custom songs
 The launcher's DLC tab converts Clone Hero songs (folders, .sng) and Rock Band 3 packages (rb3con). A conversion that
 fails says why there. A Clone Hero song's camera cuts and lights are made by the launcher, not by Magma as on Windows.
 
-Not in the Linux version yet: online play.
+Online play
+-----------
+New on Linux, and not yet tried between two PCs. It needs the Rivals add-on, Steam running, and a file of Valve's,
+libsteam_api.so, which the launcher takes from a Steam game made for Linux (not one that runs through Proton). Without
+one, the launcher's Online tab says how to get it. Everyone turns on Online in the launcher and presses Play.
 
 Licenses and source
 -------------------

@@ -1,8 +1,12 @@
 // The game's own connections, carried over one Steam connection between two PCs. host.cpp has the
 // server's end and join.cpp the player's. Neither side looks into what it carries.
 #pragma once
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include "posix.h"
+#endif
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -41,12 +45,15 @@ void QuitWithInput(); // the program that started this one holds its input open
 // empty question takes the last one back.
 void AskLauncher(const std::string& question, const std::vector<std::pair<uint64_t, std::string>>& choices);
 std::optional<uint64_t> TakeAnswer(); // once
+#ifdef _WIN32
 std::wstring Wide(const std::string& text);
+#endif
 void Notice(const std::string& text); // in the corner of the screen, when there is no window
 int Fail(const std::string& why); // says it, and returns main's result
 bool Hidden(); // run without a window by the launcher (RB4_ONLINE_HIDDEN)
 sockaddr_in Address(const char* ip, uint16_t port);
 SOCKET OpenSocket(int type); // does not block
+SOCKET Accept(SOCKET listener); // nor does this one; INVALID_SOCKET when nobody waits
 bool IsServerPort(int type, uint16_t port);
 
 // Which sockets have something to do. Filled anew for every round.

@@ -374,6 +374,17 @@ bool Child::Start(const std::filesystem::path& exe, const std::vector<std::strin
   for (std::string& variable : added) envp.push_back(variable.data());
   envp.push_back(nullptr);
   const pid_t parent = getpid();
+  int output_file = -1;
+  if (!options.output_file.empty()) {
+    output_file = ::open(options.output_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (output_file < 0) {
+      if (error) *error = options.output_file.string() + ": " + ErrorText(errno);
+      for (int end : {pipe_ends[0], pipe_ends[1], status_pipe[0], status_pipe[1]}) {
+        if (end >= 0) ::close(end);
+      }
+      return false;
+    }
+  }
 
   pid_t pid = fork();
   if (pid < 0) {
@@ -400,6 +411,12 @@ bool Child::Start(const std::filesystem::path& exe, const std::vector<std::strin
       int null = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
       if (null >= 0) dup2(null, 2);
     }
+    if (output_file >= 0) {
+      int null = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+      if (null >= 0) dup2(null, 0);
+      dup2(output_file, 1);
+      dup2(output_file, 2);
+    }
     if (!options.folder.empty() && chdir(options.folder.c_str()) != 0) {
       int code = errno;
       (void)!write(status_pipe[1], &code, sizeof(code));
@@ -411,6 +428,7 @@ bool Child::Start(const std::filesystem::path& exe, const std::vector<std::strin
     _exit(127);
   }
   ::close(status_pipe[1]);
+  if (output_file >= 0) ::close(output_file);
   int code = 0;
   ssize_t got;
   do {
@@ -461,6 +479,10 @@ void Child::Kill() {
     ::kill(pid_, SIGKILL);
     Wait(5000);
   }
+}
+
+void Child::AskToEnd() {
+  if (pid_ > 0 && !Exited()) ::kill(pid_, SIGTERM);
 }
 
 long Child::ReadOutput(char* buffer, size_t size, int milliseconds) {

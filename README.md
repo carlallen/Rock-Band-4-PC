@@ -20,7 +20,8 @@
 > - **You need** a 64-bit distribution with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36, SteamOS 3 and
 >   later) and a graphics driver with Vulkan.
 > - **Updates** come from this fork's releases, in the launcher.
-> - **Not on Linux yet:** online play.
+> - **Online play** is new on Linux and not yet tried between two PCs. It also needs a Steam game made for Linux, for a
+>   file of Valve's; the launcher says so if there is none.
 >
 > For Windows, use the [original project's releases](https://github.com/Jacxpearce/Rock-Band-4-PC/releases).
 

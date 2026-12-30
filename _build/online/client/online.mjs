@@ -6,6 +6,7 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLAYERS, ensurePlayer, hostId } from './player.mjs';
+import { prepareFolder } from './prepare.mjs';
 import { endWithLauncher, serverAnswers, until, wait } from './watch.mjs';
 import { ONLINE_DATA, loadConfig } from '../server/config.mjs';
 import { HOW_TO_GET_IT, STEAM_FOLDER, findSteamDll } from '../steam/valve.mjs';
@@ -18,6 +19,7 @@ const LOOK_SECONDS = 6;
 const RETRY_MS = 10000;
 const AGAIN_SECONDS = 60; // before the friend who could not be joined is tried again
 
+const WINDOWS = process.platform === 'win32';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const READY = join(ONLINE_DATA, 'ready');
 // A question of Steam's programs for the launcher (a line for it, then two for each choice), and its answer: a choice's
@@ -43,7 +45,7 @@ function noQuestion() {
 // One of Steam's two programs, which ends when its input closes, so with this one too. Its exit code.
 function program(name, args, onLine) {
   return new Promise((resolve) => {
-    const child = spawn(join(STEAM_FOLDER, name), [...args, '--until-input-closes'],
+    const child = spawn(join(STEAM_FOLDER, WINDOWS ? `${name}.exe` : name), [...args, '--until-input-closes'],
       { cwd: STEAM_FOLDER, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
     child.stdin.on('error', () => {});
     const answers = setInterval(() => {
@@ -86,6 +88,16 @@ function program(name, args, onLine) {
 let prepared = null;
 async function prepare(folder, onlineId) {
   if (prepared === onlineId) {
+    return;
+  }
+  if (!WINDOWS) {
+    try {
+      prepareFolder({ folder, server: config.bind, onlineId, config });
+    } catch (error) {
+      console.log(error.message);
+      process.exit(1);
+    }
+    prepared = onlineId;
     return;
   }
   const code = await new Promise((resolve) => {
@@ -138,7 +150,7 @@ async function host(player, folder, mayJoin) {
     server.kill();
     return FAILED;
   }
-  const code = await program('steam_host.exe', mayJoin ? [`--yield=${yielded ? AGAIN_SECONDS : 0}`] : [], (line, child) => {
+  const code = await program('steam_host', mayJoin ? [`--yield=${yielded ? AGAIN_SECONDS : 0}`] : [], (line, child) => {
     better = /Joining them \((\d+)\)/.exec(line)?.[1] ?? better;
     if (line.includes('Hosting through Steam')) {
       end.then(() => child.stdin.end());
@@ -161,6 +173,7 @@ process.on('exit', () => {
   notReady();
   noQuestion();
 });
+process.once('SIGTERM', () => process.exit(0)); // the launcher ends this at once with it (Linux)
 if (process.env.RB4_LAUNCHER_PID) {
   endWithLauncher(0, 'Online is off.');
 }
@@ -179,7 +192,7 @@ for (;;) {
   let connected = false;
   // Not the same for everyone: two who go online together would both find nobody.
   const seconds = LOOK_SECONDS + Math.floor(Math.random() * 4);
-  const joined = await program('steam_join.exe', [`--find=${seconds}`, ...(better ? [better] : [])], (line) => {
+  const joined = await program('steam_join', [`--find=${seconds}`, ...(better ? [better] : [])], (line) => {
     const friend = /Connected to (.*) through Steam/.exec(line)?.[1];
     if (friend) {
       connected = true;

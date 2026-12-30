@@ -6,9 +6,9 @@
 #
 # Needs: git, cmake, ninja, clang/clang++, and the development packages of X11, Wayland, ALSA,
 # PulseAudio and udev (Ubuntu: libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxext-dev
-# libwayland-dev libxkbcommon-dev libasound2-dev libpulse-dev libudev-dev). For the DLC tab's song
-# converters also wget, the .NET 8 SDK (dotnet-sdk-8.0) and Pango; see build_convert_tools_linux.sh.
-# Output: build-linux/RB4 and build-linux/"Rock Band 4 Launcher", with fonts/, logos/, native_shaders/,
+# libwayland-dev libxkbcommon-dev libasound2-dev libpulse-dev libudev-dev). wget and xz too. For the DLC tab's song
+# converters also the .NET 8 SDK (dotnet-sdk-8.0) and Pango; see build_convert_tools_linux.sh.
+# Output: build-linux/RB4 and build-linux/"Rock Band 4 Launcher", with fonts/, logos/, native_shaders/, online/,
 # forgetool/ and onyx/ beside them. Log: build-linux.log.
 #
 # build_linux_portable.sh runs it in a container of an older distribution, with these set:
@@ -120,6 +120,43 @@ cp -f "$root"/launcher/res/logo_*.png "$build/logos/"
 mkdir -p "$build/native_shaders/include"
 cp -rf "$root/../NativeRenderer/shaders/include/." "$build/native_shaders/include/"
 say "launcher built: $build/Rock Band 4 Launcher"
+
+# Online play (online/): the game server, the two programs that carry a friend's connection through Steam, the scripts
+# and Node.js (MIT), which they run on: its own, downloaded once into cache/. Valve's libsteam_api.so is not part of it:
+# the player's own Steam games have it (online/steam/valve.mjs).
+say "Compiling online play..."
+online="$build/online"
+rm -rf "$online/client" "$online/server"
+mkdir -p "$online/node" "$online/licenses"
+for part in somp steam; do
+    part_build="${launcher_build}_online_$part"
+    run cmake -S "$root/online/$part" -B "$part_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS="$linker_flags"
+    run cmake --build "$part_build" --parallel
+    mkdir -p "$online/$part/build"
+done
+install -m 755 "${launcher_build}_online_somp/somp_server" "$online/somp/build/"
+install -m 755 "${launcher_build}_online_steam/steam_host" "${launcher_build}_online_steam/steam_join" "$online/steam/build/"
+cp -r "$root/online/client" "$root/online/server" "$online/"
+rm -f "$online"/client/*.ps1
+cp "$root/online/steam/valve.mjs" "$online/steam/"
+install -m 755 "$root/online/online.sh" "$online/"
+node=node-v24.24.0-linux-x64
+node_sha256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+node_archive="$root/cache/$node.tar.xz"
+mkdir -p "$root/cache"
+if [ ! -f "$node_archive" ]; then
+    say "Downloading Node.js..."
+    run wget -q -O "$node_archive.part" "https://nodejs.org/dist/v24.24.0/$node.tar.xz"
+    mv -f "$node_archive.part" "$node_archive"
+fi
+echo "$node_sha256  $node_archive" | sha256sum --check --quiet >> "$log" 2>&1 ||
+    { say "$node_archive is not the Node.js that was asked for: delete it and build again"; exit 1; }
+run tar -xJf "$node_archive" -C "$online/node" --strip-components=2 "$node/bin/node"
+cp "$root/online/third_party/node/LICENSE" "$online/licenses/Node.js.txt"
+cp "$root/online/third_party/raknet/LICENSE" "$online/licenses/RakNet-BSD.txt"
+cp "$root/online/third_party/raknet/PATENTS" "$online/licenses/RakNet-PATENTS.txt"
+say "online play built: $online"
 
 # The DLC tab's song converters. Without them the rest works, and the tab says what is missing.
 if command -v dotnet > /dev/null; then

@@ -155,7 +155,7 @@ App::App(Settings settings, uint32_t language)
   }
   updated_from_ = CommandLineValue(L"--launcher_updated_from=");
   CleanUpAfterUpdate(exe_dir_);
-  if (!installing_ && settings_.o.online_play) online_.Start(exe_dir_, L"online.cmd");
+  if (!installing_ && settings_.o.online_play) online_.Start(exe_dir_, kOnlineScript);
   if (!installing_ && settings_.o.check_updates && !update_url_.empty()) {
     CheckForUpdatesNow();
   }

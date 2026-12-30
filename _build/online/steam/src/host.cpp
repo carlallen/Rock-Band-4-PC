@@ -10,7 +10,12 @@
 #include <string_view>
 #include <thread>
 #include "tunnel.h"
+#ifdef _WIN32
 #include <tlhelp32.h>
+#else
+#include <sys/un.h>
+#include <filesystem>
+#endif
 
 namespace {
 
@@ -93,6 +98,7 @@ private:
     }
 };
 
+#ifdef _WIN32
 bool GameRuns() {
     PROCESSENTRY32 program{};
     program.dwSize = sizeof(program);
@@ -104,6 +110,42 @@ bool GameRuns() {
     CloseHandle(all);
     return runs;
 }
+
+// Whether another steam_host hosts for this Steam account. This one is marked until it ends.
+bool HostsAlready(uint64_t id) {
+    CreateMutexA(nullptr, FALSE, ("Local\\rb4pc_steam_host_" + std::to_string(id)).c_str());
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+#else
+constexpr int IDYES = 6, IDNO = 7;
+
+bool GameRuns() {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc", ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.find_first_not_of("0123456789") != std::string::npos) {
+            continue;
+        }
+        const std::string program = std::filesystem::read_symlink(entry.path() / "exe", ec).filename().string();
+        if (!ec && (program == "RB4" || program == "RB4 (deleted)")) { // the latter: replaced by an update while it runs
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether another steam_host hosts for this Steam account. This one is marked until it ends, however it ends: the
+// name is not a file (it starts with a zero).
+bool HostsAlready(uint64_t id) {
+    const std::string name = "rb4pc_steam_host_" + std::to_string(id);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    name.copy(address.sun_path + 1, sizeof(address.sun_path) - 1);
+    const int mark = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    return bind(mark, reinterpret_cast<const sockaddr*>(&address),
+                static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size())) != 0 && errno == EADDRINUSE;
+}
+#endif
 
 struct OtherHost {
     uint64_t id;
@@ -131,6 +173,9 @@ std::atomic<int> g_answer = kNobodyAsked; // IDYES or IDNO
 
 void Ask(const std::string& question, uint64_t host, const std::string& name) {
     g_answer = kAsking;
+#ifndef _WIN32
+    AskLauncher(question, {{host, "Join " + name}}); // the launcher only: there is no box
+#else
     if (Hidden()) {
         AskLauncher(question, {{host, "Join " + name}});
         return;
@@ -138,6 +183,7 @@ void Ask(const std::string& question, uint64_t host, const std::string& name) {
     std::thread([text = Wide(question)] {
         g_answer = MessageBoxW(nullptr, text.c_str(), L"Rock Band 4 online", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES ? IDYES : IDNO;
     }).detach();
+#endif
 }
 
 } // namespace
@@ -161,8 +207,7 @@ int main(int count, char** args) {
     if (!steam) {
         return Fail(why);
     }
-    CreateMutexA(nullptr, FALSE, ("Local\\rb4pc_steam_host_" + std::to_string(steam->MyId())).c_str());
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (HostsAlready(steam->MyId())) {
         return Fail("This PC is hosting through Steam already.");
     }
     if (!steam->Listen() || !steam->Announce(kPresenceKey, kTunnelVersion)) {

@@ -30,7 +30,8 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
     -v "$repo:/repo" -w /repo/_build "$image" ./build_linux.sh
 
 # What the result needs of the C library, its newest symbol version.
-for file in "$root/build-linux-portable/RB4" "$root/build-linux-portable/Rock Band 4 Launcher"; do
+for file in "$root/build-linux-portable/RB4" "$root/build-linux-portable/Rock Band 4 Launcher" \
+    "$root"/build-linux-portable/online/{somp/build/somp_server,steam/build/steam_host,steam/build/steam_join}; do
     need=$(objdump -T "$file" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
     echo "$(basename "$file"): needs $need"
 done

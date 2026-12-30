@@ -128,6 +128,7 @@ class App {
   bool RefusePlayWhileSongs();
   // The user folder Play starts the game with when it goes online (RB4_USER_DIR); empty: the normal one.
   std::filesystem::path OnlineUserFolder() { return play_offline_ ? std::filesystem::path() : online_.Ready(); }
+  void EndOnline() { online_.End(); }  // the launcher closes (OnlineRun::End)
   // Play started the game (main.cpp): until its window shows, the launcher draws "Starting the game…" over its
   // page and takes no input.
   void GameStarted();

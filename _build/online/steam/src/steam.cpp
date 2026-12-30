@@ -1,5 +1,13 @@
 #include "steam.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <filesystem>
+#endif
 
 namespace {
 
@@ -9,10 +17,34 @@ constexpr const char* kAppId = "480";
 constexpr uint32_t kAppIdNumber = 480;
 constexpr int kVirtualPort = 4; // any number, the same on both sides
 
+#ifdef _WIN32
+#define STEAM_LIBRARY "steam_api64.dll"
+using Library = HMODULE;
+
+void* Symbol(Library library, const char* name) {
+    return reinterpret_cast<void*>(GetProcAddress(library, name));
+}
+
+void SetVariable(const char* name, const char* value) {
+    SetEnvironmentVariableA(name, value);
+}
+#else
+#define STEAM_LIBRARY "libsteam_api.so"
+using Library = void*;
+
+void* Symbol(Library library, const char* name) {
+    return dlsym(library, name);
+}
+
+void SetVariable(const char* name, const char* value) {
+    setenv(name, value, 1);
+}
+#endif
+
 } // namespace
 
 struct Steam::Functions {
-    HMODULE dll = nullptr;
+    Library dll = nullptr;
     std::string missing;
 
     int (*InitFlat)(char*) = nullptr;
@@ -46,7 +78,7 @@ struct Steam::Functions {
 
     template <class F>
     void Find(F& function, const char* name, bool needed = true) {
-        function = reinterpret_cast<F>(GetProcAddress(dll, name));
+        function = reinterpret_cast<F>(Symbol(dll, name));
         if (!function && needed && missing.empty()) {
             missing = name;
         }
@@ -57,7 +89,7 @@ struct Steam::Functions {
         for (int version = 40; version > 0; --version) {
             char full[96];
             snprintf(full, sizeof(full), "%s_v%03d", name.c_str(), version);
-            if (const auto get = reinterpret_cast<void* (*)()>(GetProcAddress(dll, full))) {
+            if (const auto get = reinterpret_cast<void* (*)()>(Symbol(dll, full))) {
                 return get();
             }
         }
@@ -73,6 +105,7 @@ std::unique_ptr<Steam> Steam::Start(std::string& why) {
     steam->api = std::make_unique<Functions>();
     Functions& api = *steam->api;
     // Next to this program only, never whichever one happens to be in the PATH.
+#ifdef _WIN32
     api.dll = LoadLibraryExW(L"steam_api64.dll", nullptr,
                              LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!api.dll) {
@@ -80,6 +113,16 @@ std::unique_ptr<Steam> Steam::Start(std::string& why) {
               std::to_string(GetLastError()) + ").";
         return nullptr;
     }
+#else
+    std::error_code ec;
+    const std::filesystem::path program = std::filesystem::read_symlink("/proc/self/exe", ec);
+    api.dll = dlopen((program.parent_path() / STEAM_LIBRARY).c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!api.dll) {
+        const char* const error = dlerror();
+        why = std::string{STEAM_LIBRARY " could not be loaded: "} + (error ? error : "no reason given") + ".";
+        return nullptr;
+    }
+#endif
     api.Find(api.InitFlat, "SteamAPI_InitFlat", false);
     api.Find(api.Init, "SteamAPI_Init", false);
     api.Find(api.Shutdown, "SteamAPI_Shutdown");
@@ -109,14 +152,14 @@ std::unique_ptr<Steam> Steam::Start(std::string& why) {
     api.Find(api.Receive, "SteamAPI_ISteamNetworkingSockets_ReceiveMessagesOnConnection");
     api.Find(api.Release, "SteamAPI_SteamNetworkingMessage_t_Release");
     if (!api.missing.empty() || (!api.InitFlat && !api.Init)) {
-        why = "This steam_api64.dll is too old: it has no " +
+        why = "This " STEAM_LIBRARY " is too old: it has no " +
               (api.missing.empty() ? "SteamAPI_Init" : api.missing) + ".";
         return nullptr;
     }
 
     // Instead of a steam_appid.txt next to the program.
-    SetEnvironmentVariableA("SteamAppId", kAppId);
-    SetEnvironmentVariableA("SteamGameId", kAppId);
+    SetVariable("SteamAppId", kAppId);
+    SetVariable("SteamGameId", kAppId);
     char error[1024] = {};
     if (api.InitFlat ? api.InitFlat(error) != 0 : !api.Init()) {
         why = "Steam did not answer. Start Steam, sign in, and try again. " + std::string{error};
@@ -129,7 +172,7 @@ std::unique_ptr<Steam> Steam::Start(std::string& why) {
     steam->sockets = api.Interface("SteamAPI_SteamNetworkingSockets_SteamAPI");
     void* const utils = api.Interface("SteamAPI_SteamNetworkingUtils_SteamAPI");
     if (!steam->user || !steam->friends || !steam->sockets || !utils) {
-        why = "This steam_api64.dll and this Steam do not go together (" + api.missing + ").";
+        why = "This " STEAM_LIBRARY " and this Steam do not go together (" + api.missing + ").";
         return nullptr;
     }
     if (!api.LoggedOn(steam->user)) {

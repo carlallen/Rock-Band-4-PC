@@ -92,6 +92,7 @@ class Child {
     std::filesystem::path folder;  // its working folder; empty: the launcher's
     bool capture_output = false;   // its standard output (and error) to ReadOutput
     bool quiet = false;            // its standard output and error to /dev/null
+    std::filesystem::path output_file;  // its standard output and error to this file, made new; no input (/dev/null)
     // Killed when the thread that started it ends (the game from Play, started on the main thread: when Steam stops
     // the launcher the game goes too). Not for a start from a worker thread, which ends before the program.
     bool die_with_launcher = false;
@@ -118,6 +119,7 @@ class Child {
   // Waits up to `milliseconds` (< 0: without end) for it to end.
   bool Wait(int milliseconds);
   void Kill();
+  void AskToEnd();  // SIGTERM
   // Up to `size` bytes of its output, waiting up to `milliseconds`; 0 when none came, -1 at its end.
   long ReadOutput(char* buffer, size_t size, int milliseconds);
 

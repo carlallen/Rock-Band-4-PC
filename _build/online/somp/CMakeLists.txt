@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
-project(rb4_somp CXX RC)
+project(rb4_somp CXX)
+if(WIN32)
+    enable_language(RC)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,7 +25,7 @@ if(WIN32)
     target_link_libraries(raknet PUBLIC ws2_32 iphlpapi advapi32 bcrypt
                           ${RAKNET}/DependentExtensions/cat/lib/cat/big_x64.lib)
 else()
-    target_compile_options(raknet PRIVATE -w)
+    target_compile_options(raknet PRIVATE -w PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wno-narrowing>)
     target_link_libraries(raknet PUBLIC pthread)
 endif()
 
@@ -36,5 +39,15 @@ add_executable(somp_server src/server.cpp src/room.cpp src/song_choice.cpp
 target_link_libraries(somp_server PRIVATE somp_common)
 
 # What each program is, in its properties.
-target_sources(somp_server PRIVATE src/somp_server.rc)
-target_include_directories(somp_server PRIVATE ..)
+if(WIN32)
+    target_sources(somp_server PRIVATE src/somp_server.rc)
+    target_include_directories(somp_server PRIVATE ..)
+endif()
+
+# Checks, built by name only: the ciphers of systems other than Windows, and a connection to a room.
+if(NOT WIN32)
+    foreach(test ciphers_test connect_test)
+        add_executable(${test} EXCLUDE_FROM_ALL test/${test}.cpp)
+        target_link_libraries(${test} PRIVATE somp_common)
+    endforeach()
+endif()
