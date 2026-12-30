@@ -7,10 +7,10 @@ The runtime's system calls go through platform.h (threads' ids and names, the ex
 ---
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 0bd1aa2d..21328e59 100644
+index f7d8554d..7f030175 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1265,6 +1265,8 @@ set(RB4NATIVE_SOURCES
+@@ -1268,6 +1268,8 @@ set(RB4NATIVE_SOURCES
      src/rb4native/host/online_show.h
      src/rb4native/host/vote_scene.cpp
      src/rb4native/host/vote_scene.h
@@ -606,7 +606,7 @@ index 584f7deb..35f68931 100644
              port->stream = opened;
              port->opening = false;
 diff --git a/src/rb4native/host/lib_files.cpp b/src/rb4native/host/lib_files.cpp
-index cffc191f..89da5c7e 100644
+index 0b8b7768..68f5435e 100644
 --- a/src/rb4native/host/lib_files.cpp
 +++ b/src/rb4native/host/lib_files.cpp
 @@ -12,9 +12,20 @@
@@ -630,7 +630,7 @@ index cffc191f..89da5c7e 100644
  
  #include "common/logging/credentials.h"
  #ifdef RB4NATIVE_WITH_SHADPS4
-@@ -26,6 +37,7 @@
+@@ -27,6 +38,7 @@
  #include "imports.h"
  #include "log.h"
  #include "mounts.h"
@@ -638,7 +638,7 @@ index cffc191f..89da5c7e 100644
  #include "sockets.h"
  
  namespace fs = std::filesystem;
-@@ -40,8 +52,14 @@ fs::path g_data_root;
+@@ -41,8 +53,14 @@ fs::path g_data_root;
  
  namespace {
  
@@ -655,7 +655,7 @@ index cffc191f..89da5c7e 100644
  
  struct File {
      HANDLE handle = INVALID_HANDLE_VALUE;
-@@ -65,9 +83,7 @@ s32 g_next_fd = 3;  // 0-2 are the standard streams
+@@ -66,9 +84,7 @@ s32 g_next_fd = 3;  // 0-2 are the standard streams
  fs::path ModPath(const std::string& guest) {
      static const fs::path mods = [] {
          std::error_code ec;
@@ -666,7 +666,7 @@ index cffc191f..89da5c7e 100644
          return fs::is_directory(folder, ec) ? folder : fs::path();
      }();
      if (mods.empty()) return {};
-@@ -164,9 +180,7 @@ bool MissingGameFile(const std::string& guest) {
+@@ -165,9 +181,7 @@ bool MissingGameFile(const std::string& guest) {
  #else
          folders.push_back(g_app0);
  #endif
@@ -677,7 +677,7 @@ index cffc191f..89da5c7e 100644
          Known out;
          for (const fs::path& folder : folders) {
              std::error_code ec;
-@@ -192,6 +206,7 @@ std::shared_ptr<File> Get(s32 fd) {
+@@ -193,6 +207,7 @@ std::shared_ptr<File> Get(s32 fd) {
      return it == g_files.end() ? nullptr : it->second;
  }
  
@@ -685,7 +685,7 @@ index cffc191f..89da5c7e 100644
  s32 ErrnoFromWin32(DWORD error) {
      switch (error) {
      case ERROR_FILE_NOT_FOUND:
-@@ -210,6 +225,32 @@ s32 ErrnoFromWin32(DWORD error) {
+@@ -211,6 +226,32 @@ s32 ErrnoFromWin32(DWORD error) {
          return kEIO;
      }
  }
@@ -718,7 +718,7 @@ index cffc191f..89da5c7e 100644
  
  // FreeBSD's dirent: fileno, record length, type, name length, name (records 4-byte aligned).
  void AppendDirent(std::vector<u8>& out, const std::string& name, bool directory, u32 fileno) {
-@@ -254,23 +295,37 @@ s32 Open(const char* guest_path, s32 flags, s32 mode) {
+@@ -255,23 +296,37 @@ s32 Open(const char* guest_path, s32 flags, s32 mode) {
                           fileno++);
          }
      } else {
@@ -764,7 +764,7 @@ index cffc191f..89da5c7e 100644
          if (access == 0) {  // read only
              DiscordNoteFile(host);
          }
-@@ -294,7 +349,11 @@ s32 Close(s32 fd) {
+@@ -295,7 +350,11 @@ s32 Close(s32 fd) {
          file = it->second;
          g_files.erase(it);
      }
@@ -776,7 +776,7 @@ index cffc191f..89da5c7e 100644
      return 0;
  }
  
-@@ -305,13 +364,19 @@ s64 Read(s32 fd, void* buffer, u64 size, s64 offset) {
+@@ -306,13 +365,19 @@ s64 Read(s32 fd, void* buffer, u64 size, s64 offset) {
      if (!file) return -kEBADF;
      if (file->directory) return -kEISDIR;
      if (file->random) {
@@ -796,7 +796,7 @@ index cffc191f..89da5c7e 100644
      OVERLAPPED overlapped{};
      overlapped.Offset = DWORD(at);
      overlapped.OffsetHigh = DWORD(u64(at) >> 32);
-@@ -320,6 +385,20 @@ s64 Read(s32 fd, void* buffer, u64 size, s64 offset) {
+@@ -321,6 +386,20 @@ s64 Read(s32 fd, void* buffer, u64 size, s64 offset) {
          GetLastError() != ERROR_HANDLE_EOF) {
          return -ErrnoFromWin32(GetLastError());
      }
@@ -817,7 +817,7 @@ index cffc191f..89da5c7e 100644
      if (offset < 0) file->position = at + done;
      return done;
  }
-@@ -334,6 +413,7 @@ s64 Write(s32 fd, const void* buffer, u64 size, s64 offset) {
+@@ -335,6 +414,7 @@ s64 Write(s32 fd, const void* buffer, u64 size, s64 offset) {
      auto file = Get(fd);
      if (!file) return -kEBADF;
      s64 at = offset < 0 ? file->position : offset;
@@ -825,7 +825,7 @@ index cffc191f..89da5c7e 100644
      if (file->append && offset < 0) {
          LARGE_INTEGER length;
          GetFileSizeEx(file->handle, &length);
-@@ -346,6 +426,22 @@ s64 Write(s32 fd, const void* buffer, u64 size, s64 offset) {
+@@ -347,6 +427,22 @@ s64 Write(s32 fd, const void* buffer, u64 size, s64 offset) {
      if (!WriteFile(file->handle, buffer, DWORD(size), &done, &overlapped)) {
          return -ErrnoFromWin32(GetLastError());
      }
@@ -848,7 +848,7 @@ index cffc191f..89da5c7e 100644
      if (offset < 0) file->position = at + done;
      return done;
  }
-@@ -357,9 +453,16 @@ s64 Seek(s32 fd, s64 offset, s32 whence) {
+@@ -358,9 +454,16 @@ s64 Seek(s32 fd, s64 offset, s32 whence) {
      if (whence == 1) {
          base = file->position;
      } else if (whence == 2) {
@@ -865,7 +865,7 @@ index cffc191f..89da5c7e 100644
      } else if (whence != 0) {
          return -kEINVAL;
      }
-@@ -395,6 +498,7 @@ static_assert(sizeof(Stat) == 120);
+@@ -396,6 +499,7 @@ static_assert(sizeof(Stat) == 120);
  
  s32 StatPath(const fs::path& host, Stat* out) {
      std::memset(out, 0, sizeof(*out));
@@ -873,7 +873,7 @@ index cffc191f..89da5c7e 100644
      WIN32_FILE_ATTRIBUTE_DATA data{};
      if (!GetFileAttributesExW(host.c_str(), GetFileExInfoStandard, &data)) {
          return -ErrnoFromWin32(GetLastError());
-@@ -413,6 +517,20 @@ s32 StatPath(const fs::path& host, Stat* out) {
+@@ -414,6 +518,20 @@ s32 StatPath(const fs::path& host, Stat* out) {
      out->mtime = convert(data.ftLastWriteTime);
      out->ctime = out->mtime;
      out->birthtime = convert(data.ftCreationTime);
@@ -894,7 +894,7 @@ index cffc191f..89da5c7e 100644
      return 0;
  }
  
-@@ -467,15 +585,23 @@ SYSV s32 sceKernelFstat(s32 fd, Stat* out) {
+@@ -468,15 +586,23 @@ SYSV s32 sceKernelFstat(s32 fd, Stat* out) {
  SYSV s32 sceKernelFsync(s32 fd) {
      auto file = Get(fd);
      if (!file) return SceError(kEBADF);
@@ -918,7 +918,7 @@ index cffc191f..89da5c7e 100644
      return 0;
  }
  SYSV s32 sceKernelFtruncate(s32 fd, s64 length) {
-@@ -485,12 +611,16 @@ SYSV s32 sceKernelFtruncate(s32 fd, s64 length) {
+@@ -486,12 +612,16 @@ SYSV s32 sceKernelFtruncate(s32 fd, s64 length) {
  }
  SYSV s32 sceKernelTruncate(const char* path, s64 length) {
      const fs::path host = HostPath(path ? path : "");
@@ -935,7 +935,7 @@ index cffc191f..89da5c7e 100644
  }
  SYSV s32 sceKernelMkdir(const char* path, s32 mode) {
      (void)mode;
-@@ -502,17 +632,29 @@ SYSV s32 sceKernelMkdir(const char* path, s32 mode) {
+@@ -503,17 +633,29 @@ SYSV s32 sceKernelMkdir(const char* path, s32 mode) {
  }
  SYSV s32 sceKernelRmdir(const char* path) {
      const fs::path host = HostPath(path ? path : "");
@@ -1463,7 +1463,7 @@ index a96b90c5..1de05c73 100644
  // ---- libc's hooks into the thread library ------------------------------------------------------
  
 diff --git a/src/rb4native/host/lib_services.cpp b/src/rb4native/host/lib_services.cpp
-index 7c38b5c9..8af85d0e 100644
+index 6132591a..3d6987d4 100644
 --- a/src/rb4native/host/lib_services.cpp
 +++ b/src/rb4native/host/lib_services.cpp
 @@ -3,6 +3,7 @@
@@ -1483,18 +1483,18 @@ index 7c38b5c9..8af85d0e 100644
  #include "core/emulator_settings.h"
  #include "core/libraries/np/np_manager.h"
  #include "core/libraries/system/systemservice.h"
-@@ -20,6 +19,7 @@
- #include "errors.h"
+@@ -21,6 +20,7 @@
  #include "imports.h"
  #include "log.h"
+ #include "options.h"
 +#include "platform.h"
  
  // The event queues shadPS4's core fills: logins and logouts (its user manager, as controllers
  // connect), the add-ons' entitlement update (lib_appcontent.cpp) and invitations (its online part).
-@@ -62,7 +62,10 @@ SYSV s32 sceUserServiceGetUserName(s32 user, char* name, u64 size) {
-     if (user == kUserInvalid || !name) return kUserErrorInvalidArgument;
+@@ -64,7 +64,10 @@ SYSV s32 sceUserServiceGetUserName(s32 user, char* name, u64 size) {
      std::string text = "Player";
      if (const auto* u = UserManagement.GetUserByID(user)) text = u->user_name;
+     if (const auto* spare = SpareProfileOf(user)) text = spare->name;
 -    strncpy_s(name, size, text.c_str(), _TRUNCATE);
 +    if (size == 0) return kUserErrorInvalidArgument;
 +    const size_t n = std::min<size_t>(text.size(), size - 1);  // as strncpy_s with _TRUNCATE
@@ -1503,7 +1503,7 @@ index 7c38b5c9..8af85d0e 100644
      return 0;
  }
  SYSV s32 sceUserServiceGetEvent(Libraries::UserService::OrbisUserServiceEvent* event) {
-@@ -92,18 +95,8 @@ SYSV s32 sceSystemServiceParamGetInt(s32 id, s32* value) {
+@@ -94,18 +97,8 @@ SYSV s32 sceSystemServiceParamGetInt(s32 id, s32* value) {
      }
      case 2: *value = 1; break;  // DD/MM/YYYY
      case 3: *value = 1; break;  // 24 hours
@@ -1524,7 +1524,7 @@ index 7c38b5c9..8af85d0e 100644
      case 7: *value = 0; break;  // parental level off
      case 1000: *value = EmulatorSettings.IsCircleEnter() ? 0 : 1; break;
      default:
-@@ -243,23 +236,19 @@ bool ValidDate(const RtcDateTime& t) {
+@@ -245,23 +238,19 @@ bool ValidDate(const RtcDateTime& t) {
  }
  
  SYSV s32 sceRtcGetCurrentClockLocalTime(RtcDateTime* out) {
@@ -1955,12 +1955,12 @@ index d9fe5981..4d7919a9 100644
      if (!clicks && (now - g_own_button > 150 || now - g_other_button < 300)) return;
      Log("mouse: its pad is %d in the game", pad);
 diff --git a/src/rb4native/host/options.cpp b/src/rb4native/host/options.cpp
-index 1007241e..4bfd5ebf 100644
+index 45beb47f..5a99b0e9 100644
 --- a/src/rb4native/host/options.cpp
 +++ b/src/rb4native/host/options.cpp
-@@ -1,10 +1,16 @@
- #include "options.h"
- 
+@@ -3,10 +3,16 @@
+ #include <algorithm>
+ #include <cctype>
  #include <fstream>
 +#include <iterator>
  #include <mutex>
@@ -1975,7 +1975,7 @@ index 1007241e..4bfd5ebf 100644
  
  #ifdef RB4NATIVE_WITH_SHADPS4
  #include "common/path_util.h"
-@@ -15,15 +21,12 @@ namespace rb4 {
+@@ -17,15 +23,12 @@ namespace rb4 {
  namespace fs = std::filesystem;
  
  fs::path ExeFolder() {
@@ -1993,7 +1993,7 @@ index 1007241e..4bfd5ebf 100644
      // Opened for its resources only, none of its code runs; kept open, they are read there.
      static const HMODULE launcher = LoadLibraryExW((ExeFolder() / "gxnova.dll").c_str(), nullptr,
                                                     LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE);
-@@ -31,6 +34,31 @@ std::span<const std::uint8_t> LauncherResource(int id) {
+@@ -33,6 +36,31 @@ std::span<const std::uint8_t> LauncherResource(int id) {
      const HGLOBAL data = info ? LoadResource(launcher, info) : nullptr;
      if (!data) return {};
      return {static_cast<const std::uint8_t*>(LockResource(data)), SizeofResource(launcher, info)};
@@ -2026,10 +2026,10 @@ index 1007241e..4bfd5ebf 100644
  
  namespace {
 diff --git a/src/rb4native/host/options.h b/src/rb4native/host/options.h
-index b9bbb6a8..b273cf42 100644
+index 5d13afc0..2ae57f97 100644
 --- a/src/rb4native/host/options.h
 +++ b/src/rb4native/host/options.h
-@@ -22,7 +22,7 @@ std::string Option(const char* key);
+@@ -23,7 +23,7 @@ std::string Option(const char* key);
  bool SetOption(const std::string& key, const std::string& value);
  
  /// A file inside the launcher's gxnova.dll, next to the executable, by its number (its recomp_launcher/resources.h);
@@ -2695,7 +2695,7 @@ index 68dafd7e..33190286 100644
  }
  
 diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
-index e13b37f4..586920bc 100644
+index 8cc871c9..ce9c804f 100644
 --- a/src/rb4native/host/runtime.cpp
 +++ b/src/rb4native/host/runtime.cpp
 @@ -14,7 +14,14 @@
@@ -2713,7 +2713,7 @@ index e13b37f4..586920bc 100644
  
  #include "core/emulator_settings.h"
  #include "core/libraries/kernel/memory.h"
-@@ -33,6 +40,7 @@
+@@ -34,6 +41,7 @@
  #include "rb4native/host/log.h"
  #include "rb4native/host/menu_music.h"
  #include "rb4native/host/options.h"
@@ -2721,7 +2721,7 @@ index e13b37f4..586920bc 100644
  #include "rb4native/host/play_options.h"
  #include "rb4native/host/redirect.h"
  #include "rb4native/host/sockets.h"
-@@ -157,6 +165,7 @@ const std::set<std::string> kShadKernel = {
+@@ -159,6 +167,7 @@ const std::set<std::string> kShadKernel = {
      "rVjRvHJ0X6c", // sceKernelVirtualQuery
  };
  
@@ -2729,7 +2729,7 @@ index e13b37f4..586920bc 100644
  std::string Where(u64 address) {
      char text[256];
      HMODULE self = GetModuleHandleW(nullptr);
-@@ -227,6 +236,68 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info) {
+@@ -229,6 +238,68 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info) {
      LogRecentCalls(GetCurrentThreadId(), 16);
      return EXCEPTION_CONTINUE_SEARCH;
  }
@@ -2798,7 +2798,7 @@ index e13b37f4..586920bc 100644
  
  struct EntryParams {
      s32 argc;
-@@ -447,7 +518,7 @@ void PatchBot() {
+@@ -454,7 +525,7 @@ void PatchBot() {
      };
      redirect(poll, stub, &BotPoll);
      redirect(hit, stub + 16, &BotHit);
@@ -2807,7 +2807,7 @@ index e13b37f4..586920bc 100644
      // The fill's swing: "mov rdi, r13; mov esi, r14d; mov rax, BotFillSwing; call rax" (18 bytes, the
      // call where the game's was, so the stack is aligned as it was).
      const u64 fill_swing = reinterpret_cast<u64>(&BotFillSwing);
-@@ -523,7 +594,7 @@ void PatchSounds() {
+@@ -530,7 +601,7 @@ void PatchSounds() {
          std::memcpy(at + 2, &hosts[i], 8);
          at[10] = 0xFF, at[11] = 0xE0;
      }
@@ -2816,7 +2816,7 @@ index e13b37f4..586920bc 100644
      for (const auto& [at, target] : kCalls) {
          const s32 to = s32(s64(reinterpret_cast<u64>(stub + (target == kFmodGetEvent ? 16 : 0))) - s64(g_image.base + at + 5));
          std::memcpy(reinterpret_cast<void*>(g_image.base + at + 1), &to, 4);
-@@ -698,10 +769,10 @@ void PatchDrumNavigation() {
+@@ -705,10 +776,10 @@ void PatchDrumNavigation() {
  SYSV void GameExit() {
      Log("the game called its exit function");
      StageKitOff();
@@ -2829,7 +2829,7 @@ index e13b37f4..586920bc 100644
      for (LoadedModule& m : Modules()) {
          if (m.is_executable || m.started) continue;
          if (m.name != "libc" && m.name != "libSceFios2") continue;
-@@ -725,7 +796,6 @@ DWORD WINAPI GameThread(void*) {
+@@ -732,7 +803,6 @@ DWORD WINAPI GameThread(void*) {
          reinterpret_cast<Entry>(m.entry)(&params, &GameExit);
          Log("the game's entry point returned");
      }
@@ -2837,7 +2837,7 @@ index e13b37f4..586920bc 100644
  }
  
  // Where the game's modules are: RB4NATIVE_CODE, else the game folder itself (an eboot.bin
-@@ -743,9 +813,7 @@ fs::path CodeFolder(const fs::path& game_folder, const fs::path& exe_folder) {
+@@ -750,9 +820,7 @@ fs::path CodeFolder(const fs::path& game_folder, const fs::path& exe_folder) {
  }
  
  fs::path EbootFile(const fs::path& game_folder) {
@@ -2848,7 +2848,7 @@ index e13b37f4..586920bc 100644
  }
  
  // FMOD Studio's flush (ffce0) sleeps until its update thread has gone round twice. That thread waits for the mixer to
-@@ -763,9 +831,7 @@ void PatchSoundBankWaits(unsigned char* base) {
+@@ -770,9 +838,7 @@ void PatchSoundBankWaits(unsigned char* base) {
  }
  
  void PrepareImage(const fs::path& game_folder) {
@@ -2859,7 +2859,7 @@ index e13b37f4..586920bc 100644
      const fs::path code = CodeFolder(game_folder, exe_folder);
      Log("game files (/app0): %s", game_folder.string().c_str());
      Log("game code: %s", code.string().c_str());
-@@ -779,13 +845,10 @@ void PrepareImage(const fs::path& game_folder) {
+@@ -786,13 +852,10 @@ void PrepareImage(const fs::path& game_folder) {
          auto m = ReadModule((code / relative).string(), error);
          if (!m) {
              Log("%s", error.c_str());
@@ -2877,7 +2877,7 @@ index e13b37f4..586920bc 100644
          }
          read.push_back(std::move(*m));
      }
-@@ -794,12 +857,17 @@ void PrepareImage(const fs::path& game_folder) {
+@@ -801,12 +864,17 @@ void PrepareImage(const fs::path& game_folder) {
          "game's libc)",
          g_image.modules.size(), (unsigned long long)g_image.base, (unsigned long long)g_image.end,
          g_image.relocations_applied, g_image.imports.size(), g_image.bound_to_libc);
@@ -2898,7 +2898,7 @@ index e13b37f4..586920bc 100644
      }
      std::memcpy(memory, g_image.memory.data(), g_image.memory.size());
      GrowGpuHeap();
-@@ -867,7 +935,7 @@ void InstallOnlineReplacements() {
+@@ -875,7 +943,7 @@ void InstallOnlineReplacements() {
              return;
          }
          const size_t installed = Rb4::Hooks::InstallOnline(p.base, p.module.path, {stubs, kStubsSize});
@@ -2907,7 +2907,7 @@ index e13b37f4..586920bc 100644
          Log("replacements for online play: %zu", installed);
      }
  }
-@@ -876,9 +944,14 @@ void RunGame(Core::Loader::SymbolsResolver& hle, const std::vector<std::string>&
+@@ -884,9 +952,14 @@ void RunGame(Core::Loader::SymbolsResolver& hle, const std::vector<std::string>&
      g_args = args;
      if (!g_prepared) {
          Log("the game's code was not prepared");
@@ -2923,7 +2923,7 @@ index e13b37f4..586920bc 100644
  
      // shadPS4's memory manager learns about the game's code (as for RB4Game.dll), then its
      // flexible memory size from the game's process parameters (as its linker does).
-@@ -990,27 +1063,23 @@ void RunGame(Core::Loader::SymbolsResolver& hle, const std::vector<std::string>&
+@@ -998,27 +1071,23 @@ void RunGame(Core::Loader::SymbolsResolver& hle, const std::vector<std::string>&
          for (const Segment& s : p.module.segments) {
              if (s.type != 1) continue;  // RELRO stays writable
              const bool x = s.flags & 1, w = s.flags & 2;
@@ -2957,7 +2957,7 @@ index e13b37f4..586920bc 100644
  }
  
  } // namespace
-@@ -1037,10 +1106,8 @@ void ForgetAutoplay() {
+@@ -1045,10 +1114,8 @@ void ForgetAutoplay() {
  namespace Rb4Native {
  
  void InstallHooks() {
@@ -3043,10 +3043,10 @@ index 11c8fb1d..ef0928ab 100644
              if (!letters) Do(library, kLettersOrSongs);
              g_letters_up = letters;
 diff --git a/src/rb4native/host/song_sources.cpp b/src/rb4native/host/song_sources.cpp
-index 083c859d..0ce944cb 100644
+index b0cd1d54..738273d7 100644
 --- a/src/rb4native/host/song_sources.cpp
 +++ b/src/rb4native/host/song_sources.cpp
-@@ -41,13 +41,15 @@
+@@ -41,14 +41,16 @@
  #include <string_view>
  #include <vector>
  
@@ -3054,6 +3054,7 @@ index 083c859d..0ce944cb 100644
 -
  #include "log.h"
 +#include "platform.h"
+ #include "rb4native/host/keys_chart.h"
  #include "rb4/hooks.h"
  #include "rb4/launcher_mode.h"
  #include "recent_songs.h"
@@ -3064,7 +3065,7 @@ index 083c859d..0ce944cb 100644
  
  namespace rb4 {
  
-@@ -294,9 +296,7 @@ std::string NameOfCode(const std::string& code) {
+@@ -295,9 +297,7 @@ std::string NameOfCode(const std::string& code) {
  }
  
  void LoadNames() {
@@ -3075,7 +3076,7 @@ index 083c859d..0ce944cb 100644
      std::ifstream in(file);
      std::string line;
      while (std::getline(in, line)) {
-@@ -341,9 +341,7 @@ std::string SfoTitle(const std::filesystem::path& sfo) {
+@@ -342,9 +342,7 @@ std::string SfoTitle(const std::filesystem::path& sfo) {
  // launcher puts them, and those of the launcher's songs folder, read where they are (rb4_addons.txt).
  std::vector<std::filesystem::path> AddonFolders() {
      namespace fs = std::filesystem;
@@ -3086,7 +3087,7 @@ index 083c859d..0ce944cb 100644
      std::vector<fs::path> folders;
      std::error_code ec;
      for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-@@ -438,10 +436,21 @@ u8* AllocateNear(size_t size, uintptr_t near_address) {
+@@ -439,10 +437,21 @@ u8* AllocateNear(size_t size, uintptr_t near_address) {
          block = nullptr;
          for (uintptr_t hint = (near_address & ~uintptr_t(0xFFFF)) + 0x4000000;
               !block && hint < near_address + 0x70000000; hint += 0x100000) {
@@ -3111,7 +3112,7 @@ index 083c859d..0ce944cb 100644
          if (!block) return nullptr;
          used = 0;
      }
-@@ -694,7 +703,7 @@ void PatchSongSources() {
+@@ -696,7 +705,7 @@ void PatchSongSources() {
      // SongSourceToken; call rax; mov rdi, rax; jmp [rip] to ca6bd6.
      {
          auto* stub = static_cast<unsigned char*>(
@@ -3120,7 +3121,7 @@ index 083c859d..0ce944cb 100644
          if (!stub) {
              Log("song sources: no memory for the header's stub; headers stay as they are");
          } else {
-@@ -706,7 +715,7 @@ void PatchSongSources() {
+@@ -708,7 +717,7 @@ void PatchSongSources() {
              const unsigned char b[] = {0xFF, 0xD0, 0x48, 0x89, 0xC7, 0xFF, 0x25, 0, 0, 0, 0};
              std::memcpy(stub + n, b, sizeof(b)), n += sizeof(b);
              std::memcpy(stub + n, &back, 8), n += 8;

@@ -976,6 +976,10 @@ Options OptionsFromConfig(const Config& c, unsigned primary_dpi) {
     o.player_controllers[size_t(i)] = GetEscapedString(c, "player" + std::to_string(i + 1) + "_controller");
   }
 #ifdef GAME_PS4_TITLE_ID
+  for (int p = 1; p < 4; ++p) {
+    o.player_profiles[size_t(p)] = GetEscapedString(c, "launcher_player" + std::to_string(p + 1) + "_profile");
+  }
+  o.first_saves_profile = GetEscapedString(c, "launcher_first_saves_profile");
   o.midi_player = std::clamp(GetInt(c, "midi_drums_player", 0), 0, 4);
   o.midi_device = GetEscapedString(c, "midi_drums_device");
   o.midi_min_velocity = std::clamp(GetInt(c, "midi_drums_min_velocity", 10), 1, 127);
@@ -1774,6 +1778,22 @@ bool SaveOptions(const Settings& s) {
   if (!s.profile_name.empty()) {
     f << "rb4_profile_name = \"" << Escaped(s.profile_name) << "\"\n";
   }
+  // Players 2 to 4's profiles and their names, and where each player's saves and trophies are (user\home\<this>).
+  for (int p = 0; p < 4; ++p) {
+    const std::string player = "player" + std::to_string(p + 1);
+    if (p) {
+      f << "launcher_" << player << "_profile = \"" << Escaped(o.player_profiles[size_t(p)]) << "\"\n";
+      f << "rb4_" << player << "_name = \"" << Escaped(s.player_names[size_t(p)]) << "\"\n";
+    }
+    f << "rb4_" << player << "_home = \"" << Escaped(s.player_homes[size_t(p)]) << "\"\n";
+  }
+  // The profiles but player 1's, for the game's Change profile (the port's guest_players.cpp).
+  for (size_t i = 0; i < s.spare_profiles.size(); ++i) {
+    const std::string spare = "rb4_spare" + std::to_string(i + 1);
+    f << spare << "_name = \"" << Escaped(s.spare_profiles[i].first) << "\"\n";
+    f << spare << "_home = \"" << Escaped(s.spare_profiles[i].second) << "\"\n";
+  }
+  f << "launcher_first_saves_profile = \"" << Escaped(o.first_saves_profile) << "\"\n";
 #endif
   SaveModuleOptions(f);
   // The sound in exclusive mode (WASAPI), past Windows' audio engine; the shared output when the device refuses.

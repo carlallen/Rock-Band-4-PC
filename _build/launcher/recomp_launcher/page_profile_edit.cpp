@@ -212,6 +212,7 @@ void App::ProfileEditPage(const ImRect& window) {
   // The footer's Save does it too.
   if (save_pressed || (HintClicked(HintKey::kA) && !name.empty())) {
     if (creating) {
+      [[maybe_unused]] const std::string before = store_.current;
       profiles::Profile* created = profiles::Create(store_, name, avatar_key == profiles::kPhoto ? std::string(profiles::kAvatars[0].key) : avatar_key,
                                                     edit_color_, RECOMP_LAUNCHER_VERSION_STR);
       if (!created) {
@@ -226,9 +227,16 @@ void App::ProfileEditPage(const ImRect& window) {
         }
         profiles::SaveProfile(store_, *created);
         profiles_selected_ = created->id;
+#ifdef GAME_PS4_TITLE_ID
+        // Another player's, as likely as not: player 1 stays who it was, until Switch.
+        if (store_.Find(before)) {
+          store_.current = before;
+          profiles::Save(store_, RECOMP_LAUNCHER_VERSION_STR);
+        }
+#endif
         RegisterThisGame();
         CheckMigration();
-        // The new profile is the current one: the pages are its.
+        // The pages are the current profile's.
         LoadAchievements();
         LoadProfileGames();
         Navigate(Page::kProfiles, false);
@@ -284,6 +292,7 @@ void App::ProfileEditPage(const ImRect& window) {
         ForgetAvatar(id);
         if (profiles::Delete(store_, id, RECOMP_LAUNCHER_VERSION_STR)) {
           edit_delete_armed_ = false;
+          ForgetPlayerProfile(id);
           LoadAchievements();
           LoadProfileGames();
           Navigate(Page::kProfiles, false);

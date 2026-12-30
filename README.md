@@ -81,6 +81,8 @@ Up to **four players**, each with their own controller and instrument. Set them 
 
 - **Auto strum:** pressing a fret plays the note by itself.
 - **Casual guitar timing** (Settings → General): notes are judged as in Clone Hero, for guitar and bass, also online.
+- **Keys:** songs with a Rock Band 3 keys chart have KEYS in the part picker, played on a guitar (offline). Convert the
+  song's rb3con with this version to get it.
 - **Guitar effects switch** (Settings → General): one effect, or none, for guitars that change the effect when tilted, such
   as the Guitar Hero X-plorer. Tilting for Overdrive still works.
 
@@ -94,6 +96,8 @@ Up to **four players**, each with their own controller and instrument. Set them 
 - Each pad can have its own lightest hit, and hits that one pad sets off on another can be ignored.
 - **Expert+:** converted Clone Hero songs with notes for a second kick pedal get an Expert+ row under Expert.
   Their original drum chart is kept with the converted song, so it still works in a copied add-on.
+- **Five-lane drums** (Guitar Hero charts for Clone Hero) are converted to Pro Drums: yellow and orange are cymbals, blue
+  and green are toms.
 
 **Sound**
 
@@ -125,7 +129,7 @@ They are in the main menu too: Settings > **RB4PC Settings**.
 - **Skip Song Outro** (Gameplay > More Options): back to the Music Library at once after a song, without the closing shot.
   Off by default. Online the shot always plays.
 
-Songs played below 100% speed, with autoplay, in Drunk Mode, or on bass with Two Guitars don't save a score.
+Songs played below 100% speed, with autoplay, in Drunk Mode, on bass with Two Guitars, or on KEYS don't save a score.
 
 ## Online
 
@@ -156,6 +160,9 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
   changed songs are added when the launcher starts, and deleted ones are removed. A big library takes a while the first time.
 - **Convert customs:** Clone Hero songs, and Rock Band 3 and Rock Band 2 packages (`rb3con`, `rb2con`), become Rock Band 4
   songs, with character moods, camera cuts and lip-sync.
+  Older Xbox 360 DLC that would not convert is rebuilt with Onyx first.
+- **Your songs folder:** on the DLC tab, a tick box installs everything into the folder you chose (packages, Clone Hero
+  songs, converted songs) instead of the game's `addcont`. **Remove folder** takes it out of the launcher; its files stay.
 - **Song sources:** the song list shows where each song comes from, such as Rock Band DLC by game, Rock Band Network,
   Guitar Hero by game, Fortnite Festival, Clone Hero, or a source you choose.
 - **New songs:** sorted by song source, the song list starts with the songs you added last (up to 50), under "Newly
@@ -255,7 +262,10 @@ and `launcher_*.log` (the launcher).
 - [carlallen](https://github.com/carlallen):
   - hid Get More Songs ([#8](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/8)),
   - fixed the black screen with sound ([#9](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/9)),
-  - the Stage Kit lights and their guide ([#49](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/49)).
+  - the Stage Kit lights and their guide ([#49](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/49)),
+  - a profile for each player, changed in the game too ([#72](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/72)).
+- [gabrielofavero](https://github.com/gabrielofavero): the way to convert older Xbox 360 DLC, from their
+  [rock-band-tools](https://github.com/gabrielofavero/rock-band-tools).
 - [Phaedrus88](https://github.com/Phaedrus88):
   - no crash between some song previews ([#52](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/52))
   - text as large above 1080p as at it, and sharp ([#53](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/53))

@@ -141,6 +141,9 @@ class App {
   // Cancel on "Starting the game…" (its button, Escape): main.cpp ends the game that is starting.
   void CancelStart() { cancel_start_ = true; }
   bool StartCancelled() const { return cancel_start_; }
+  // The options file's side of the profiles, before it is written: the current one's name and, for a PlayStation 4 game,
+  // each player's profile: its name and its saves' folder (page_profile.cpp).
+  void FitPlayerProfiles();
   // While the game runs (main.cpp, at least once a minute): its playtime so far written to the profile.
   void GameTick();
 
@@ -364,6 +367,7 @@ class App {
   void KeyControlRows(std::vector<ControlRow>& rows);
 #ifdef GAME_PS4_TITLE_ID
   void PlayerRows(int player, std::vector<ControlRow>& rows);  // a PlayStation 4 game's player's instrument, auto strum
+  void ProfileRow(int player, std::vector<ControlRow>& rows);  // whose profile a player plays with
   void KeyboardPlayerRows(std::vector<ControlRow>& rows);       // the keyboard's player, then PlayerRows
   int KeyboardPlayer() const;                                   // 1-4
   bool PlaysDrumsInGame(int player) const;                     // rb4_player<N>_instrument is drums
@@ -1030,6 +1034,9 @@ class App {
   ImTextureID AvatarTexture(const profiles::Profile& profile);
   void ForgetAvatar(const std::string& id);
   void SwitchProfile(const std::string& id);
+  std::string ProfileHome(const std::string& id) const;  // a profile's folder in user\home\ ("1000" or its id)
+  int PlayerOf(const std::string& id) const;             // the player a profile is (1-4), 0 none
+  void ForgetPlayerProfile(const std::string& id);       // deleted: no player's, its saves to the Recycle Bin
   std::string UsedText(int64_t unix_time) const;    // "Usado ayer"
   std::string WhenText(int64_t unix_time) const;    // "hoy", "ayer", "3 de diciembre" ("... de 2025" in another year)
   std::string UnlockDate(uint64_t filetime) const;  // "12 de octubre de 2026"

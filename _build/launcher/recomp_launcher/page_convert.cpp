@@ -68,12 +68,13 @@ std::string FitPath(const Type& type, const std::string& text, float width) {
 }
 
 // Where the converted songs go. A PlayStation 4 game: its add-ons folder next to it (addcont\<title ID>), where they
-// are installed like any other add-on (the DLC page lists them, on, off or removed) with no folder to choose first.
+// are installed like any other add-on (the DLC page lists them, on, off or removed) with no folder to choose first; or the
+// player's own folder (InstallFolder).
 // Otherwise <DLC folder>\RB3-Blitz Conversions, empty while no DLC folder is chosen.
 std::filesystem::path ConvertOutput(const std::filesystem::path& exe_dir, const std::optional<DlcLibrary>& library) {
 #ifdef GAME_PS4_TITLE_ID
   (void)library;
-  return DlcFolder(exe_dir);
+  return InstallFolder(exe_dir);
 #else
   (void)exe_dir;
   return library && !library->folder.empty() ? ConversionsFolder(library->folder) : std::filesystem::path();
@@ -237,6 +238,11 @@ void App::StartCloneHeroScan() {
   clone_hero_folder_ = CloneHeroFolder(exe_dir_);
   clone_hero_left_ = 0;
   if (clone_hero_folder_.empty()) return;
+  // The songs made are on a drive that is not there: nothing is made or removed until it is.
+  if (bool ready = true; InstallFolder(exe_dir_, &ready), !ready) {
+    clone_hero_note_ = t_.dlc_library_unavailable;
+    return;
+  }
   clone_hero_note_ = t_.clone_hero_reading;
   clone_hero_scan_ = std::async(std::launch::async, [dir = exe_dir_, others = clone_hero_remove_others_] { return ScanCloneHero(dir, others); });
   clone_hero_remove_others_ = false;
@@ -285,7 +291,10 @@ void App::PollCloneHero() {
     char text[256];
     std::snprintf(text, sizeof(text), t_.clone_hero_ready, clone_hero_known_);
     clone_hero_note_ = scan.available ? text : t_.clone_hero_missing;
-    if (scan.removed) ListDlc();
+    if (scan.removed) {
+      ListDlc();
+      ReadDlcLibrary();
+    }
     if (!scan.to_make.empty()) {
       const std::filesystem::path forgetool = OnyxProgram(exe_dir_);
       if (forgetool.empty()) {
@@ -294,7 +303,7 @@ void App::PollCloneHero() {
         // Their source, for ForgeTool's game_origin and the game's song list.
         SaveSourceName(exe_dir_, "clone_hero", "Clone Hero");
         clone_hero_conversion_.SetOrigin("clone_hero");
-        if (clone_hero_conversion_.Start(forgetool, CloneHeroData(exe_dir_) / "work", DlcFolder(exe_dir_),
+        if (clone_hero_conversion_.Start(forgetool, CloneHeroData(exe_dir_) / "work", InstallFolder(exe_dir_),
                                          std::move(scan.to_make))) {
           clone_hero_seen_ = Conversion::State::kRunning;
           clone_hero_saved_.clear();
@@ -339,6 +348,7 @@ void App::PollCloneHero() {
     }
     clone_hero_conversion_.Reset();
     ListDlc();
+    if (InstallsToLibrary(exe_dir_)) ReadDlcLibrary();  // the game's list of that folder
     if (clone_hero_rescan_) {
       clone_hero_rescan_ = false;
       clone_hero_seen_ = Conversion::State::kIdle;
@@ -355,6 +365,11 @@ void App::StartConversion() {
   const std::filesystem::path output = ConvertOutput(exe_dir_, dlc_library_);
   if (onyx.empty() || output.empty()) return;
 #ifdef GAME_PS4_TITLE_ID
+  if (bool ready = true; InstallFolder(exe_dir_, &ready), !ready) {
+    convert_notice_ = t_.dlc_library_unavailable;
+    convert_notice_error_ = true;
+    return;
+  }
   // The source typed for these songs: its code for ForgeTool, its name for the game (rb4_sources.txt).
   std::string name = convert_source_;
   while (!name.empty() && name.back() == ' ') name.pop_back();
@@ -642,6 +657,7 @@ void App::ConvertPage(const ImRect& rect) {
             break;
           case Conversion::SongState::kDone:
             line = Format(t_.convert_done, song->output);
+            if (song->rebuilt) line += std::string(" \xC2\xB7 ") + t_.convert_rebuilt;
             color = col::kSuccess;
             break;
           case Conversion::SongState::kFailed:
@@ -1000,7 +1016,11 @@ void App::ConvertBoard(const ImRect& window) {
           case Conversion::SongState::kWaiting: line = t_.convert_waiting; break;
           case Conversion::SongState::kImporting: line = t_.convert_importing; color = col::kAccent; break;
           case Conversion::SongState::kBuilding: line = t_.convert_building; color = col::kAccent; break;
-          case Conversion::SongState::kDone: line = Format(t_.convert_done, song->output); color = ink::kGreen; break;
+          case Conversion::SongState::kDone:
+            line = Format(t_.convert_done, song->output);
+            if (song->rebuilt) line += std::string(" \xC2\xB7 ") + t_.convert_rebuilt;
+            color = ink::kGreen;
+            break;
           case Conversion::SongState::kFailed: line = Format(t_.convert_failed, song->error); color = ink::kRed; break;
           case Conversion::SongState::kSkipped: line = t_.convert_skipped; break;
         }

@@ -302,6 +302,11 @@ struct Options {
   // Each player's controller (the Controls tab's P1-P4): its serial number or GUID (App::PadKey), "" for the next one
   // connected. RB4Native.exe's pad library reads player1_controller to player4_controller.
   std::array<std::string, 4> player_controllers;
+  // A PlayStation 4 game: the profiles of players 2 to 4 (a profile's id, "" for none; [0] is not used, player 1 is the
+  // current profile), and the one whose saves are in user\home\1000, where every profile's were before each had its own
+  // ("-": deleted with them). App::FitPlayerProfiles.
+  std::array<std::string, 4> player_profiles;
+  std::string first_saves_profile;
   // A MIDI drum kit (a PlayStation 4 game's Controls tab, page_midi.cpp): the player it plays drums for (1-4, 0 none),
   // its MIDI input's name ("" for every one), the lightest hit that counts (1-127), and the notes given to a pad
   // ("38=Snare,49=Crash"; the others keep the usual kits' notes). RB4.exe reads them (src/input/midi_drums.cpp).
@@ -537,6 +542,11 @@ struct Settings {
   // with the game's recomplauncher.json (gxnova_mode.h). The game's base settings (game::kConfigFile) beside it.
   std::filesystem::path options_path;
   std::string profile_name;  // the current profile's name, UTF-8 (a PlayStation 4 game: its user name)
+  // A PlayStation 4 game's players: their profiles' names, and their saves' folders in user\home\ ("" without one).
+  std::array<std::string, 4> player_names;
+  std::array<std::string, 4> player_homes;
+  // The profiles but player 1's, which players 2 to 4 can take in the game: each one's name and saves' folder.
+  std::vector<std::pair<std::string, std::string>> spare_profiles;
   // The program's folder (the game's files, gxnova.dll, the release's files).
   std::filesystem::path exe_dir;
 

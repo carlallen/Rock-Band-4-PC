@@ -3,12 +3,14 @@
 #include "expert_plus_charts.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <regex>
 #include <set>
 #include <string>
 #include <utility>
@@ -73,10 +75,11 @@ struct Reader {
   }
 };
 
-// A note 95 in PART DRUMS.
-bool MidiHasSecondKicks(const Bytes& file) {
+// Calls `note` with the place in the file of each drum note's number, where it starts (its velocity not 0) and ends.
+template <class Note>
+void EachDrumNote(const Bytes& file, Note&& note_at) {
   Reader r{file.data(), file.size()};
-  if (r.Big(4) != 0x4D546864) return false;
+  if (r.Big(4) != 0x4D546864) return;
   r.Take(r.Big(4));
   while (!r.bad && r.size - r.at >= 8) {
     const uint32_t kind = r.Big(4);
@@ -85,7 +88,7 @@ bool MidiHasSecondKicks(const Bytes& file) {
     Reader t{r.Take(length), length};
     if (kind != 0x4D54726B) continue;
     std::string name;
-    bool found = false;
+    std::vector<std::pair<size_t, bool>> notes;
     uint8_t running = 0;
     while (!t.bad && t.at < t.size) {
       t.VarLen();
@@ -107,13 +110,33 @@ bool MidiHasSecondKicks(const Bytes& file) {
       } else {
         running = status;
         const uint8_t* note = t.Take(status >> 4 == 0xC || status >> 4 == 0xD ? 1 : 2);
-        found |= note && status >> 4 == 9 && note[0] == 95 && note[1];
+        if (note && (status >> 4 == 9 || status >> 4 == 8)) {
+          notes.emplace_back(size_t(note - file.data()), status >> 4 == 9 && note[1]);
+        }
       }
     }
     while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) name.pop_back();
-    if (found && (name == "PART DRUMS" || name == "PART DRUM")) return true;
+    if (name != "PART DRUMS" && name != "PART DRUM" && name != "PART DRUMS_2X") continue;
+    for (const auto& [at, start] : notes) note_at(at, start);
   }
-  return false;
+}
+
+// A note 95 in PART DRUMS.
+bool MidiHasSecondKicks(const Bytes& file) {
+  bool found = false;
+  EachDrumNote(file, [&](size_t at, bool start) { found |= start && file[at] == 95; });
+  return found;
+}
+
+// Easy to Expert: whether its drums have notes in a fifth lane (after the kick and four).
+using Difficulties = std::array<bool, 4>;
+Difficulties MidiFifthLane(const Bytes& file) {
+  Difficulties has{};
+  EachDrumNote(file, [&](size_t at, bool start) {
+    const int note = file[at] - 60;
+    if (start && note >= 0 && note < 48 && note % 12 == 5) has[size_t(note / 12)] = true;
+  });
+  return has;
 }
 
 // "<tick> = N 32 <length>" in [ExpertDrums].
@@ -135,11 +158,28 @@ bool ChartHasSecondKicks(const Bytes& file) {
   return false;
 }
 
+// "<tick> = N 5 <length>" in [EasyDrums] to [ExpertDrums].
+Difficulties ChartFifthLane(const Bytes& file) {
+  Difficulties has{};
+  const std::string text(file.begin(), file.end());
+  size_t difficulty = 0;
+  for (const char* name : {"[EasyDrums]", "[MediumDrums]", "[HardDrums]", "[ExpertDrums]"}) {
+    static const std::regex kNote(R"(=\s*N\s+5\s)");
+    const size_t section = text.find(name);
+    if (section != std::string::npos) {
+      const auto from = text.begin() + ptrdiff_t(section);
+      has[difficulty] = std::regex_search(from, std::find(from, text.end(), '}'), kNote);
+    }
+    ++difficulty;
+  }
+  return has;
+}
+
 using Chart = std::pair<std::string, Bytes>;  // notes.mid or notes.chart
 
 // A .sng file's charts (its sound left unread): after the 26 bytes of its head, 16 of them its mask, its metadata, its
 // files' index and their data, each part's length before it.
-std::vector<Chart> SngCharts(const fs::path& path) {
+std::vector<Chart> SngCharts(const fs::path& path, std::string* ini = nullptr) {
   std::vector<Chart> out;
   std::ifstream file(path, std::ios::binary);
   const auto read = [&](uint64_t n) {
@@ -156,7 +196,23 @@ std::vector<Chart> SngCharts(const fs::path& path) {
   if (head.size() != 26 || std::memcmp(head.data(), "SNGPKG", 6) != 0) return out;
   const Bytes metadata = read(8);
   if (metadata.empty() || number(metadata.data()) > kMaxChart) return out;
-  file.seekg(std::streamoff(number(metadata.data())), std::ios::cur);
+  // Its song.ini: how many, then each name and value, each one's length before it.
+  if (ini) {
+    const Bytes data = read(number(metadata.data()));
+    Reader m{data.data(), data.size()};
+    const auto text = [&m] {
+      uint32_t length = 0;
+      for (int i = 0; i < 4; ++i) length |= uint32_t(m.Byte()) << (8 * i);
+      const uint8_t* p = m.Take(length);
+      return p ? std::string(reinterpret_cast<const char*>(p), length) : std::string();
+    };
+    for (uint64_t left = number(m.Take(8)); left && !m.bad; --left) {
+      const std::string name = text();
+      *ini += name + " = " + text() + "\n";
+    }
+  } else {
+    file.seekg(std::streamoff(number(metadata.data())), std::ios::cur);
+  }
   const Bytes length = read(8);
   const Bytes index = length.empty() ? Bytes() : read(number(length.data()));
   Reader r{index.data(), index.size()};
@@ -206,7 +262,7 @@ void KeepAll(const fs::path& exe_dir, const std::atomic<bool>& stop) {
   if (made.empty()) return;
   // Where the add-ons are: in the game's folders, or one folder down (their source's).
   std::map<std::string, fs::path> addons;
-  for (const fs::path& top : {DlcFolder(exe_dir), DisabledDlcFolder(exe_dir)}) {
+  for (const fs::path& top : AddOnFolders(exe_dir)) {
     for (fs::directory_iterator it(top, ec), end; !ec && it != end && !stop; it.increment(ec)) {
       std::error_code inner;
       if (!it->is_directory(inner)) continue;
@@ -238,6 +294,48 @@ void KeepAll(const fs::path& exe_dir, const std::atomic<bool>& stop) {
 }
 
 }  // namespace
+
+size_t FixFiveLaneDrums(const fs::path& song, const fs::path& project_midi) {
+  std::error_code ec;
+  std::string ini;
+  const bool folder = fs::is_directory(song, ec);
+  std::vector<Chart> charts = folder ? ChartsOf(song) : SngCharts(song, &ini);
+  if (folder) {
+    std::ifstream file(song / "song.ini", std::ios::binary);
+    ini.assign(std::istreambuf_iterator<char>(file), {});
+  }
+  // Onyx reads notes.mid before notes.chart; without a song.ini, only the latter.
+  std::sort(charts.begin(), charts.end(), [](const Chart& a, const Chart& b) { return a.first > b.first; });
+  if (ini.empty()) std::erase_if(charts, [](const Chart& chart) { return chart.first != "notes.chart"; });
+  if (charts.empty()) return 0;
+  static const std::regex kTag(R"((^|\n)\s*five_lane_drums\s*=\s*(true|1)\b)", std::regex::icase);
+  const bool tag = std::regex_search(ini, kTag);
+  const bool midi = charts.front().first == "notes.mid";
+  const Difficulties fifth = midi ? MidiFifthLane(charts.front().second) : ChartFifthLane(charts.front().second);
+  if (std::none_of(fifth.begin(), fifth.end(), [](bool has) { return has; })) return 0;  // four lanes, or read as they are
+  // From a MIDI file Onyx turns every difficulty round for the tag alone. From a .chart it turns those with a fifth lane
+  // round by itself, and all of them once more for the tag.
+  Difficulties wrong;
+  for (size_t i = 0; i < wrong.size(); ++i) wrong[i] = midi ? !tag : tag == fifth[i];
+  Bytes data;
+  {
+    std::ifstream file(project_midi, std::ios::binary);
+    data.assign(std::istreambuf_iterator<char>(file), {});
+  }
+  size_t fixed = 0;
+  std::vector<size_t> places;
+  EachDrumNote(data, [&](size_t at, bool start) {
+    const int note = data[at] - 60;
+    if (note < 0 || note >= 48 || note % 12 < 4 || note % 12 > 5 || !wrong[size_t(note / 12)]) return;
+    places.push_back(at);
+    fixed += start;
+  });
+  if (!fixed) return 0;
+  for (const size_t at : places) data[at] = uint8_t(data[at] % 12 == 4 ? data[at] + 1 : data[at] - 1);
+  std::ofstream file(project_midi, std::ios::binary | std::ios::trunc);
+  file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+  return file.flush() ? fixed : 0;
+}
 
 bool KeepExpertPlusChart(const fs::path& song, const fs::path& addon, bool* read) {
   const std::vector<Chart> charts = ChartsOf(song);

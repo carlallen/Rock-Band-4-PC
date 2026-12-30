@@ -383,12 +383,14 @@ void App::LoadAchievements() {
   uint32_t language = language_;
   bool ask_icon = !game_icon_asked_ && game_icon_ == ImTextureID_Invalid;
   game_icon_asked_ = true;
-  achievements_loading_ = std::async(std::launch::async, [exe_dir, language, ask_icon] {
+  FitPlayerProfiles();
+  const std::string home = ProfileHome(store_.current);
+  achievements_loading_ = std::async(std::launch::async, [exe_dir, language, ask_icon, home] {
     AchievementsRead read;
-    read.list = launcher::LoadAchievements(exe_dir, language);
+    read.list = launcher::LoadAchievements(exe_dir, language, home);
     read.icon = FindGameIcon(exe_dir);
     if ((!read.list || (!read.icon && ask_icon)) && WriteAchievementList(exe_dir)) {
-      read.list = launcher::LoadAchievements(exe_dir, language);
+      read.list = launcher::LoadAchievements(exe_dir, language, home);
       read.icon = FindGameIcon(exe_dir);
     }
     return read;
@@ -422,7 +424,7 @@ void App::PollAchievements() {
     // window 1.7 s after the data move, the launcher's first frame left on screen at its first size).
 #ifdef GAME_PS4_TITLE_ID
     // A PlayStation 4 game's trophies: the list and the unlocks just earned, then the profile's pages again.
-    if (store_.Current() && ExportTrophies(exe_dir_, store_)) {
+    if (store_.Current() && ExportTrophies(exe_dir_, store_, ProfileHome(store_.current))) {
       LoadProfileGames();
     }
 #else
@@ -581,7 +583,7 @@ void App::Changed() {
 #ifdef GAME_PS4_TITLE_ID
   FitKeyboardInstrument(settings_.o);
 #endif
-  settings_.profile_name = CurrentProfileName();
+  FitPlayerProfiles();
   if (!SaveOptions(settings_) && !reported) {
     reported = true;
     char text[512];

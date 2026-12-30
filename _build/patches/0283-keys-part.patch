@@ -1,0 +1,427 @@
+From f9018272cbbbc0c2df68dfdd88e3c71856bb0c7b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 21:00:05 -0500
+Subject: [PATCH] rb4native: KEYS in the part picker: Rock Band 3's keys on the
+ bass's or the guitar's track; Expert+ for songs in the player's own folder
+
+---
+ CMakeLists.txt                          |  2 +
+ src/rb4native/host/expert_plus.cpp      |  5 ++
+ src/rb4native/host/expert_plus_menu.cpp | 77 +++++++++++++++++++--
+ src/rb4native/host/keys_chart.cpp       | 92 +++++++++++++++++++++++++
+ src/rb4native/host/keys_chart.h         | 39 +++++++++++
+ src/rb4native/host/lib_files.cpp        |  7 +-
+ src/rb4native/host/runtime.cpp          | 10 ++-
+ src/rb4native/host/song_sources.cpp     |  2 +
+ 8 files changed, 225 insertions(+), 9 deletions(-)
+ create mode 100644 src/rb4native/host/keys_chart.cpp
+ create mode 100644 src/rb4native/host/keys_chart.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 82788cd9..f7d8554d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1217,6 +1217,8 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/expert_plus.cpp
+     src/rb4native/host/expert_plus.h
+     src/rb4native/host/expert_plus_menu.cpp
++    src/rb4native/host/keys_chart.cpp
++    src/rb4native/host/keys_chart.h
+     src/rb4native/host/instrument_volumes.cpp
+     src/rb4native/host/instrument_volumes.h
+     src/rb4native/host/recent_songs.cpp
+diff --git a/src/rb4native/host/expert_plus.cpp b/src/rb4native/host/expert_plus.cpp
+index fb04a3d5..9490995c 100644
+--- a/src/rb4native/host/expert_plus.cpp
++++ b/src/rb4native/host/expert_plus.cpp
+@@ -15,6 +15,7 @@
+ #include <stdexcept>
+ #include <string_view>
+ 
++#include "rb4native/host/keys_chart.h"
+ #include "rb4native/host/log.h"
+ 
+ namespace fs = std::filesystem;
+@@ -540,6 +541,10 @@ fs::path ChartOf(const std::string& song) {
+     for (const fs::path& source : sources) {
+         if (const fs::path chart = look(source, nullptr); !chart.empty()) return g_charts[song] = chart;
+     }
++    // One in the player's own songs folder.
++    if (const fs::path addon = AddonOfSong(song); !addon.empty() && fs::is_regular_file(addon / inside, found)) {
++        return g_charts[song] = addon / inside;
++    }
+     return {};
+ }
+ 
+diff --git a/src/rb4native/host/expert_plus_menu.cpp b/src/rb4native/host/expert_plus_menu.cpp
+index 4ed0e53a..98bfdf5f 100644
+--- a/src/rb4native/host/expert_plus_menu.cpp
++++ b/src/rb4native/host/expert_plus_menu.cpp
+@@ -3,16 +3,21 @@
+ 
+ // Expert+ in the difficulty list: a row of its own under Expert, for a drummer and a song that has it.
+ // The game's script knows only its own rows: Expert+ is Expert to it, and noted here.
++// KEYS in the part picker the same way, a row of its own under Guitar and Bass when every song to be played has them: to
++// the script it is Bass, or Guitar when another player has the bass.
+ 
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstring>
++#include <map>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "core/emulator_settings.h"
+ #include "rb4/hooks.h"
+ #include "rb4native/host/expert_plus.h"
++#include "rb4native/host/keys_chart.h"
+ #include "rb4native/host/log.h"
+ #include "rb4native/host/options.h"
+ #include "rb4native/host/sysv.h"
+@@ -21,6 +26,7 @@ namespace rb4 {
+ 
+ u8* GameNearMemory(size_t size, uintptr_t near_address); // song_sources.cpp
+ bool InSong();                                           // quit_prompt.cpp
++bool InOnlineSession();                                  // runtime.cpp
+ 
+ namespace {
+ 
+@@ -102,6 +108,65 @@ SYSV void DifficultyList(u8* self, void* slot) {
+     g_list = list;
+ }
+ 
++// ---- KEYS ----
++
++constexpr const char* kKeys = "KEYS";
++constexpr s32 kGuitarTrack = 1, kBassTrack = 2;
++
++std::map<const u8*, const u8*> g_parts; // the part pickers' lists with KEYS in them, and whose each is
++const u8* g_keys_user = nullptr;        // who plays them
++
++void SetKeys(const u8* user, KeysPlace place) {
++    g_keys_user = place == KeysPlace::None ? nullptr : user;
++    ChooseKeys(place);
++}
++
++// Where this player's keys go: the bass's track, or the guitar's when the other player at a guitar has the bass or the
++// song has no bass. None when the songs' keys cannot be played there.
++KeysPlace PlaceForKeys(const u8* user) {
++    const bool first = At<SYSV s32 (*)(const u8*)>(0xA3F490)(user) == 0; // which of the band's two guitar places
++    const u8* other = At<SYSV const u8* (*)(void*, u64)>(0xA40C50)(*At<void**>(0x1AEF5D8), first ? 3 : 0);
++    s32 taken = 0;
++    if (other && other != user) std::memcpy(&taken, other + 0x24, 4);
++    const auto songs = ChosenSongs();
++    if (songs.empty()) return KeysPlace::None;
++    for (const auto& [place, track] : {std::pair(KeysPlace::Bass, kBassTrack), std::pair(KeysPlace::Guitar, kGuitarTrack)}) {
++        if (taken != track && std::ranges::all_of(songs, [place](const std::string& s) { return HasKeys(s, place); })) {
++            return place;
++        }
++    }
++    return KeysPlace::None;
++}
++
++// The part picker's rows: Guitar and Bass for a guitar (the controller's type, +0x80).
++SYSV void (*g_part_list)(u8* list, void* slot) = nullptr;
++SYSV void PartList(u8* list, void* slot) {
++    g_part_list(list, slot);
++    g_parts.erase(list);
++    const u8* user = At<SYSV const u8* (*)(void*)>(0xC0A750)(slot);
++    if (user && user == g_keys_user) SetKeys(nullptr, KeysPlace::None); // until they are chosen again
++    constexpr s32 kGuitarController = 1;
++    s32 controller;
++    std::memcpy(&controller, list + 0x80, 4);
++    if (!user || controller != kGuitarController || g_keys_user || InOnlineSession() || InSong()) return;
++    if (At<SYSV u64 (*)(void*)>(0x8C3BE0)(list) != 2 || PlaceForKeys(user) == KeysPlace::None) return;
++    At<SYSV void (*)(void*, const char*, s32 track, s64 row)>(0xC047B0)(list, Symbol(kKeys), kBassTrack, 2);
++    g_parts[list] = user;
++}
++
++// What the script gets for a row of that list.
++const char* PartToken(const char* token, const u8* user) {
++    constexpr const char *kGuitar = "overshell_guitar", *kBass = "overshell_bass";
++    if (std::strcmp(token, kKeys) != 0) {
++        if (g_keys_user == user) SetKeys(nullptr, KeysPlace::None);
++        return token;
++    }
++    const KeysPlace place = PlaceForKeys(user);
++    // Another player has just chosen them, or what is left has none: the bass as it is.
++    if (!g_keys_user || g_keys_user == user) SetKeys(user, place);
++    return Symbol(place == KeysPlace::Guitar ? kGuitar : kBass);
++}
++
+ struct ListItem {
+     struct List {
+         u8 unknown[0x78];
+@@ -114,8 +179,12 @@ static_assert(offsetof(ListItem::List, rows) == 0x78);
+ SYSV DataNode* (*g_data_in_column)(DataNode* out, ListItem* item, const char* column) = nullptr;
+ SYSV DataNode* DataInColumn(DataNode* out, ListItem* item, const char* column) {
+     g_data_in_column(out, item, column);
+-    if (!g_list || !item->list || item->list->rows != g_list) return out;
++    if (!item->list || !item->list->rows) return out;
+     if (out->type != kDataSymbol || !out->symbol || !column || std::strcmp(column, "token") != 0) return out;
++    if (const auto parts = g_parts.find(item->list->rows); parts != g_parts.end()) {
++        out->symbol = PartToken(out->symbol, parts->second);
++    }
++    if (item->list->rows != g_list) return out;
+     const bool plus = std::strcmp(out->symbol, kExpertPlus) == 0;
+     ChooseExpertPlus(plus);
+     if (plus) out->symbol = Symbol("overshell_expert");
+@@ -126,10 +195,9 @@ SYSV DataNode* DataInColumn(DataNode* out, ListItem* item, const char* column) {
+ 
+ // Called while the game's code is mapped and still writable (runtime.cpp, PrepareImage).
+ void InstallExpertPlus(u64 base) {
+-    if (Option("rb4_expert_plus") == "false") return;
+     g_base = base;
+     // Update 2.21's functions, or nothing is changed.
+-    for (const u64 address : {0xBFE420, 0x8B98A0, 0x256FD0, 0x9661A0, 0x8C39D0, 0x8C4470}) {
++    for (const u64 address : {0xBFE420, 0x8B98A0, 0x256FD0, 0x9661A0, 0x8C39D0, 0x8C4470, 0xC03CB0, 0xC047B0, 0xA40C50}) {
+         constexpr u8 kFrame[] = {0x55, 0x48, 0x89, 0xE5}; // push rbp; mov rbp, rsp
+         if (std::memcmp(At<u8*>(address), kFrame, sizeof(kFrame)) != 0) {
+             Log("expert+: %#llx is not what update 2.21 has there: left out", (unsigned long long)address);
+@@ -144,7 +212,8 @@ void InstallExpertPlus(u64 base) {
+     };
+     // The first does nothing without the second.
+     if (hook(0x8B98A0, &DataInColumn, &g_data_in_column)) {
+-        hook(0xBFE420, &DifficultyList, &g_difficulty_list);
++        if (Option("rb4_expert_plus") != "false") hook(0xBFE420, &DifficultyList, &g_difficulty_list);
++        hook(0xC03CB0, &PartList, &g_part_list);
+     }
+ }
+ 
+diff --git a/src/rb4native/host/keys_chart.cpp b/src/rb4native/host/keys_chart.cpp
+new file mode 100644
+index 00000000..a635a41f
+--- /dev/null
++++ b/src/rb4native/host/keys_chart.cpp
+@@ -0,0 +1,92 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "rb4native/host/keys_chart.h"
++
++#include <atomic>
++#include <cctype>
++#include <future>
++#include <map>
++
++#include "rb4native/host/log.h"
++
++namespace fs = std::filesystem;
++
++namespace rb4 {
++
++bool InOnlineSession(); // runtime.cpp
++
++namespace {
++
++using Songs = std::map<std::string, fs::path>; // their add-ons, by short name
++std::shared_future<Songs> g_songs;
++std::atomic<KeysPlace> g_place{KeysPlace::None};
++std::atomic<KeysPlace> g_read{KeysPlace::None}; // the last chart read
++
++const char* Folder(KeysPlace place) {
++    return place == KeysPlace::Guitar ? "guitar" : "bass";
++}
++
++Songs Find(const std::vector<fs::path>& addons) {
++    Songs songs;
++    size_t keys = 0;
++    for (const fs::path& addon : addons) {
++        std::error_code ec;
++        const bool has_keys = fs::is_directory(addon / "keys", ec);
++        if (!has_keys && !fs::is_directory(addon / "clone_hero", ec)) continue;
++        keys += has_keys;
++        for (fs::directory_iterator it(addon / "songs", ec), end; !ec && it != end; it.increment(ec)) {
++            const std::u8string name = it->path().filename().u8string();
++            std::string lower(name.begin(), name.end());
++            for (char& c : lower) c = char(std::tolower(static_cast<unsigned char>(c)));
++            songs.emplace(std::move(lower), addon);
++        }
++    }
++    Log("keys: %zu add-ons have songs with them", keys);
++    return songs;
++}
++
++} // namespace
++
++void FindKeysCharts(std::vector<fs::path> addons) {
++    g_songs = std::async(std::launch::async, Find, std::move(addons)).share();
++}
++
++fs::path AddonOfSong(const std::string& song) {
++    if (!g_songs.valid()) return {};
++    const Songs& songs = g_songs.get();
++    const auto it = songs.find(song);
++    return it == songs.end() ? fs::path{} : it->second;
++}
++
++bool HasKeys(const std::string& song, KeysPlace place) {
++    const fs::path addon = AddonOfSong(song);
++    std::error_code ec;
++    return !addon.empty() && fs::is_regular_file(addon / "keys" / Folder(place) / (song + ".rbmid_ps4"), ec);
++}
++
++void ChooseKeys(KeysPlace place) {
++    if (g_place.exchange(place) == place) return;
++    Log("keys: %s", place == KeysPlace::None ? "off" : place == KeysPlace::Guitar ? "on the guitar's track" : "on the bass's track");
++}
++
++fs::path KeysFile(const fs::path& host) {
++    if (host.extension() != ".rbmid_ps4") return host;
++    const KeysPlace place = g_place;
++    g_read = KeysPlace::None;
++    if (place == KeysPlace::None || InOnlineSession()) return host;
++    // <add-on>\songs\<song>\<song>.rbmid_ps4
++    const fs::path chart = host.parent_path().parent_path().parent_path() / "keys" / Folder(place) / host.filename();
++    std::error_code ec;
++    if (!fs::is_regular_file(chart, ec)) return host;
++    Log("keys: %s is played with its keys", chart.stem().string().c_str());
++    g_read = place;
++    return chart;
++}
++
++bool KeysOnTrack(s32 type) {
++    const KeysPlace place = g_read;
++    return place != KeysPlace::None && type == (place == KeysPlace::Guitar ? 1 : 2);
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/keys_chart.h b/src/rb4native/host/keys_chart.h
+new file mode 100644
+index 00000000..df1ad083
+--- /dev/null
++++ b/src/rb4native/host/keys_chart.h
+@@ -0,0 +1,39 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Rock Band 3's keys, played on the guitar's or the bass's track: the launcher makes a chart of the song for each when
++// it converts one that has them (<add-on>\keys\guitar and \keys\bass, <song>.rbmid_ps4). Chosen in the part picker
++// (expert_plus_menu.cpp), it is read in the place of the song's own.
++
++#pragma once
++
++#include <filesystem>
++#include <string>
++#include <vector>
++
++#include "common/types.h"
++
++namespace rb4 {
++
++enum class KeysPlace { None, Guitar, Bass };
++
++/// The add-ons' folders, looked through on a thread of their own for songs with keys and for converted Clone Hero songs.
++void FindKeysCharts(std::vector<std::filesystem::path> addons);
++
++/// The add-on of such a song, by its short name; empty for any other.
++std::filesystem::path AddonOfSong(const std::string& song);
++
++/// Whether the song's keys can be played in that place.
++bool HasKeys(const std::string& song, KeysPlace place);
++
++/// Where a player chose to play them, for the songs to come.
++void ChooseKeys(KeysPlace place);
++
++/// The file to read for `host`: the chart with the keys when they are chosen and the song has them, else `host`.
++std::filesystem::path KeysFile(const std::filesystem::path& host);
++
++/// Whether the last chart read has the keys on that track (1 the guitar's, 2 the bass's): it is not the part's own, so it
++/// has no score.
++bool KeysOnTrack(s32 type);
++
++} // namespace rb4
+diff --git a/src/rb4native/host/lib_files.cpp b/src/rb4native/host/lib_files.cpp
+index cffc191f..0b8b7768 100644
+--- a/src/rb4native/host/lib_files.cpp
++++ b/src/rb4native/host/lib_files.cpp
+@@ -23,6 +23,7 @@
+ #endif
+ #include "errors.h"
+ #include "expert_plus.h"
++#include "keys_chart.h"
+ #include "imports.h"
+ #include "log.h"
+ #include "mounts.h"
+@@ -231,8 +232,8 @@ s32 Open(const char* guest_path, s32 flags, s32 mode) {
+     const bool random = guest == "/dev/random" || guest == "/dev/urandom";
+     if (!(flags & O_CREAT) && MissingGameFile(guest)) return -kENOENT;
+     const fs::path host = random ? fs::path{} : HostPath(guest);
+-    // Expert+ drums: the song's chart with the second kicks (expert_plus.cpp).
+-    const fs::path read = ExpertPlusFile(host);
++    // Expert+ drums: the song's chart with the second kicks (expert_plus.cpp); the keys: the one with them (keys_chart.cpp).
++    const fs::path read = ExpertPlusFile(KeysFile(host));
+     if (host.empty() && !random) {
+         Log("open %s: a place the runtime does not know", guest.c_str());
+         return -kENOENT;
+@@ -457,7 +458,7 @@ SYSV s32 sceKernelStat(const char* path, Stat* out) {
+     }
+     const fs::path host = HostPath(path ? path : "");
+     if (host.empty()) return SceError(kENOENT);
+-    return Sce(StatPath(ExpertPlusFile(host), out));
++    return Sce(StatPath(ExpertPlusFile(KeysFile(host)), out));
+ }
+ SYSV s32 sceKernelFstat(s32 fd, Stat* out) {
+     auto file = Get(fd);
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 147dadbd..8cc871c9 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -29,6 +29,7 @@
+ #include "rb4native/host/audio_exclusive.h"
+ #include "rb4native/host/game.h"
+ #include "rb4native/host/imports.h"
++#include "rb4native/host/keys_chart.h"
+ #include "rb4native/host/intro.h"
+ #include "rb4native/host/log.h"
+ #include "rb4native/host/menu_music.h"
+@@ -301,10 +302,14 @@ s32 BotTrackType(const u8* self) {
+     return *reinterpret_cast<const s32*>(tracks[0] + size_t(track) * 0x38 + 0x2C);
+ }
+ 
+-bool InOnlineSession() {
++} // namespace
++
++bool InOnlineSession() {  // keys_chart.cpp and expert_plus_menu.cpp ask too
+     return *reinterpret_cast<const u8*>(g_image.base + 0x1B156A0 + 0x8990) != 0;  // as start_menu.cpp
+ }
+ 
++namespace {
++
+ // Whether online another player's (Player: its user +0x508, local or not at 0xC0 of its table, its beatmatcher through
+ // +0x6A0) `matcher` is this one. Their flag is not ours: it plays their notes as they played them
+ // (rb4/replacements/online_song.cpp, PlayNotes), so all of this leaves the game's autoplay as it is there.
+@@ -331,7 +336,8 @@ SYSV void BotPoll(u8* self, s32 tick) {
+     ApplyToBeatmatcher(self);
+     if (!IsAnothers(self)) {
+         // With Two Guitars the bass's notes are not the song's: a bass played here, not a friend's shown here, has no score.
+-        if (type == 2 && TwoGuitars()) g_bot_played = true;
++        // The same with keys on the guitar's or the bass's track.
++        if ((type == 2 && TwoGuitars()) || KeysOnTrack(type)) g_bot_played = true;
+         self[0xE4] = type >= 0 && type < 32 && ((g_bot_types >> type) & 1) != 0;
+     }
+     reinterpret_cast<SYSV void (*)(u8*, s32)>(g_image.base + 0x1231340)(self, tick);
+diff --git a/src/rb4native/host/song_sources.cpp b/src/rb4native/host/song_sources.cpp
+index 083c859d..b0cd1d54 100644
+--- a/src/rb4native/host/song_sources.cpp
++++ b/src/rb4native/host/song_sources.cpp
+@@ -44,6 +44,7 @@
+ #include <windows.h>
+ 
+ #include "log.h"
++#include "rb4native/host/keys_chart.h"
+ #include "rb4/hooks.h"
+ #include "rb4/launcher_mode.h"
+ #include "recent_songs.h"
+@@ -650,6 +651,7 @@ void PatchSongSources() {
+     LoadNames();
+     const std::vector<std::filesystem::path> addons = AddonFolders();
+     LoadPackages(addons);
++    FindKeysCharts(addons);
+     g_prescan = std::async(std::launch::async, Prescan, addons).share();
+     const u64 number_fn = reinterpret_cast<u64>(&SongSourceNumber);
+     const u64 token_fn = reinterpret_cast<u64>(&SongSourceToken);
+-- 
+2.43.0
+

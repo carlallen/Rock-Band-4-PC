@@ -17,6 +17,13 @@ inline constexpr const char* kExpertPlusFolder = "clone_hero";
 // was written; `read`: whether there was a chart to look at (false: the original is not there now).
 bool KeepExpertPlusChart(const std::filesystem::path& song, const std::filesystem::path& addon, bool* read = nullptr);
 
+// Five-lane drums (Guitar Hero's: snare, yellow cymbal, blue tom, orange cymbal, green tom), which Onyx makes into Pro
+// Drums with their cymbals. It takes the orange lane for the green one and the green for the orange in a notes.mid
+// whose song.ini does not say five_lane_drums, and in a notes.chart whose song.ini does: the crash cymbal is a tom then,
+// and the floor tom a cymbal. Those are put right in `project_midi`, the notes.mid Onyx's import made of `song`; how
+// many notes were.
+size_t FixFiveLaneDrums(const std::filesystem::path& song, const std::filesystem::path& project_midi);
+
 // The songs converted before that: once for each song of the library's index whose original is still there, on a thread
 // of its own. Stopped, it goes on at the launcher's next start.
 class ExpertPlusCharts {

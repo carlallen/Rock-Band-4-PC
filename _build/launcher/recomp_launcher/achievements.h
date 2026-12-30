@@ -54,7 +54,11 @@ struct Achievements {
 
 // Reads the list and the unlocks for the language (an XLanguage). nullopt when the game has not written the list.
 // Slow (files, icons): for a thread.
-std::optional<Achievements> LoadAchievements(const std::filesystem::path& exe_dir, uint32_t language);
+// `home`: a PlayStation 4 game's, whose unlocks (PlayerHome's folder).
+std::optional<Achievements> LoadAchievements(const std::filesystem::path& exe_dir, uint32_t language,
+                                             const std::string& home = "1000");
+// A PlayStation 4 game's: a player's saves and trophies, user\home\<home> next to the game.
+std::filesystem::path PlayerHome(const std::filesystem::path& exe_dir, const std::string& home);
 // The game's user folder (its saves and trophies): user\ next to it, or %APPDATA%\RB4Recomp while that is not moved.
 std::filesystem::path PortUserFolder(const std::filesystem::path& exe_dir);
 // Once: an old version's data (%APPDATA%\RB4Recomp) into user\ next to the game, when there is no user\ yet.
@@ -68,10 +72,10 @@ std::optional<Achievements> LoadAchievementsFrom(const std::filesystem::path& fo
 std::filesystem::path AchievementsFolder(const std::filesystem::path& exe_dir);
 
 // A PlayStation 4 game's trophies for the profiles (defined with GAME_PS4_TITLE_ID only) (profile_store.h): the list and its icons as the store keeps an
-// Xbox game's (games\<TITLEID>\achievements\, with each trophy's grade), and Player 1's unlocks added to the current
-// profile's. False when the game has not written its trophy list yet. Reads and writes files: for a thread or the
+// Xbox game's (games\<TITLEID>\achievements\, with each trophy's grade), and the unlocks in `home`, the current profile's
+// (PlayerHome), added to its own. False when the game has not written its trophy list yet. Reads and writes files: for a thread or the
 // launcher's start.
-bool ExportTrophies(const std::filesystem::path& exe_dir, const profiles::Store& store);
+bool ExportTrophies(const std::filesystem::path& exe_dir, const profiles::Store& store, const std::string& home);
 
 // Starts the game to write the list, without a window, and waits for it (at most 30 s). False if it could not run.
 bool WriteAchievementList(const std::filesystem::path& exe_dir);

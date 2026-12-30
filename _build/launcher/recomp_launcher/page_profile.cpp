@@ -247,6 +247,78 @@ void App::LoadProfiles() {
   LoadProfileGames();
 }
 
+void App::FitPlayerProfiles() {
+  settings_.profile_name = CurrentProfileName();
+#ifdef GAME_PS4_TITLE_ID
+  const profiles::Profile* current = store_.Current();
+  if (!current) return;  // the profiles are not read yet (or there are none)
+  Options& o = settings_.o;
+  // The saves from when every profile shared user\home\1000 are the current profile's, once. So they are again when
+  // that profile is gone without having been deleted here (this folder on another PC, whose profiles are others) and
+  // the current one has no saves of its own yet.
+  std::error_code ec;
+  std::string& first = o.first_saves_profile;
+  if (first.empty() || (first != "-" && !store_.Find(first) &&
+                        !std::filesystem::exists(PlayerHome(exe_dir_, current->id), ec))) {
+    first = current->id;
+    Log("profiles: the saves in user\\home\\1000 are %s's", current->id.c_str());
+  }
+  settings_.player_names[0] = current->name;
+  settings_.player_homes[0] = ProfileHome(current->id);
+  for (size_t p = 1; p < o.player_profiles.size(); ++p) {
+    std::string& id = o.player_profiles[p];
+    // One player a profile: not a deleted one, the current one (player 1's) nor a player's before this one.
+    bool taken = id == current->id;
+    for (size_t before = 1; before < p; ++before) taken |= id == o.player_profiles[before];
+    const profiles::Profile* profile = id.empty() || taken ? nullptr : store_.Find(id);
+    if (!profile) id.clear();
+    settings_.player_names[p] = profile ? profile->name : std::string();
+    settings_.player_homes[p] = profile ? ProfileHome(profile->id) : std::string();
+  }
+  constexpr size_t kMostSpare = 8;  // as many as the game takes (the port's options.h)
+  settings_.spare_profiles.clear();
+  // The players' own first: they need theirs among them to join with it.
+  for (const bool players : {true, false}) {
+    for (const profiles::Profile& profile : store_.profiles) {
+      if (profile.id == current->id || (PlayerOf(profile.id) != 0) != players) continue;
+      if (settings_.spare_profiles.size() == kMostSpare) break;
+      settings_.spare_profiles.emplace_back(profile.name, ProfileHome(profile.id));
+    }
+  }
+#endif
+}
+
+std::string App::ProfileHome(const std::string& id) const {
+  return id.empty() || id == settings_.o.first_saves_profile ? std::string("1000") : id;
+}
+
+int App::PlayerOf(const std::string& id) const {
+  if (id.empty()) return 0;
+  if (id == store_.current) return 1;
+  for (size_t p = 1; p < settings_.o.player_profiles.size(); ++p) {
+    if (settings_.o.player_profiles[p] == id) return int(p) + 1;
+  }
+  return 0;
+}
+
+void App::ForgetPlayerProfile([[maybe_unused]] const std::string& id) {
+#ifdef GAME_PS4_TITLE_ID
+  const std::string name = ProfileHome(id);
+  const std::filesystem::path home = PlayerHome(exe_dir_, name);
+  // user\home\1000 also has the Start menu's settings (start_menu.txt, visuals.txt), which are everyone's: they stay.
+  std::vector<std::filesystem::path> folders = {home};
+  if (name == "1000") folders = {home / L"savedata", home / L"trophy"};
+  std::error_code ec;
+  for (const std::filesystem::path& folder : folders) {
+    if (std::filesystem::exists(folder, ec) && !profiles::Recycle(folder)) {
+      Log("profiles: the saves of the deleted %s stay in user\\home", id.c_str());
+    }
+  }
+  if (settings_.o.first_saves_profile == id) settings_.o.first_saves_profile = "-";
+  Changed();  // FitPlayerProfiles takes it from its player
+#endif
+}
+
 void App::CheckMigration() {
   const profiles::Profile* profile = store_.Current();
   std::filesystem::path user_data = GameUserDataFolder(exe_dir_);

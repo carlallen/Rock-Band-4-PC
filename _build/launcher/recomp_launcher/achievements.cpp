@@ -110,7 +110,7 @@ std::filesystem::path FromUtf8(std::string_view path) {
 // A PlayStation 4 game's trophies, as the port keeps them (rb4/trophy_list.h in its source):
 // - user\trophy\<NP communication ID>\Xml\TROPCONF.XML: the list (<trophy id ttype hidden><name><detail>), made
 //   from the port's own table when there is no trophy key, and Icons\TROP<id>.PNG, from the player's game;
-// - user\home\1000\trophy\<NP communication ID>.xml: Player 1's copy of it, with unlockstate="true" and
+// - user\home\<1000, or a profile's id>\trophy\<NP communication ID>.xml: a player's copy of it, with unlockstate="true" and
 //   timestamp (Unix seconds) on each trophy unlocked.
 namespace {
 
@@ -248,15 +248,15 @@ uint32_t GradePoints(char grade) {
   }
 }
 
-std::optional<Achievements> LoadTrophies(const std::filesystem::path& exe_dir) {
+std::optional<Achievements> LoadTrophies(const std::filesystem::path& exe_dir, const std::string& home) {
   const std::filesystem::path folder = TrophyFolder(exe_dir);
   std::vector<TrophyNode> list = ReadTrophyNodes(folder / L"Xml" / L"TROPCONF.XML");
   if (list.empty()) return std::nullopt;
 
-  // Player 1's unlocks: id -> Unix seconds.
+  // The player's unlocks: id -> Unix seconds.
   std::vector<std::pair<int, uint64_t>> unlocks;
   const std::filesystem::path save =
-      PortUserFolder(exe_dir) / L"home" / L"1000" / L"trophy" / (folder.filename().wstring() + L".xml");
+      PlayerHome(exe_dir, home) / L"trophy" / (folder.filename().wstring() + L".xml");
   for (const TrophyNode& node : ReadTrophyNodes(save)) {
     if (Attribute(node.tag, "unlockstate") == "true") {
       unlocks.emplace_back(std::atoi(Attribute(node.tag, "id").c_str()),
@@ -313,6 +313,10 @@ std::optional<Achievements> LoadTrophies(const std::filesystem::path& exe_dir) {
 }
 
 }  // namespace
+
+std::filesystem::path PlayerHome(const std::filesystem::path& exe_dir, const std::string& home) {
+  return PortUserFolder(exe_dir) / L"home" / FromUtf8(home);
+}
 
 // Once, at the launcher's start: %APPDATA%\RB4Recomp, where 0.1.4 to 0.1.8 kept the player's data (saves, trophies),
 // into user\ next to the game, which the game and the launcher then read (PortUserFolder). Only with no user\ yet: one
@@ -400,7 +404,7 @@ bool WriteIfChanged(const std::filesystem::path& path, const std::string& conten
 
 }  // namespace
 
-bool ExportTrophies(const std::filesystem::path& exe_dir, const profiles::Store& store) {
+bool ExportTrophies(const std::filesystem::path& exe_dir, const profiles::Store& store, const std::string& home) {
   if (store.read_only || store.root.empty()) return false;
   const std::filesystem::path trophies = TrophyFolder(exe_dir);
   std::vector<TrophyNode> list = ReadTrophyNodes(trophies / L"Xml" / L"TROPCONF.XML");
@@ -446,7 +450,7 @@ bool ExportTrophies(const std::filesystem::path& exe_dir, const profiles::Store&
   }
   if (!WriteIfChanged(to / (std::wstring(title_w) + L".info.toml"), info)) return false;
 
-  // Player 1's unlocks, added to the current profile's (the earliest time of each kept).
+  // The unlocks in its folder, added to the current profile's (the earliest time of each kept).
   const profiles::Profile* profile = store.Current();
   if (!profile) return true;
   constexpr int64_t kUnixEpoch = 116'444'736'000'000'000LL;  // 1970-01-01 in FILETIME units
@@ -454,7 +458,7 @@ bool ExportTrophies(const std::filesystem::path& exe_dir, const profiles::Store&
   std::map<uint32_t, int64_t> unlocks = profiles::Unlocks(unlocks_file);
   bool changed = false;
   const std::filesystem::path save =
-      PortUserFolder(exe_dir) / L"home" / L"1000" / L"trophy" / (trophies.filename().wstring() + L".xml");
+      PlayerHome(exe_dir, home) / L"trophy" / (trophies.filename().wstring() + L".xml");
   for (const TrophyNode& node : ReadTrophyNodes(save)) {
     if (Attribute(node.tag, "unlockstate") != "true") continue;
     const uint32_t id = uint32_t(std::atoi(Attribute(node.tag, "id").c_str()));
@@ -518,10 +522,11 @@ std::filesystem::path AchievementsFolder(const std::filesystem::path& exe_dir) {
   return result.empty() ? portable : result;
 }
 
-std::optional<Achievements> LoadAchievements(const std::filesystem::path& exe_dir, uint32_t language) {
+std::optional<Achievements> LoadAchievements(const std::filesystem::path& exe_dir, uint32_t language,
+                                             [[maybe_unused]] const std::string& home) {
 #ifdef GAME_PS4_TITLE_ID
   (void)language;
-  return LoadTrophies(exe_dir);
+  return LoadTrophies(exe_dir, home);
 #endif
   // The unlocks: the profile's the game runs with (profile_store.h), else the installation's.
   std::filesystem::path folder = AchievementsFolder(exe_dir);

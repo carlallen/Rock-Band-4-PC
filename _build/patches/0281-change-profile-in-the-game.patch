@@ -1,0 +1,462 @@
+From 5aac56d386d62a6968e2f508decc538b1878efd4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 14:36:23 -0600
+Subject: [PATCH] rb4native: every player can change profile in the game
+
+The game's own Start > Change profile, for all: the launcher's profile for a player is the one they join with, and
+they can take any other no player has (rb4_spare<N>_name and _home), with its name, saves and trophies. Players 2
+to 4 without one are guests: their controller is open, but the game is told no user is signed in on it. Player 1
+changes theirs offline only: online the account is their user's.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                       |   1 +
+ src/core/user_manager.cpp            |  19 ++-
+ src/core/user_manager.h              |   6 +
+ src/rb4/launcher_mode.cpp            |   6 +
+ src/rb4native/host/guest_players.cpp | 181 +++++++++++++++++++++++++++
+ src/rb4native/host/lib_pad.cpp       |   3 +-
+ src/rb4native/host/lib_services.cpp  |   2 +
+ src/rb4native/host/lib_trophy.cpp    |   2 +-
+ src/rb4native/host/options.cpp       |  39 +++++-
+ src/rb4native/host/options.h         |  14 +++
+ src/rb4native/host/runtime.cpp       |   2 +
+ 11 files changed, 268 insertions(+), 7 deletions(-)
+ create mode 100644 src/rb4native/host/guest_players.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0bd1aa2d..82788cd9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1224,6 +1224,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/intro.cpp
+     src/rb4native/host/intro.h
+     src/rb4native/host/song_sources.cpp
++    src/rb4native/host/guest_players.cpp
+     src/rb4native/host/start_menu.cpp
+     src/rb4native/host/start_menu.h
+     src/rb4native/host/errors.h
+diff --git a/src/core/user_manager.cpp b/src/core/user_manager.cpp
+index 05556baa..aeec2346 100644
+--- a/src/core/user_manager.cpp
++++ b/src/core/user_manager.cpp
+@@ -337,7 +337,9 @@ void UserManager::LoginUser(User* u, s32 player_index) {
+ 
+     u->logged_in = true;
+     u->player_index = player_index;
+-    AddUserServiceEvent({OrbisUserServiceEventType::Login, u->user_id});
++    if (!IsGuest(u)) {
++        AddUserServiceEvent({OrbisUserServiceEventType::Login, u->user_id});
++    }
+     logged_in_users[player_index - 1] = u;
+ }
+ 
+@@ -349,12 +351,25 @@ void UserManager::LogoutUser(User* u) {
+         return; // never logged in (LoginUser)
+     }
+     u->logged_in = false;
+-    AddUserServiceEvent({OrbisUserServiceEventType::Logout, u->user_id});
++    if (!IsGuest(u)) {
++        AddUserServiceEvent({OrbisUserServiceEventType::Logout, u->user_id});
++    }
+     if (u->player_index >= 1 && u->player_index <= static_cast<s32>(logged_in_users.size())) {
+         logged_in_users[u->player_index - 1] = {};
+     }
+ }
+ 
++void UserManager::SetGuest(s32 player_index, bool guest) {
++    if (player_index > 1 && player_index <= static_cast<s32>(guests.size())) {
++        guests[player_index - 1] = guest;
++    }
++}
++
++bool UserManager::IsGuest(const User* u) const {
++    return u && u->player_index > 1 && u->player_index <= static_cast<s32>(guests.size()) &&
++           guests[u->player_index - 1];
++}
++
+ bool UserManager::Save() const {
+     return UserSettings.Save();
+ }
+diff --git a/src/core/user_manager.h b/src/core/user_manager.h
+index 10489b4c..1bca889a 100644
+--- a/src/core/user_manager.h
++++ b/src/core/user_manager.h
+@@ -57,6 +57,11 @@ public:
+     LoggedInUsers GetLoggedInUsers() const;
+     void LoginUser(User* u, s32 player_index);
+     void LogoutUser(User* u);
++    /// Whether player `player_index` (2 to 4) is a guest, who takes a profile in the game. Its user is among
++    /// the logged-in ones, as the game opens only their controllers, but not one the game is told of signing
++    /// in (rb4native/host/guest_players.cpp). Player 1 never is one.
++    void SetGuest(s32 player_index, bool guest);
++    bool IsGuest(const User* u) const;
+ 
+     Users& GetUsers() {
+         return m_users;
+@@ -70,4 +75,5 @@ public:
+ private:
+     Users m_users;
+     LoggedInUsers logged_in_users{};
++    std::array<bool, 4> guests{};
+ };
+diff --git a/src/rb4/launcher_mode.cpp b/src/rb4/launcher_mode.cpp
+index 85118e4e..de46a4bd 100644
+--- a/src/rb4/launcher_mode.cpp
++++ b/src/rb4/launcher_mode.cpp
+@@ -615,6 +615,12 @@ void ApplyLauncherOptions() {
+     if (renamed) {
+         UserSettings.Save();
+     }
++    // Players 2 to 4 are guests, who take a profile in the game: one the launcher gave them first, if any.
++    // (An older launcher's options have no folder for them, and everyone is signed in.)
++    for (int player = 2; player <= 4; ++player) {
++        const auto* home = get(("rb4_player" + std::to_string(player) + "_home").c_str());
++        UserManagement.SetGuest(player, home != nullptr);
++    }
+     // Each controller's layout and whammy calibration from the Controls tab (controller_remap.h).
+     {
+         const auto text = [&](const char* key) {
+diff --git a/src/rb4native/host/guest_players.cpp b/src/rb4native/host/guest_players.cpp
+new file mode 100644
+index 00000000..15ae5ba8
+--- /dev/null
++++ b/src/rb4native/host/guest_players.cpp
+@@ -0,0 +1,181 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Change profile, for every player: the launcher's profile for a player is the one they join with, and any no other
++// player has can be taken in the game. Players 2 to 4 are guests until they have one; player 1 changes theirs offline
++// only, as online the account is their user's.
++//
++// The game has the menus for it (Start > Change profile, kState_ChooseProfile of slot_states.dta), but shows them
++// only to a player who has no user, and a PS4 controller always has one. The game asks for the logged-in users for
++// two reasons: whose controllers to open (8d0700, 8d22a0, 8d2a70), and whether a user is signed in. A guest's user
++// stays in the list for the first; to the second the answer is no.
++//
++// The profiles but player 1's (options.h's SpareProfiles) are users of their own, signed in without a controller.
++//
++//   18fb7a8, 18fb7c0  "is this user signed in" (370c30) and the same for the PlayStation Network (370d00), in the
++//                     platform's vtable: not a guest's user; a spare profile's.
++//   1960640           a player's user (9a9ae0: that of their profile or, without one, of their controller), in the
++//                     players' vtable: none for a guest. The row Change profile (bfd610) also stays for one who has
++//                     a profile, to take another. To one who joins (c0afad), the user of the launcher's profile for
++//                     the player, unless another player has it.
++//   c04df4            the profiles no player has (d5dca0), for the list: the spare ones are made (bb02e0) the first
++//                     time, and only the launcher's are kept.
++//   bece94, c10bf0    whether a player's controller is signed in (3a80d0), which closes the list, or has the game say
++//                     that the profile cannot be changed: never for one who chooses.
++//   bf3aed            after a change of users the game gives each player the profile of their controller's user
++//                     (bf41b0): not to one who chooses, who would lose the one they took.
++
++#include <string>
++
++#include "core/emulator_settings.h"
++#include "core/user_manager.h"
++#include "core/user_settings.h"
++#include "rb4native/host/options.h"
++#include "rb4native/host/redirect.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++namespace {
++
++constexpr u64 kSignedInSlot = 0x18FB7A8, kSignedIn = 0x370C30;
++constexpr u64 kNetworkSignedInSlot = 0x18FB7C0, kNetworkSignedIn = 0x370D00;
++constexpr u64 kPlayersUserSlot = 0x1960640, kPlayersUser = 0x9A9AE0;
++constexpr u64 kChangeProfileRow = 0xBFD613;  // where the row's question for the user returns to
++constexpr u64 kJoining = 0xC0AFB0;           // and where that of a player who joins does
++constexpr u64 kProfiles = 0x1B1F7F0, kProfileOfSlot = 0xD5CEB0;
++constexpr u64 kFindOrMakeProfile = 0xBB02E0, kFreeProfiles = 0xD5DCA0;
++constexpr u64 kFollowUser = 0xBF41B0, kPlayerOfSlot = 0xC0A750;
++constexpr u64 kControllerSignedIn = 0x3A80D0;
++constexpr s32 kMainUser = 1000;             // player 1's: the launcher's current profile
++constexpr size_t kPlayerController = 0x18;  // a player's: their controller's user
++constexpr size_t kProfileUser = 0xC0;       // a profile's: its user
++
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++
++bool IsGuestUser(s32 user) {
++    return UserManagement.IsGuest(UserManagement.GetUserByID(user));
++}
++
++s32 ControllerOf(const void* player) {
++    return *reinterpret_cast<const s32*>(static_cast<const u8*>(player) + kPlayerController);
++}
++
++SYSV bool SignedIn(void*, s32 user) {
++    if (SpareProfileOf(user)) return true;
++    for (const User* u : UserManagement.GetLoggedInUsers()) {
++        if (u && u->user_id == user) return !UserManagement.IsGuest(u);
++    }
++    return false;
++}
++
++// Whether the player on a controller's user takes a profile in the game: a guest, and player 1 but online, where the
++// account is their user's.
++bool Chooses(s32 controller) {
++    if (controller == kMainUser) return !EmulatorSettings.IsShadNetEnabledSetting();
++    return IsGuestUser(controller);
++}
++
++// Whether a player has the profile of a user.
++bool Taken(s32 user) {
++    void* const profiles = *Game<void*>(kProfiles);
++    for (u64 slot = 0; slot < 4; ++slot) {
++        const u8* profile = Game<SYSV u8*(void*, u64)>(kProfileOfSlot)(profiles, slot);
++        if (profile && *reinterpret_cast<const s32*>(profile + kProfileUser) == user) return true;
++    }
++    return false;
++}
++
++// The user of the profile a player joins with, the launcher's for them: -1 without one, or while another player has it.
++s32 FirstProfileOf(s32 controller) {
++    s32 user = -1;
++    if (controller == kMainUser) {
++        user = kMainUser;
++    } else if (const User* u = UserManagement.GetUserByID(controller)) {
++        const std::string home = Option(("rb4_player" + std::to_string(u->player_index) + "_home").c_str());
++        for (const SpareProfile& spare : SpareProfiles()) {
++            if (spare.home == home) user = spare.user;
++        }
++    }
++    if (user != -1 && Taken(user)) {
++        Log("change profile: user %d's own is another player's now", controller);
++        return -1;
++    }
++    return user;
++}
++
++SYSV s32 PlayersUser(void* player) {
++    const u64 from = reinterpret_cast<u64>(__builtin_return_address(0)) - GameImageBase();
++    const s32 controller = ControllerOf(player);
++    if ((from == kChangeProfileRow || from == kJoining) && Chooses(controller)) {
++        return from == kJoining ? FirstProfileOf(controller) : -1;
++    }
++    const s32 user = Game<SYSV s32(void*)>(kPlayersUser)(player);
++    return IsGuestUser(user) ? -1 : user;
++}
++
++// The game's vector: begin, end, end of its memory.
++struct Profiles {
++    u8 **begin, **end, **limit;
++};
++
++SYSV Profiles* FreeProfiles(Profiles* list, void* manager) {
++    for (const SpareProfile& spare : SpareProfiles()) {
++        Game<SYSV void*(void*, s32)>(kFindOrMakeProfile)(manager, spare.user);
++    }
++    Game<SYSV Profiles*(Profiles*, void*)>(kFreeProfiles)(list, manager);
++    u8** kept = list->begin;
++    for (u8** p = list->begin; p != list->end; ++p) {
++        const s32 user = *reinterpret_cast<const s32*>(*p + kProfileUser);
++        if (user == kMainUser || SpareProfileOf(user)) *kept++ = *p;
++    }
++    list->end = kept;
++    Log("change profile: %d of the launcher's to choose from", int(list->end - list->begin));
++    return list;
++}
++
++SYSV void FollowUser(void* overshell, void* slot) {
++    const void* player = Game<SYSV void*(void*)>(kPlayerOfSlot)(slot);
++    if (player && Chooses(ControllerOf(player))) return;
++    Game<SYSV void(void*, void*)>(kFollowUser)(overshell, slot);
++}
++
++SYSV bool ControllerSignedIn(void* player) {
++    return !Chooses(ControllerOf(player)) && Game<SYSV bool(void*)>(kControllerSignedIn)(player);
++}
++
++} // namespace
++
++void PatchGuestPlayers() {
++    const struct {
++        u64 at, was;
++        void* host;
++    } slots[] = {
++        {kSignedInSlot, kSignedIn, reinterpret_cast<void*>(&SignedIn)},
++        {kNetworkSignedInSlot, kNetworkSignedIn, reinterpret_cast<void*>(&SignedIn)},
++        {kPlayersUserSlot, kPlayersUser, reinterpret_cast<void*>(&PlayersUser)},
++    };
++    const u64 base = GameImageBase();
++    for (const auto& slot : slots) {
++        if (*reinterpret_cast<const u64*>(base + slot.at) != base + slot.was) {
++            Log("change profile: not where version 2.21 has it (%#llx); left out",
++                (unsigned long long)slot.at);
++            return;
++        }
++    }
++    const GameCall calls[] = {
++        {0xC04DF4, kFreeProfiles, reinterpret_cast<void*>(&FreeProfiles)},
++        {0xBECE94, kControllerSignedIn, reinterpret_cast<void*>(&ControllerSignedIn)},
++        {0xC10BF0, kControllerSignedIn, reinterpret_cast<void*>(&ControllerSignedIn)},
++        {0xBF3AED, kFollowUser, reinterpret_cast<void*>(&FollowUser)},
++    };
++    if (!RedirectCalls("change profile", calls)) return;
++    for (const auto& slot : slots) {
++        *reinterpret_cast<u64*>(base + slot.at) = reinterpret_cast<u64>(slot.host);
++    }
++    Log("change profile: %d besides player 1's", int(SpareProfiles().size()));
++}
++
++} // namespace rb4
+diff --git a/src/rb4native/host/lib_pad.cpp b/src/rb4native/host/lib_pad.cpp
+index acf41b31..32f8e6b3 100644
+--- a/src/rb4native/host/lib_pad.cpp
++++ b/src/rb4native/host/lib_pad.cpp
+@@ -730,7 +730,8 @@ void LoginPlayer(int player, const char* device) {
+     }
+     if (!user->logged_in) {
+         UserManagement.LoginUser(user, player);
+-        Log("input: player %d logged in for the %s (user %d)", player, device, user->user_id);
++        Log("input: player %d logged in for the %s (user %d%s)", player, device, user->user_id,
++            UserManagement.IsGuest(user) ? ", a guest" : "");
+     }
+ }
+ 
+diff --git a/src/rb4native/host/lib_services.cpp b/src/rb4native/host/lib_services.cpp
+index 7c38b5c9..6132591a 100644
+--- a/src/rb4native/host/lib_services.cpp
++++ b/src/rb4native/host/lib_services.cpp
+@@ -20,6 +20,7 @@
+ #include "errors.h"
+ #include "imports.h"
+ #include "log.h"
++#include "options.h"
+ 
+ // The event queues shadPS4's core fills: logins and logouts (its user manager, as controllers
+ // connect), the add-ons' entitlement update (lib_appcontent.cpp) and invitations (its online part).
+@@ -62,6 +63,7 @@ SYSV s32 sceUserServiceGetUserName(s32 user, char* name, u64 size) {
+     if (user == kUserInvalid || !name) return kUserErrorInvalidArgument;
+     std::string text = "Player";
+     if (const auto* u = UserManagement.GetUserByID(user)) text = u->user_name;
++    if (const auto* spare = SpareProfileOf(user)) text = spare->name;
+     strncpy_s(name, size, text.c_str(), _TRUNCATE);
+     return 0;
+ }
+diff --git a/src/rb4native/host/lib_trophy.cpp b/src/rb4native/host/lib_trophy.cpp
+index eaa7ca47..44912ca3 100644
+--- a/src/rb4native/host/lib_trophy.cpp
++++ b/src/rb4native/host/lib_trophy.cpp
+@@ -75,7 +75,7 @@ fs::path TrophyFolder(u32 service_label) {
+ SYSV s32 sceNpTrophyCreateContext(s32* context, s32 user, u32 service_label, u64 options) {
+     if (!context || options) return kInvalidArgument;
+     std::lock_guard lock(g_mutex);
+-    if (g_contexts.size() >= 8) return kExceedsMax;
++    if (g_contexts.size() >= 4 + kMaxSpareProfiles) return kExceedsMax;
+     for (const auto& [id, c] : g_contexts) {
+         if (c.user == user && c.service_label == service_label) return kContextAlreadyExists;
+     }
+diff --git a/src/rb4native/host/options.cpp b/src/rb4native/host/options.cpp
+index bc218b08..45beb47f 100644
+--- a/src/rb4native/host/options.cpp
++++ b/src/rb4native/host/options.cpp
+@@ -143,13 +143,46 @@ fs::path HomeFolder() {
+ #endif
+ }
+ 
++namespace {
++// A folder's plain name only (the launcher writes "1000" or a profile's hex id).
++bool PlainName(const std::string& name) {
++    return !name.empty() && std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c); });
++}
++}  // namespace
++
++const std::vector<SpareProfile>& SpareProfiles() {
++    static const std::vector<SpareProfile> spares = [] {
++        std::vector<SpareProfile> found;
++        for (int i = 1; i <= kMaxSpareProfiles; ++i) {
++            const std::string key = "rb4_spare" + std::to_string(i);
++            SpareProfile spare{kFirstSpareUser + i - 1, Option((key + "_name").c_str()), Option((key + "_home").c_str())};
++            if (spare.name.empty() || !PlainName(spare.home)) continue;
++            // 16 bytes, cut on a character's boundary (as the players' names: launcher_mode.cpp).
++            if (spare.name.size() > 16) {
++                size_t cut = 16;
++                while (cut > 0 && (static_cast<unsigned char>(spare.name[cut]) & 0xC0) == 0x80) --cut;
++                spare.name.resize(cut);
++            }
++            found.push_back(std::move(spare));
++        }
++        return found;
++    }();
++    return spares;
++}
++
++const SpareProfile* SpareProfileOf(int user) {
++    for (const SpareProfile& spare : SpareProfiles()) {
++        if (spare.user == user) return &spare;
++    }
++    return nullptr;
++}
++
+ fs::path PlayerHomeFolder(int user) {
++    if (const SpareProfile* spare = SpareProfileOf(user)) return HomeFolder() / spare->home;
+     constexpr int kFirstUser = 1000;  // player 1's
+     if (user >= kFirstUser && user < kFirstUser + 4) {
+         const std::string name = Option(("rb4_player" + std::to_string(user - kFirstUser + 1) + "_home").c_str());
+-        // A folder's plain name only (the launcher writes "1000" or a profile's hex id).
+-        const bool plain = std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c); });
+-        if (!name.empty() && plain) return HomeFolder() / name;
++        if (PlainName(name)) return HomeFolder() / name;
+     }
+     return HomeFolder() / std::to_string(user);
+ }
+diff --git a/src/rb4native/host/options.h b/src/rb4native/host/options.h
+index 95bfa7cd..5d13afc0 100644
+--- a/src/rb4native/host/options.h
++++ b/src/rb4native/host/options.h
+@@ -8,6 +8,7 @@
+ #include <filesystem>
+ #include <span>
+ #include <string>
++#include <vector>
+ 
+ namespace rb4 {
+ 
+@@ -36,6 +37,19 @@ std::filesystem::path HomeFolder();
+ /// user's own (user\home\1000 to 1003).
+ std::filesystem::path PlayerHomeFolder(int user);
+ 
++/// A profile of the launcher's that is not player 1's (rb4_spare<N>_name and _home): players 2 to 4 can
++/// take it in the game (guest_players.cpp). Each has a PS4 user of its own, from kFirstSpareUser.
++struct SpareProfile {
++    int user;
++    std::string name;  // as sceUserServiceGetUserName gives it: 16 bytes at most
++    std::string home;  // its folder in user\home
++};
++constexpr int kFirstSpareUser = 1010;
++constexpr int kMaxSpareProfiles = 8;
++const std::vector<SpareProfile>& SpareProfiles();
++/// The spare profile of a PS4 user, or null.
++const SpareProfile* SpareProfileOf(int user);
++
+ /// The game's title id (CUSA02084).
+ const char* TitleId();
+ 
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index e13b37f4..147dadbd 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -88,6 +88,7 @@ std::vector<LoadedModule>& Modules() {
+ void StageKitOff();       // stage_kit.cpp
+ void PatchSongSources();  // song_sources.cpp
+ void PatchStartMenu();    // start_menu.cpp
++void PatchGuestPlayers();  // guest_players.cpp
+ void PatchInstrumentVolumes();  // instrument_volumes.cpp
+ void PatchVocalOverdrive();     // vocal_overdrive.cpp
+ void PatchSettingsPage();  // settings_page.cpp
+@@ -832,6 +833,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchDrumNavigation();
+     PatchTrackSpeed();
+     PatchStartMenu();
++    PatchGuestPlayers();
+     PatchInstrumentVolumes();
+     PatchVocalOverdrive();
+     PatchSettingsPage();
+-- 
+2.43.0
+

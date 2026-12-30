@@ -134,6 +134,18 @@ bool ReadRootFiles(const std::filesystem::path& source, const std::function<bool
 std::filesystem::path DlcLibraryFolder(const std::filesystem::path& exe_dir);
 // Chooses the folder; the choices of its packages are kept.
 void SetDlcLibraryFolder(const std::filesystem::path& exe_dir, const std::filesystem::path& folder);
+// The player's choice that what the launcher installs and converts goes into that folder, not into the game's own.
+bool InstallsToLibrary(const std::filesystem::path& exe_dir);
+void SetInstallsToLibrary(const std::filesystem::path& exe_dir, bool on);
+// Where it goes: that folder with the choice on and a folder chosen, else DlcFolder. `ready`: false when it is the
+// player's and not there (its drive not connected): then nothing is to be installed or converted.
+std::filesystem::path InstallFolder(const std::filesystem::path& exe_dir, bool* ready = nullptr);
+// The folders add-ons are in, at the top or in a source's folder: the game's own, that of the ones turned off, and the
+// player's when one is chosen.
+std::vector<std::filesystem::path> AddOnFolders(const std::filesystem::path& exe_dir);
+// Where an add-on of that name is in them; empty when it is in none.
+std::filesystem::path FindAddOn(const std::filesystem::path& top, const std::filesystem::path& name);
+std::filesystem::path FindAddOnAnywhere(const std::filesystem::path& exe_dir, const std::filesystem::path& name);
 // The folder's packages (it and its subfolders, a few levels deep): their headers and file tables, a few KB each,
 // checked against game::kDlcRule; then the game's list (<title ID>\content_packages.txt) is written with those on.
 // Run it off the UI thread: a folder of 200 packages on a hard disk takes seconds the first time.
@@ -151,6 +163,13 @@ struct FreedDlc {
   uint64_t bytes = 0;
 };
 FreedDlc RemoveDlcCopies(const std::filesystem::path& exe_dir, const DlcLibrary& library);
+
+// The files of an Xbox 360 package (rb3con) whose names end in `extension` (lower case, ".mid"), at most 16 MB each.
+struct PackageFile {
+  std::string name;  // lower case, without its folders
+  std::string data;
+};
+std::vector<PackageFile> ReadPackageFiles(const std::filesystem::path& path, const std::string& extension);
 
 // kInstall: the packages in `path` (a package itself, or a folder and its subfolders, a few levels deep), with
 // `installed` set against the DLC folder and the folder of DLC turned off. Reads a few KB of each file: run it off the

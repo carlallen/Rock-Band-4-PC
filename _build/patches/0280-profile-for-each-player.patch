@@ -1,0 +1,193 @@
+From 65efa3ca1b8d39a55a4780e282d575531486d1ff Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 12:59:11 -0600
+Subject: [PATCH] rb4native: a profile for each player: its name, and saves and
+ trophies of its own
+
+The launcher gives players 2 to 4 profiles too: rb4_player<N>_name is the player's PS4 user name
+and rb4_player<N>_home the folder in user\home\ with its saves and trophies. A save is busy only
+for the player who has it mounted: another player's has the same name.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/rb4/launcher_mode.cpp           | 41 ++++++++++++++++++-----------
+ src/rb4native/host/lib_savedata.cpp | 10 ++++---
+ src/rb4native/host/lib_trophy.cpp   |  7 +++--
+ src/rb4native/host/options.cpp      | 13 +++++++++
+ src/rb4native/host/options.h        |  5 ++++
+ 5 files changed, 55 insertions(+), 21 deletions(-)
+
+diff --git a/src/rb4/launcher_mode.cpp b/src/rb4/launcher_mode.cpp
+index e0fde6f3..85118e4e 100644
+--- a/src/rb4/launcher_mode.cpp
++++ b/src/rb4/launcher_mode.cpp
+@@ -569,10 +569,18 @@ void ApplyLauncherOptions() {
+             EmulatorSettings.SetPlayers(players);
+         }
+     }
+-    // The launcher's profile name: player 1's PS4 user name, which the game shows as the player's
+-    // (sceUserServiceGetUserName). The console allows 16 bytes; the name is cut on a character's
+-    // boundary. The other players keep "Player 2"...
+-    if (const auto* raw = get("rb4_profile_name")) {
++    // The names of the launcher's profiles: the players' PS4 user names, which the game shows as
++    // theirs (sceUserServiceGetUserName). rb4_profile_name is player 1's, rb4_player2_name to
++    // rb4_player4_name the others', who are "Player 2"... without a profile (the name empty). The
++    // console allows 16 bytes; a name is cut on a character's boundary.
++    bool renamed = false;
++    for (int player = 1; player <= 4; ++player) {
++        const std::string key =
++            player == 1 ? "rb4_profile_name" : "rb4_player" + std::to_string(player) + "_name";
++        const auto* raw = get(key.c_str());
++        if (!raw) {
++            continue;
++        }
+         std::string name;
+         for (size_t i = 0; i < raw->size(); ++i) {
+             const char c = (*raw)[i];
+@@ -590,20 +598,23 @@ void ApplyLauncherOptions() {
+             }
+             name.resize(cut);
+         }
+-        // Online the name is the account's.
+-        if (!name.empty() && !EmulatorSettings.IsShadNetEnabledSetting()) {
+-            bool renamed = false;
+-            for (auto& user : UserManagement.GetUsers().user) {
+-                if (user.player_index == 1 && user.user_name != name) {
+-                    user.user_name = name;
+-                    renamed = true;
+-                }
+-            }
+-            if (renamed) {
+-                UserSettings.Save();
++        if (name.empty() && player > 1) {
++            name = "Player " + std::to_string(player);
++        }
++        // Online player 1's name is the account's.
++        if (name.empty() || (player == 1 && EmulatorSettings.IsShadNetEnabledSetting())) {
++            continue;
++        }
++        for (auto& user : UserManagement.GetUsers().user) {
++            if (user.player_index == player && user.user_name != name) {
++                user.user_name = name;
++                renamed = true;
+             }
+         }
+     }
++    if (renamed) {
++        UserSettings.Save();
++    }
+     // Each controller's layout and whammy calibration from the Controls tab (controller_remap.h).
+     {
+         const auto text = [&](const char* key) {
+diff --git a/src/rb4native/host/lib_savedata.cpp b/src/rb4native/host/lib_savedata.cpp
+index 4e456fdd..8b060e64 100644
+--- a/src/rb4native/host/lib_savedata.cpp
++++ b/src/rb4native/host/lib_savedata.cpp
+@@ -1,5 +1,5 @@
+ // libSceSaveData: the game's save data, a folder per save directory under
+-// user\home\<user>\savedata\CUSA02084\ (where RB4Recomp.exe keeps them too), mounted at
++// user\home\<user>\savedata\CUSA02084\ (<user>: the player's profile's folder, PlayerHomeFolder), mounted at
+ // /savedata0.. while the game uses it. Each folder has sce_sys\param.sfo with the save's title,
+ // subtitle, detail and user parameter, as on the PS4.
+ 
+@@ -211,7 +211,7 @@ std::string MountPointName(size_t slot) {
+ }
+ 
+ fs::path SaveFolder(s32 user, const std::string& dir_name) {
+-    return HomeFolder() / std::to_string(user) / "savedata" / TitleId() / fs::u8path(dir_name);
++    return PlayerHomeFolder(user) / "savedata" / TitleId() / fs::u8path(dir_name);
+ }
+ 
+ void DefaultSfo(Sfo& sfo, const std::string& dir_name, u64 blocks) {
+@@ -250,10 +250,12 @@ SYSV u32 sceSaveDataMount2(const Mount2* mount, MountResult* result) {
+     const bool create_if_missing = mode & kModeCreate2;
+     const bool ignore_corrupt = mode & kModeDestructOff;
+ 
++    const fs::path folder = SaveFolder(mount->user_id, dir_name);
+     int free_slot = -1;
+     for (size_t i = 0; i < g_slots.size(); ++i) {
+         if (g_slots[i]) {
+-            if (g_slots[i]->dir_name == dir_name) return kBusy;
++            // Busy is this player's save: another player's has the same name.
++            if (g_slots[i]->folder == folder) return kBusy;
+         } else if (free_slot < 0) {
+             free_slot = int(i);
+         }
+@@ -262,7 +264,7 @@ SYSV u32 sceSaveDataMount2(const Mount2* mount, MountResult* result) {
+ 
+     Slot slot;
+     slot.dir_name = dir_name;
+-    slot.folder = SaveFolder(mount->user_id, dir_name);
++    slot.folder = folder;
+     slot.read_only = read_only;
+     const fs::path sce_sys = slot.folder / "sce_sys";
+     const fs::path param = sce_sys / "param.sfo";
+diff --git a/src/rb4native/host/lib_trophy.cpp b/src/rb4native/host/lib_trophy.cpp
+index ed456abe..eaa7ca47 100644
+--- a/src/rb4native/host/lib_trophy.cpp
++++ b/src/rb4native/host/lib_trophy.cpp
+@@ -124,10 +124,13 @@ SYSV s32 sceNpTrophyRegisterContext(s32 context, s32 handle, u64 options) {
+         Log("trophies: no trophy set for service label %u", c.service_label);
+         return kTitleNotFound;
+     }
+-    c.save = HomeFolder() / std::to_string(c.user) / "trophy" /
++    c.save = PlayerHomeFolder(c.user) / "trophy" /
+              (c.folder.filename().string() + ".xml");
+     std::error_code ec;
+-    if (!fs::exists(c.save, ec)) Rb4::Trophies::RefreshUserSave(c.save, c.folder);
++    // Ours (no trophy key) may have changed since: a profile's copy follows it, its unlocks kept.
++    if (!fs::exists(c.save, ec) || Rb4::Trophies::IsKeyless(c.folder)) {
++        Rb4::Trophies::RefreshUserSave(c.save, c.folder);
++    }
+     c.registered = true;
+     Log("trophies: %s for user %d", c.folder.filename().string().c_str(), c.user);
+     return 0;
+diff --git a/src/rb4native/host/options.cpp b/src/rb4native/host/options.cpp
+index 1007241e..bc218b08 100644
+--- a/src/rb4native/host/options.cpp
++++ b/src/rb4native/host/options.cpp
+@@ -1,5 +1,7 @@
+ #include "options.h"
+ 
++#include <algorithm>
++#include <cctype>
+ #include <fstream>
+ #include <mutex>
+ #include <unordered_map>
+@@ -141,6 +143,17 @@ fs::path HomeFolder() {
+ #endif
+ }
+ 
++fs::path PlayerHomeFolder(int user) {
++    constexpr int kFirstUser = 1000;  // player 1's
++    if (user >= kFirstUser && user < kFirstUser + 4) {
++        const std::string name = Option(("rb4_player" + std::to_string(user - kFirstUser + 1) + "_home").c_str());
++        // A folder's plain name only (the launcher writes "1000" or a profile's hex id).
++        const bool plain = std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c); });
++        if (!name.empty() && plain) return HomeFolder() / name;
++    }
++    return HomeFolder() / std::to_string(user);
++}
++
+ const char* TitleId() {
+     return "CUSA02084";
+ }
+diff --git a/src/rb4native/host/options.h b/src/rb4native/host/options.h
+index b9bbb6a8..95bfa7cd 100644
+--- a/src/rb4native/host/options.h
++++ b/src/rb4native/host/options.h
+@@ -31,6 +31,11 @@ std::filesystem::path UserFolder();
+ /// user\home: the PS4 users' folders (home\1000\savedata\CUSA02084\...).
+ std::filesystem::path HomeFolder();
+ 
++/// The folder a PS4 user's saves and trophies are in: the one of the profile the launcher gave the
++/// player (rb4_player<N>_home), so they stay with the profile whichever player it is; else the
++/// user's own (user\home\1000 to 1003).
++std::filesystem::path PlayerHomeFolder(int user);
++
+ /// The game's title id (CUSA02084).
+ const char* TitleId();
+ 
+-- 
+2.43.0
+

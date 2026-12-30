@@ -290,7 +290,7 @@ int main(int argc, char** argv) {
       SDL_GetWindowSize(window, &w, &h);
       o.ui_size = {int(float(w) / dpi_scale + 0.5f), int(float(h) / dpi_scale + 0.5f)};
     }
-    app.settings().profile_name = app.CurrentProfileName();
+    app.FitPlayerProfiles();
     return launcher::SaveOptions(app.settings());
   };
   launcher::OpenControllers();
