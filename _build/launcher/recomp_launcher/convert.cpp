@@ -11,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <regex>
 #include <sstream>
 #include <thread>
 
@@ -26,6 +27,7 @@
 #include "clone_hero_library.h"
 #include "dlc.h"
 #include "expert_plus_charts.h"
+#include "keys_chart.h"
 #include "launcher_log.h"
 #ifndef _WIN32
 #include "venue.h"
@@ -695,6 +697,102 @@ void Conversion::SetSong(size_t index, SongState state, const std::string& outpu
 #ifdef GAME_PS4_TITLE_ID
 namespace {
 
+// ForgeTool makes nothing of some Xbox 360 songs (the older official ones, whose songs.dta has no song_id): Onyx makes
+// the package anew, as gabrielofavero's con_to_rb4_pkg does (github.com/gabrielofavero/rock-band-tools).
+
+// A project's own Rock Band 3 target built without Magma, its other settings and song ID kept; one added when it has
+// none. The target's name, empty with `error` set.
+std::string UseRb3Target(const fs::path& yaml, std::string& error) {
+  std::vector<std::string> lines;
+  {
+    std::ifstream in(yaml, std::ios::binary);
+    for (std::string line; std::getline(in, line);) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      lines.push_back(line);
+    }
+  }
+  const auto targets = std::find(lines.begin(), lines.end(), "targets:");
+  const auto end = std::find_if(targets == lines.end() ? targets : targets + 1, lines.end(),
+                                [](const std::string& line) { return !line.empty() && line[0] != ' '; });
+  for (const char* name : {"rb3", "rb3-2x"}) {
+    const auto target = std::find(targets, end, "  " + std::string(name) + ":");
+    if (target == end) continue;
+    auto line = target + 1;
+    while (line != end && line->rfind("    ", 0) == 0 && line->rfind("    magma:", 0) != 0) ++line;
+    if (line != end && line->rfind("    magma:", 0) == 0) *line = "    magma: false";
+    else lines.insert(target + 1, "    magma: false");
+    std::ofstream out(yaml, std::ios::binary | std::ios::trunc);
+    for (const std::string& each : lines) out << each << '\n';
+    if (out.flush()) return name;
+    error = "song.yml could not be written";
+    return {};
+  }
+  return AddRb3Target(yaml, error, "false") ? "rb3" : "";
+}
+
+// Whether Onyx can make it anew: one song, its audio not protected. Its songs.dta's game_origin, as ForgeTool and the
+// game write it, in `origin`; empty when it names none.
+bool CanRebuild(const fs::path& unpacked, std::string& origin, std::string& error) {
+  std::error_code ec;
+  std::ifstream dta(unpacked / "songs" / "songs.dta", std::ios::binary);
+  int songs = 0;
+  for (fs::recursive_directory_iterator it(unpacked / "songs", ec), end; !ec && it != end; it.increment(ec)) {
+    if (Lower(Utf8Of(it->path().extension())) != ".mogg") continue;
+    ++songs;
+    std::ifstream mogg(it->path(), std::ios::binary);
+    char kind[4] = {};
+    if (!mogg.read(kind, 4) || std::memcmp(kind, "\x0A\0\0\0", 4) != 0) {
+      error = "its audio is protected";
+      return false;
+    }
+  }
+  if (!dta || songs != 1) {
+    error = !dta || songs == 0 ? "it has no song Onyx can read" : "it has several songs; only single songs can be made anew";
+    return false;
+  }
+  // ('game_origin' 'rb2_dlc') or (game_origin rb2_dlc); a line's comment begins with ;
+  std::string text;
+  for (std::string line; std::getline(dta, line);) text += line.substr(0, line.find(';')) + " ";
+  static const std::regex kOrigin(R"(\(\s*'?game_origin'?\s+['"]?([A-Za-z0-9_]{1,17})['"]?\s*\))");
+  if (std::smatch found; std::regex_search(text, found, kOrigin)) origin = Lower(found[1].str());
+  if (origin == "rb2_dlc") origin = "rb1_dlc";  // the game has one source for both
+  return true;
+}
+
+// The song's package made anew in `folder`, empty with `error` set.
+fs::path RebuildPackage(const fs::path& onyx, const fs::path& source, const fs::path& folder, const fs::path& log,
+                        const std::atomic<bool>& cancel, std::string& origin, std::string& error) {
+  if (onyx.empty()) {
+    error = "Onyx is not next to the launcher (its onyx folder)";
+    return {};
+  }
+  std::error_code ec;
+  // From a copy with a plain name (see RunForgeTool's Clone Hero songs).
+  const fs::path input = folder / "input_rb3con", unpacked = folder / "unpacked", project = folder / "project";
+  fs::copy_file(source, input, fs::copy_options::overwrite_existing, ec);
+  if (ec) {
+    error = ec.message();
+    return {};
+  }
+  const auto run = [&](const std::vector<fs::path>& paths, const std::vector<std::string>& words) {
+    if (cancel) return false;
+    if (RunOnyx(onyx, paths, words, log, cancel, error) == 0) return true;
+    if (error.empty()) error = ErrorFromLog(log);
+    return false;
+  };
+  if (!run({input, unpacked}, {"extract", "@0", "--to", "@1"}) || !CanRebuild(unpacked, origin, error)) return {};
+  fs::remove_all(unpacked, ec);
+  if (!run({input, project}, {"import", "@0", "--to", "@1"})) return {};
+  const std::string target = UseRb3Target(project / "song.yml", error);
+  const fs::path package = folder / "song_rb3con";
+  if (target.empty() || !run({project / "song.yml", package}, {"build", "@0", "--target", target, "--to", "@1"})) return {};
+  if (!fs::is_regular_file(package, ec)) {
+    error = "Onyx made no package";
+    return {};
+  }
+  return package;
+}
+
 // The song folder ForgeTool made in `folder`: the one with sce_sys\param.sfo.
 fs::path MadeSongFolder(const fs::path& folder) {
   std::error_code ec;
@@ -943,7 +1041,7 @@ bool ChangeSongOrigin(const fs::path& exe_dir, const std::string& folder, const 
   // The add-on: in the DLC folder or the disabled one, at the top or in a source's folder.
   fs::path at, top_of;
   std::error_code ec;
-  for (const fs::path& top : {DlcFolder(exe_dir), DisabledDlcFolder(exe_dir)}) {
+  for (const fs::path& top : AddOnFolders(exe_dir)) {
     if (fs::is_directory(top / name, ec)) {
       at = top / name;
     } else {
@@ -1010,6 +1108,7 @@ void Conversion::Run(fs::path onyx, fs::path work, fs::path output) { RunForgeTo
 // folder (addcont\<title ID>, page_convert.cpp's ConvertOutput), installed like any other add-on.
 void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output) {
   const auto start = std::chrono::steady_clock::now();
+  const fs::path exe_dir = forgetool.parent_path().parent_path();  // (its forgetool folder is next to the launcher: OnyxProgram)
   std::error_code ec;
   fs::create_directories(output, ec);
   size_t count;
@@ -1051,7 +1150,7 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
     // encoded, its venue and lip-sync made by Onyx), and that package into the add-on as any rb3con.
     fs::path package = source.path;
     if (!source.con) {
-      const fs::path onyx = OnyxCommandLine(output.parent_path().parent_path());
+      const fs::path onyx = OnyxCommandLine(exe_dir);
       const fs::path onyx_log = folder / "onyx.log";
       const fs::path project = folder / "project";
       {
@@ -1091,6 +1190,11 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
           Log("convert: %s: no venue made: %s", source.Label().c_str(), venue_error.c_str());
         }
 #endif
+        if (code == 0) {
+          if (const size_t notes = FixFiveLaneDrums(source.path, project / "notes.mid")) {
+            Log("convert: %s: %d five-lane drum notes put in their lanes", source.Label().c_str(), int(notes));
+          }
+        }
       }
       package = folder / "song_rb3con";
       if (code == 0 && !cancel_) {
@@ -1138,10 +1242,50 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
     words.push_back("@0");
     words.push_back("@1");
     if (code == 0 && !cancel_) code = RunOnyx(forgetool, paths, words, log, cancel_, error);
-    const fs::path song = code == 0 ? MadeSongFolder(made_in) : fs::path();
+    fs::path song = code == 0 ? MadeSongFolder(made_in) : fs::path();
     if (code == 0 && song.empty()) {
       code = 1;
       error = "ForgeTool made no song folder";
+    }
+    bool rebuilt = false;
+    // (-1: ForgeTool did not start, which another package does not change.)
+    if (source.con && code != 0 && code != -1 && !cancel_) {
+      const std::string first = error.empty() ? ErrorFromLog(log) : error;
+      Log("convert: %s: ForgeTool failed (%d): %s; Onyx makes its package anew", source.Label().c_str(), code, first.c_str());
+      SetSong(i, SongState::kImporting);
+      const fs::path onyx_log = folder / "onyx.log", again_log = folder / "forgetool_again.log", again = folder / "again";
+      std::string why, own_origin;
+      package = RebuildPackage(OnyxCommandLine(exe_dir), source.path, folder, onyx_log, cancel_,
+                               own_origin, why);
+      if (!package.empty() && !cancel_) {
+        SetSong(i, SongState::kBuilding);
+        fs::create_directories(again, ec);
+        words = {"con2folder", "--16-char-id"};
+        if (const std::string& given = origin.empty() ? own_origin : origin; !given.empty()) {
+          words.push_back("--origin");
+          words.push_back(given);
+        }
+        words.push_back("@0");
+        words.push_back("@1");
+        code = RunOnyx(forgetool, {package, again}, words, again_log, cancel_, why);
+        song = code == 0 ? MadeSongFolder(again) : fs::path();
+        if (code != 0 && why.empty()) why = ErrorFromLog(again_log);
+        if (code == 0 && song.empty()) {
+          code = 1;
+          why = "ForgeTool made no song folder of it";
+        }
+      }
+      rebuilt = code == 0;
+      // Its ID comes from its name, which Onyx may have changed: never over a song that is there.
+      if (rebuilt && !FindAddOnAnywhere(exe_dir, song.filename()).empty()) {
+        code = 1;
+        why = "a song with its ID (" + Utf8Of(song.filename()) + ") is in the add-ons already, and stays";
+      }
+      error = code == 0 ? std::string() : first + ". Rebuilding it with Onyx: " + why;
+      // (The logs stay with a song that failed.)
+      if (code != 0) {
+        for (const char* big : {"input_rb3con", "unpacked", "project", "song_rb3con", "again"}) fs::remove_all(folder / big, ec);
+      }
     }
     if (cancel_) {
       Log("convert: %s: stopped", source.Label().c_str());
@@ -1157,16 +1301,27 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
       return;
     }
     if (!source.con) KeepExpertPlusChart(source.path, song);
+    if (const int keys = AddKeysCharts(package, song, folder, [&](const fs::path& midi, const fs::path& chart) {
+          std::string why;
+          return !cancel_ && RunOnyx(forgetool, {midi, chart}, {"mid2rbmid", "@0", "@1"}, folder / "keys.log", cancel_, why) == 0 &&
+                 fs::is_regular_file(chart, ec);
+        })) {
+      Log("convert: %s: %d with keys", source.Label().c_str(), keys);
+    }
     WriteCharter(song, source.charter);
     std::lock_guard install(install_mutex);  // one song at a time into the add-ons folder
     // Copied as <name>.part first, so that the DLC page never reads a song half written; a song converted again
     // replaces its earlier folder, wherever it was. Each song goes in its source's folder (addcont\CUSA02084\Hazbin
     // Hotel\ROBHAZBS2BAD3660), named as the game names the source; the game reads add-ons one folder down.
     const std::string name = Utf8Of(song.filename());
-    const fs::path exe_dir = output.parent_path().parent_path();
-    const fs::path group = output / SourceFolderName(SourceName(exe_dir, SongOrigin(song)));
-    const fs::path target = group / song.filename();
-    for (const fs::path& top : {output, DisabledDlcFolder(exe_dir)}) {
+    fs::path target = output / SourceFolderName(SourceName(exe_dir, SongOrigin(song))) / song.filename();
+    // In the player's own folder one that is there is replaced where it is: how that folder is ordered is theirs.
+    const bool own = output != DlcFolder(exe_dir);
+    if (own) {
+      if (const fs::path there = FindAddOn(output, song.filename()); !there.empty()) target = there;
+    }
+    const fs::path group = target.parent_path();
+    for (const fs::path& top : {DlcFolder(exe_dir), DisabledDlcFolder(exe_dir)}) {
       std::error_code old_ec;
       if (top / song.filename() != target) fs::remove_all(top / song.filename(), old_ec);
       for (const auto& other : fs::directory_iterator(top, old_ec)) {
@@ -1198,6 +1353,10 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
     Log("convert: %s -> %s in %.1f s", source.Label().c_str(), name.c_str(),
         std::chrono::duration<double>(std::chrono::steady_clock::now() - song_start).count());
     SetSong(i, SongState::kDone, name);
+    if (rebuilt) {
+      std::lock_guard lock(mutex_);
+      progress_.songs[i].rebuilt = true;
+    }
   };
   const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
   const size_t workers = std::min<size_t>(count, std::clamp(cores / 2, 1u, 6u));

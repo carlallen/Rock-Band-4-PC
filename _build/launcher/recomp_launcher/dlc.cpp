@@ -979,6 +979,7 @@ bool TakenAsDlc(const PackageInfo& info) {
 // folder, UTF-8.
 struct LibrarySettings {
   std::filesystem::path folder;
+  bool install = false;       // what is installed and converted goes there ("install=1")
   std::set<std::string> on;   // turned on although the game does not read them
   std::set<std::string> off;  // turned off although it does
 };
@@ -1000,6 +1001,8 @@ LibrarySettings ReadLibrarySettings(const std::filesystem::path& exe_dir) {
     while (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.rfind("folder=", 0) == 0) {
       settings.folder = WideFromUtf8(line.substr(7));
+    } else if (line == "install=1") {
+      settings.install = true;
     } else if (line.rfind("on=", 0) == 0) {
       settings.on.insert(line.substr(3));
     } else if (line.rfind("off=", 0) == 0) {
@@ -1015,6 +1018,7 @@ void WriteLibrarySettings(const std::filesystem::path& exe_dir, const LibrarySet
   std::ofstream file(LibrarySettingsPath(exe_dir), std::ios::binary | std::ios::trunc);
   file << "# The DLC page's folder and the player's choices (paths in the folder).\r\n";
   file << "folder=" << Utf8(settings.folder.wstring()) << "\r\n";
+  if (settings.install) file << "install=1\r\n";
   for (const std::string& name : settings.on) file << "on=" << name << "\r\n";
   for (const std::string& name : settings.off) file << "off=" << name << "\r\n";
 }
@@ -1620,7 +1624,86 @@ std::filesystem::path DlcLibraryFolder(const std::filesystem::path& exe_dir) {
 void SetDlcLibraryFolder(const std::filesystem::path& exe_dir, const std::filesystem::path& folder) {
   LibrarySettings settings = ReadLibrarySettings(exe_dir);
   settings.folder = folder;
+  if (folder.empty()) settings.install = false;
   WriteLibrarySettings(exe_dir, settings);
+}
+
+std::vector<PackageFile> ReadPackageFiles(const std::filesystem::path& path, const std::string& extension) {
+  std::vector<PackageFile> files;
+  std::ifstream file(path, std::ios::binary);
+  std::array<uint8_t, kHeaderBytes> header{};
+  if (!file.read(reinterpret_cast<char*>(header.data()), header.size()) || !IsPackage(header.data()) ||
+      ReadU32(&header[kVolumeTypeOffset]) != 0) {
+    return files;
+  }
+  const uint32_t header_size = ReadU32(&header[kHeaderSizeOffset]);
+  const uint8_t* descriptor = &header[kVolumeDescriptorOffset];
+  const uint32_t tables_per_level = (descriptor[2] & 1) ? 1 : 2;
+  const uint32_t table_blocks = std::min(uint32_t(descriptor[3] | descriptor[4] << 8), 1024u);
+  const std::string table = ReadPackageFile(file, header_size, tables_per_level,
+                                            uint32_t(descriptor[5] | descriptor[6] << 8 | descriptor[7] << 16),
+                                            table_blocks * kBlockSize, false, table_blocks * kBlockSize);
+  for (size_t at = 0; at + kDirectoryEntryBytes <= table.size(); at += kDirectoryEntryBytes) {
+    const uint8_t* entry = reinterpret_cast<const uint8_t*>(table.data()) + at;
+    if (!entry[0] || (entry[40] & 0x80)) continue;
+    std::string name(reinterpret_cast<const char*>(entry), std::min<size_t>(entry[40] & 0x3F, 40));
+    for (char& c : name) c = char(std::tolower(uint8_t(c)));
+    if (!name.ends_with(extension)) continue;
+    const uint32_t size = ReadU32(&entry[52]);
+    if (size > kMaxSongsDtaBytes) continue;
+    file.clear();
+    PackageFile found{name, ReadPackageFile(file, header_size, tables_per_level,
+                                            uint32_t(entry[47] | entry[48] << 8 | entry[49] << 16), size,
+                                            (entry[40] & 0x40) != 0, size)};
+    if (found.data.size() == size) files.push_back(std::move(found));
+  }
+  return files;
+}
+
+bool InstallsToLibrary(const std::filesystem::path& exe_dir) {
+  const LibrarySettings settings = ReadLibrarySettings(exe_dir);
+  return settings.install && !settings.folder.empty();
+}
+
+void SetInstallsToLibrary(const std::filesystem::path& exe_dir, bool on) {
+  LibrarySettings settings = ReadLibrarySettings(exe_dir);
+  settings.install = on && !settings.folder.empty();
+  WriteLibrarySettings(exe_dir, settings);
+}
+
+std::filesystem::path InstallFolder(const std::filesystem::path& exe_dir, bool* ready) {
+  const LibrarySettings settings = ReadLibrarySettings(exe_dir);
+  const bool library = settings.install && !settings.folder.empty();
+  std::error_code ec;
+  if (ready) *ready = !library || std::filesystem::is_directory(settings.folder, ec);
+  return library ? settings.folder : DlcFolder(exe_dir);
+}
+
+std::vector<std::filesystem::path> AddOnFolders(const std::filesystem::path& exe_dir) {
+  std::vector<std::filesystem::path> folders = {DlcFolder(exe_dir), DisabledDlcFolder(exe_dir)};
+  std::error_code ec;
+  const std::filesystem::path library = DlcLibraryFolder(exe_dir);
+  // (The game's own can be chosen as the player's too.)
+  if (!library.empty() && !std::filesystem::equivalent(library, folders[0], ec)) folders.push_back(library);
+  return folders;
+}
+
+std::filesystem::path FindAddOn(const std::filesystem::path& top, const std::filesystem::path& name) {
+  std::error_code ec;
+  if (name.empty()) return {};
+  if (std::filesystem::is_directory(top / name, ec)) return top / name;
+  for (std::filesystem::directory_iterator it(top, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code inner;
+    if (std::filesystem::is_directory(it->path() / name, inner)) return it->path() / name;
+  }
+  return {};
+}
+
+std::filesystem::path FindAddOnAnywhere(const std::filesystem::path& exe_dir, const std::filesystem::path& name) {
+  for (const std::filesystem::path& top : AddOnFolders(exe_dir)) {
+    if (std::filesystem::path found = FindAddOn(top, name); !found.empty()) return found;
+  }
+  return {};
 }
 
 DlcLibrary ScanDlcLibrary(const std::filesystem::path& exe_dir) {
@@ -1649,6 +1732,10 @@ DlcLibrary ScanDlcLibrary(const std::filesystem::path& exe_dir) {
       std::error_code dir_ec;
       if (!it->is_directory(dir_ec)) continue;
       if (it.depth() >= 3) it.disable_recursion_pending();
+      if (it->path().extension() == ".part") {  // one being installed
+        it.disable_recursion_pending();
+        continue;
+      }
       AddonInfo info;
       info.stamp = AddonStamp(it->path());
       if (info.stamp.empty()) continue;
@@ -1788,7 +1875,10 @@ std::vector<DlcPackage> FindDlcPackages(const std::filesystem::path& path, const
   for (DlcPackage& p : result) {
 #ifdef GAME_PS4_TITLE_ID
     // A PlayStation 4 add-on is installed in its label's folder.
-    p.installed = std::filesystem::exists(installed / WideFromUtf8(p.file_name) / "sce_sys" / "param.sfo", ec);
+    // (One in the player's own folder is there for the game as well.)
+    const std::filesystem::path library = DlcLibraryFolder(exe_dir);
+    p.installed = std::filesystem::exists(installed / WideFromUtf8(p.file_name) / "sce_sys" / "param.sfo", ec) ||
+                  (!library.empty() && std::filesystem::exists(FindAddOn(library, WideFromUtf8(p.file_name)) / "sce_sys" / "param.sfo", ec));
 #else
     p.installed = std::filesystem::is_directory(installed / p.path.filename(), ec) ||
                   std::filesystem::is_directory(disabled / p.path.filename(), ec);
@@ -1835,7 +1925,7 @@ void DlcInstall::Reset() {
 
 void DlcInstall::Run(std::filesystem::path exe_dir, std::vector<DlcPackage> packages) {
   std::filesystem::path game = exe_dir / game::kRecompExecutable;
-  std::filesystem::path dlc_folder = DlcFolder(exe_dir);
+  std::filesystem::path dlc_folder = InstallFolder(exe_dir);
   uint64_t base = 0;
   for (size_t i = 0; i < packages.size(); ++i) {
     const DlcPackage& package = packages[i];
@@ -1855,7 +1945,8 @@ void DlcInstall::Run(std::filesystem::path exe_dir, std::vector<DlcPackage> pack
     const std::string install_arg = "--install_addon=" + package.path.string();
     const std::string to_arg = "--extract_game_package_to=" + dlc_folder.string();
     const std::wstring install_args = L"\"--install_addon=" + package.path.wstring() +
-                                      L"\" \"--extract_game_package_to=" + dlc_folder.wstring() + L"\"";
+                                      L"\" \"--extract_game_package_to=" + dlc_folder.wstring() +
+                                      (dlc_folder.has_relative_path() ? L"\"" : L".\"");  // "F:\" would not end there
 #else
     std::wstring folder = package.path.filename().wstring();
     std::filesystem::path header = HeaderPath(exe_dir, folder);

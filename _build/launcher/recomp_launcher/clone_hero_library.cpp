@@ -105,12 +105,24 @@ void SaveIndex(const fs::path& exe_dir, const Index& index) {
   fs::rename(part, path, ec);
 }
 
+std::string ReadMark(const fs::path& addon, Entry& entry);  // below
+
 // A song's add-on, wherever the game's add-ons folders have it (addcont\<title ID>\<source>\<folder>), and its stems
 // (not when the song was just made again).
 void RemoveSong(const fs::path& exe_dir, const std::string& song, const std::string& folder, bool stems = true) {
   std::error_code ec;
   if (!folder.empty()) {
     const fs::path name = PathOfUtf8(folder);
+    // In the player's own folder only what the launcher made there: it has its mark, or all goes there.
+    if (const fs::path own = DlcLibraryFolder(exe_dir); !own.empty()) {
+      Entry mark;
+      const fs::path addon = FindAddOn(own, name);
+      if (!addon.empty() && (InstallsToLibrary(exe_dir) || !ReadMark(addon, mark).empty())) {
+        const fs::path group = addon.parent_path();
+        fs::remove_all(addon, ec);
+        if (group != own && fs::is_empty(group, ec)) fs::remove(group, ec);
+      }
+    }
     for (const fs::path& top : {DlcFolder(exe_dir), DisabledDlcFolder(exe_dir)}) {
       fs::remove_all(top / name, ec);
       for (fs::directory_iterator it(top, ec), end; !ec && it != end; it.increment(ec)) {
@@ -251,7 +263,7 @@ CloneHeroScan ScanCloneHero(const fs::path& exe_dir, bool remove_others) {
   }
   // Where each add-on made is, for the names of the charters: songs made before had none.
   std::map<std::string, fs::path> made;
-  for (const fs::path& top : {DlcFolder(exe_dir), DisabledDlcFolder(exe_dir)}) {
+  for (const fs::path& top : AddOnFolders(exe_dir)) {
     for (fs::directory_iterator group(top, ec), end; !ec && group != end; group.increment(ec)) {
       std::error_code inner;
       if (fs::exists(group->path() / "sce_sys" / "param.sfo", inner)) {

@@ -90,7 +90,14 @@ void App::ProfilesPage(const ImRect& window) {
     auto score = profile_gamerscores_.find(profile.id);
     std::snprintf(level, sizeof(level), t_.level,
                   is_current ? Totals().Level() : score != profile_gamerscores_.end() ? int(score->second / 100) + 1 : 1);
-    const std::string used = is_current ? std::string(t_.in_use) : Capitalized(WhenText(profile.last_used));
+    std::string used = is_current ? std::string(t_.in_use) : Capitalized(WhenText(profile.last_used));
+#ifdef GAME_PS4_TITLE_ID
+    if (const int player = PlayerOf(profile.id)) {
+      char text[32];
+      std::snprintf(text, sizeof(text), t_.controls_player_n, std::to_string(player).c_str());
+      used = text;
+    }
+#endif
     LabelCenter(kSub, cx, cy, ink::kWarmQuiet,
                 Ellipsize(kSub, std::string(level) + " \xC2\xB7 " + used, width - Px(40.0f)));
     // At the foot, what it is (the current one) or what A does.
@@ -172,6 +179,9 @@ void App::ProfilesPage(const ImRect& window) {
     y += h + Px(22.0f);
   };
   if (store_.read_only) note(Icon::kLock, ink::kYellow, t_.profiles_newer);
+#ifdef GAME_PS4_TITLE_ID
+  note(Icon::kGamepad, ink::kWarmNote, t_.profiles_players);
+#endif
   note(Icon::kInfo, ink::kWarmNote, t_.profiles_shared);
 }
 

@@ -204,7 +204,8 @@ void App::RegisterThisGame() {
   profiles::RegisterGame(store_, info);
   profiles::SaveGameIcon(store_, game::kTitleId, game_icon_png_);
 #ifdef GAME_PS4_TITLE_ID
-  ExportTrophies(exe_dir_, store_);
+  FitPlayerProfiles();
+  ExportTrophies(exe_dir_, store_, ProfileHome(store_.current));
 #else
   profiles::CopyAchievementList(store_, game::kTitleId, AchievementsFolder(exe_dir_));
 #endif
@@ -481,6 +482,10 @@ void App::SwitchProfile(const std::string& id) {
   if (store_.read_only || id == store_.current) {
     return;
   }
+  // The profile was another player's: that player takes the one used until now.
+  if (const int player = PlayerOf(id); player > 1) {
+    settings_.o.player_profiles[size_t(player - 1)] = store_.current;
+  }
   store_.current = id;
   if (profiles::Profile* profile = store_.Find(id)) {
     profile->last_used = Now();
@@ -488,6 +493,7 @@ void App::SwitchProfile(const std::string& id) {
   }
   profiles::Save(store_, RECOMP_LAUNCHER_VERSION_STR);
   profile_notice_.clear();
+  Changed();  // whose name and saves the game takes
   // The Achievements page and the profile pages are the new profile's.
   LoadAchievements();
   LoadProfileGames();

@@ -477,6 +477,23 @@ Profile* Create(Store& store, std::string_view name, std::string_view avatar, in
   return &store.profiles.back();
 }
 
+bool Recycle(const fs::path& folder) {
+#ifndef _WIN32
+  // The desktop's trash (~/.local/share/Trash).
+  return posix::MoveToTrash(folder);
+#else
+  // The Recycle Bin: SHFileOperation takes a list of paths ended by two zeros.
+  std::wstring from = folder.wstring();
+  from.push_back(L'\0');
+  from.push_back(L'\0');
+  SHFILEOPSTRUCTW operation = {};
+  operation.wFunc = FO_DELETE;
+  operation.pFrom = from.c_str();
+  operation.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+  return SHFileOperationW(&operation) == 0 && !operation.fAnyOperationsAborted;
+#endif
+}
+
 bool Delete(Store& store, std::string_view id, std::string_view writer) {
   if (store.read_only || store.profiles.size() < 2) {
     return false;
@@ -485,24 +502,9 @@ bool Delete(Store& store, std::string_view id, std::string_view writer) {
   if (it == store.profiles.end()) {
     return false;
   }
-#ifndef _WIN32
-  // The desktop's trash (~/.local/share/Trash).
-  if (!posix::MoveToTrash(it->folder)) {
+  if (!Recycle(it->folder)) {
     return false;
   }
-#else
-  // The Recycle Bin: SHFileOperation takes a list of paths ended by two zeros.
-  std::wstring from = it->folder.wstring();
-  from.push_back(L'\0');
-  from.push_back(L'\0');
-  SHFILEOPSTRUCTW operation = {};
-  operation.wFunc = FO_DELETE;
-  operation.pFrom = from.c_str();
-  operation.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
-  if (SHFileOperationW(&operation) != 0 || operation.fAnyOperationsAborted) {
-    return false;
-  }
-#endif
   bool was_current = store.current == it->id;
   store.profiles.erase(it);
   if (was_current) {

@@ -514,7 +514,7 @@ extern "C" __declspec(dllexport) int __cdecl GXNovaRun(const GXNovaStart* start)
       SDL_GetWindowSizeInPixels(window, &w, &h);
       o.ui_size = {int(float(w) / dpi_scale + 0.5f), int(float(h) / dpi_scale + 0.5f)};
     }
-    app.settings().profile_name = app.CurrentProfileName();
+    app.FitPlayerProfiles();
     return launcher::SaveOptions(app.settings());
   };
   launcher::OpenControllers();

@@ -235,9 +235,14 @@ void App::OfficialDlcBoard(const ImRect& window) {
   }
 #endif
   const ImRect card(ImVec2(left, y + Px(22.0f)), ImVec2(right, y + Px(22.0f + 114.0f)));
+  float card_bottom = card.Max.y;
+#ifdef GAME_PS4_TITLE_ID
+  if (has_folder) card_bottom += Px(62.0f);  // the row under a line: what goes there, and the folder forgotten
+#endif
   {
-    FillRect(card, Hex(0xFFFFFF, 9), 18.0f);
-    StrokeRect(card, Hex(0xFFFFFF, 22), 18.0f);
+    const ImRect whole(card.Min, ImVec2(card.Max.x, card_bottom));
+    FillRect(whole, Hex(0xFFFFFF, 9), 18.0f);
+    StrokeRect(whole, Hex(0xFFFFFF, 22), 18.0f);
     const float cy = card.GetCenter().y;
     const ImRect tile(ImVec2(card.Min.x + Px(24.0f), cy - Px(26.0f)), ImVec2(card.Min.x + Px(76.0f), cy + Px(26.0f)));
     FillRect(tile, Fade(col::kAccent, 0.16f), 12.0f);
@@ -318,6 +323,59 @@ void App::OfficialDlcBoard(const ImRect& window) {
     const float sub_cy = card.Min.y + Px(84.0f);
     draw->AddCircleFilled(ImVec2(tx + Px(4.0f), sub_cy), Px(4.0f), dot, 16);
     LabelMid(kSub, tx + Px(16.0f), sub_cy, ink::kWarmQuiet, Ellipsize(kSub, sub, tw - Px(16.0f)));
+#ifdef GAME_PS4_TITLE_ID
+    if (has_folder) {
+      FillRect(ImRect(ImVec2(card.Min.x, card.Max.y), ImVec2(card.Max.x, card.Max.y + Snap(Px(1.0f)))), Hex(0xFFFFFF, 20));
+      const float row_cy = (card.Max.y + card_bottom) * 0.5f;
+      // What is being installed or converted goes on to where it began.
+      const bool busy = installing || conversion_.Get().state == Conversion::State::kRunning ||
+                        clone_hero_conversion_.Get().state == Conversion::State::kRunning || clone_hero_scan_.valid();
+      PillSpec remove = spec;
+      remove.icon = Icon::kTrash;
+      remove.height = 40.0f;
+      remove.font = 16.0f;
+      remove.pad = 18.0f;
+      const float remove_left = card.Max.x - Px(22.0f) - PillWidth(remove, t_.dlc_remove_folder);
+      const ItemState removing = PillButton("##dlc_remove_folder", ImVec2(remove_left, row_cy - Px(20.0f)), remove,
+                                            t_.dlc_remove_folder, !scanning && !busy);
+      const ImGuiID remove_id = ImGui::GetItemID();
+      choose("f", removing, remove_id);
+      if (removing.pressed) {
+        char text[1024];
+        std::snprintf(text, sizeof(text), t_.dlc_remove_folder_text, Utf8Path(dlc_library_->folder).c_str());
+        AskConfirm(t_.dlc_remove_folder_title, text,
+                   t_.dlc_remove_folder, [this] {
+                     SetDlcLibraryFolder(exe_dir_, {});
+                     ReadDlcLibrary();
+                   }, Icon::kFolder);
+      }
+      // The box and its words, one thing to press.
+      static int read_at = -1;  // the choice is in a file: read again twice a second
+      static bool to_library = false;
+      if (const int now = int(ImGui::GetTime() * 2.0); now != read_at) read_at = now, to_library = InstallsToLibrary(exe_dir_);
+      const ImRect hit(ImVec2(tile.Min.x - Px(8.0f), row_cy - Px(21.0f)), ImVec2(remove_left - Px(16.0f), row_cy + Px(21.0f)));
+      const ItemState tick = Item("##dlc_install_there", hit, !busy);
+      const ImGuiID tick_id = ImGui::GetItemID();
+      choose("f", tick, tick_id);
+      if (tick.focused) StrokeRect(hit, col::kAccent, 12.0f, 2.0f);
+      else if (tick.hovered) FillRect(hit, Hex(0xFFFFFF, 10), 12.0f);
+      const ImRect box(ImVec2(tile.Min.x, row_cy - Px(12.0f)), ImVec2(tile.Min.x + Px(24.0f), row_cy + Px(12.0f)));
+      if (to_library) {
+        FillRect(box, col::kAccent, 6.0f);
+        DrawIcon(Icon::kCheck, ImVec2(box.Min.x + Px(3.0f), box.Min.y + Px(3.0f)), 18.0f, Hex(0x14100C, 255), 2.6f);
+      } else {
+        StrokeRect(box, ink::kWarmOff, 6.0f, 2.0f);
+      }
+      LabelMid(kSub, box.Max.x + Px(14.0f), row_cy, busy ? ink::kWarmOff : ink::kWarm,
+               Ellipsize(kSub, t_.dlc_install_there, hit.Max.x - Px(8.0f) - box.Max.x - Px(14.0f)));
+      if (tick.pressed) {
+        SetInstallsToLibrary(exe_dir_, !to_library);
+        read_at = -1;
+        StartCloneHeroScan();  // songs that waited for the drive
+      }
+      if (!busy) nav.push_back({tick_id, scanning ? tick_id : remove_id});
+    }
+#endif
   }
 
   // --- The packages, by game ---
@@ -385,7 +443,7 @@ void App::OfficialDlcBoard(const ImRect& window) {
   });
 
   // "YOUR DLC", and how they are grouped.
-  y = card.Max.y + Px(30.0f);
+  y = card_bottom + Px(30.0f);
   {
     constexpr Type kLabel{Font::kMonoBold, 13, 0.16f};
     constexpr Type kNote{Font::kUiRegular, 16};

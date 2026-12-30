@@ -138,6 +138,10 @@ void App::InstallDlcPackages(std::vector<std::string> paths) {
   }
   dlc_install_note_.clear();
   dlc_install_.Reset();
+  if (bool ready = true; InstallFolder(exe_dir_, &ready), !ready) {
+    dlc_install_note_ = t_.dlc_library_unavailable;
+    return;
+  }
   std::filesystem::path exe_dir = exe_dir_;
   dlc_search_ = std::async(std::launch::async, [paths, exe_dir] {
     std::vector<DlcPackage> found;

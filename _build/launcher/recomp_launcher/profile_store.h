@@ -90,6 +90,8 @@ Store Load();
 // a read-only store or an error.
 bool Save(const Store& store, std::string_view writer);
 bool SaveProfile(const Store& store, const Profile& profile);
+// A folder to the Recycle Bin (the desktop's trash on Linux). False when it was not moved.
+bool Recycle(const std::filesystem::path& folder);
 // A new profile with its folder, made current; null on a read-only store or an error.
 Profile* Create(Store& store, std::string_view name, std::string_view avatar, int color, std::string_view writer);
 // The profile's folder sent to the Recycle Bin (its saves with it) and its entry dropped; the current one becomes the

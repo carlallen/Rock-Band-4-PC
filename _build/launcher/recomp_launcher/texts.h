@@ -511,6 +511,10 @@ struct Texts {
   const char* dlc_library_found;  // %d packages, %d the game reads
   const char* dlc_library_unavailable;
   const char* dlc_change_folder;
+  const char* dlc_remove_folder;        // the folder forgotten, its songs left where they are
+  const char* dlc_remove_folder_title;
+  const char* dlc_remove_folder_text;   // %s: the folder
+  const char* dlc_install_there;        // the box: what is installed and converted goes into that folder
   const char* dlc_in_folder;  // after a package's size
   // An extracted copy of a package of the DLC folder (launchers before 3.16) and removing them.
   const char* dlc_copy_note;
@@ -958,6 +962,7 @@ struct Texts {
   const char* convert_importing;
   const char* convert_building;
   const char* convert_done;  // %s: the package's file
+  const char* convert_rebuilt;  // after that: an Xbox 360 song whose package Onyx made anew
   const char* convert_failed;  // %s: Onyx's message
   const char* convert_skipped;
   const char* convert_summary;  // %d made, %d songs
@@ -1052,6 +1057,12 @@ struct Texts {
   const char* controls_player_desc =
       "Which player this controller is in the game. Giving it a player another controller had moves that one to the "
       "next free player.";
+  const char* controls_profile = "Profile";
+  const char* controls_profile_none = "None";
+  const char* controls_profile_desc =
+      "Whose profile player %s plays with: the name in the game, the saves and the trophies. Profiles another player has "
+      "are not listed. Make more with the avatar at the top.";
+  const char* profiles_players = "Player 1 plays with the current profile. Give players 2 to 4 theirs in Controls.";
   const char* controls_instrument_desc = "What player %s plays in the game: Vocals (a controller), Guitar or Drums.";
   const char* controls_auto_strum_desc = "On, pressing a fret plays the note: no strumming needed.";
   const char* controls_auto_strum_guitar = "Only for a player who plays Guitar.";

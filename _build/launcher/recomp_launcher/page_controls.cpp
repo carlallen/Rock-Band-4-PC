@@ -2088,9 +2088,44 @@ void App::KeyboardPlayerRows(std::vector<ControlRow>& rows) {
   PlayerRows(KeyboardPlayer(), rows);
 }
 
+// Whose profile player `player` (1-4) plays with: the current one for player 1, one of the others or none for the rest.
+void App::ProfileRow(int player, std::vector<ControlRow>& rows) {
+  if (!store_.Current()) return;
+  ControlRow row;
+  row.kind = ControlRow::Kind::kChoice;
+  row.id = "profile";
+  row.label = t_.controls_profile;
+  row.desc = Format(t_.controls_profile_desc, std::to_string(player));
+  std::vector<std::string> ids;
+  if (player > 1) {
+    ids.emplace_back();
+    row.values.push_back(t_.controls_profile_none);
+    row.default_index = 0;
+  }
+  for (const profiles::Profile& profile : store_.profiles) {
+    const int of = PlayerOf(profile.id);
+    if (of && of != player) continue;  // another player's
+    if (of == player) row.index = int(ids.size());
+    ids.push_back(profile.id);
+    row.values.push_back(profile.name);
+  }
+  row.locked = ids.size() < 2 || (player == 1 && store_.read_only);
+  row.apply = [this, player, ids](int index) {
+    if (index < 0 || size_t(index) >= ids.size()) return;
+    if (player == 1) {
+      SwitchProfile(ids[size_t(index)]);
+    } else {
+      settings_.o.player_profiles[size_t(player - 1)] = ids[size_t(index)];
+      Changed();
+    }
+  };
+  rows.push_back(std::move(row));
+}
+
 // A PlayStation 4 game's rows of player `player` (1-4; game.h's rb4_player<N>_instrument and _auto_strum): what it plays
 // in the game, and auto strum while that is a guitar.
 void App::PlayerRows(int player, std::vector<ControlRow>& rows) {
+  ProfileRow(player, rows);
   Options& o = settings_.o;
   const game::GameTexts& own = game::GameTextsFor(language_);
   const int instrument = PlayerChoice(player, "instrument");

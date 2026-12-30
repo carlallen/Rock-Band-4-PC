@@ -1,0 +1,99 @@
+From 6da7d6ec3c8c9612d149f3f754dfb9d37f613216 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 21:00:04 -0500
+Subject: [PATCH] drum fills: a fill that ends where the song has two other
+ notes for the hands no longer makes three
+
+---
+ src/rb4native/host/play_options.cpp | 65 +++++++++++++++++++++++++++++
+ 1 file changed, 65 insertions(+)
+
+diff --git a/src/rb4native/host/play_options.cpp b/src/rb4native/host/play_options.cpp
+index fd523e63..610030ee 100644
+--- a/src/rb4native/host/play_options.cpp
++++ b/src/rb4native/host/play_options.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <bit>
+ #include <cstring>
+ #include <fstream>
+ #include <unordered_map>
+@@ -292,9 +293,73 @@ SYSV void MakeTrack(u8* song, s32 track, s32 unk_1) {
+     Log("Two Guitars: the bass has the guitar's notes");
+ }
+ 
++// ---- The drum fills' ends ----
++// While a song loads, 1220a40 puts the notes of the game's own fills among the drums' (dynamicdrumfills.mid), each fill
++// ending on the green cymbal that starts Overdrive. Where the song has two other notes for the hands there, that made
++// three. Of these the one that is not the snare, or the right one of two, is that cymbal now: as many notes, and the
++// same points.
++constexpr u64 kAddFills = 0x1220A40, kTrackOfType = 0x8FB290;
++
++struct GemList {
++    struct Gem {
++        float ms;
++        s32 tick;
++        u8 unk_08[8];
++        u32 lanes; // 1 the kick, 2 the snare, 4 yellow, 8 blue, 16 green
++        u16 flags; // 8: a cymbal
++        u16 unk_16;
++    };
++    u64 unk_00;
++    Gem *begin, *end;
++    u8 unk_18[0x10];
++};
++static_assert(sizeof(GemList::Gem) == 24 && sizeof(GemList) == 40);
++
++struct Fill {
++    s32 start, end;
++    u8 big_rock_ending;
++};
++static_assert(sizeof(Fill) == 12);
++
++SYSV void AddFills(u8* song) {
++    constexpr u32 kGreen = 16, kHands = 2 | 4 | 8;
++    constexpr u16 kCymbal = 8;
++    u8* data = *reinterpret_cast<u8**>(song + 0x138);
++    const s32 drums = data ? Game<SYSV s32(u8*, s32)>(kTrackOfType)(data, 0) : -1;
++    if (drums >= 0) {
++        const u8* fills = *reinterpret_cast<u8**>(data + 0x20) + size_t(drums) * 0x48;
++        auto* lists = *reinterpret_cast<GemList**>(*reinterpret_cast<u8**>(data + 0xE0) + size_t(drums) * 0x28); // Easy to Expert
++        int changed = 0;
++        const Fill* fill = *reinterpret_cast<Fill* const*>(fills + 0x28);
++        const Fill* fills_end = *reinterpret_cast<Fill* const*>(fills + 0x30);
++        for (; lists && fill != fills_end; ++fill) {
++            if (fill->big_rock_ending) continue;
++            for (GemList* list = lists; list < lists + 4; ++list) {
++                constexpr s32 kNear = 15; // a fill's end is rounded to 30 ticks
++                u32 lanes = 0;
++                GemList::Gem* last = nullptr;
++                auto* gem = std::lower_bound(list->begin, list->end, fill->end - kNear,
++                                             [](const GemList::Gem& g, s32 tick) { return g.tick < tick; });
++                for (; gem != list->end && gem->tick <= fill->end + kNear; ++gem) {
++                    lanes |= gem->lanes;
++                    if ((gem->lanes & kHands) && (!last || gem->lanes > last->lanes)) last = gem;
++                }
++                if ((lanes & kGreen) || std::popcount(lanes & kHands) < 2) continue;
++                last->lanes = (last->lanes & ~std::bit_floor(last->lanes)) | kGreen;
++                last->flags |= kCymbal;
++                ++changed;
++            }
++        }
++        if (changed) Log("drum fills: %d ends had three notes for two hands", changed);
++    }
++    Game<SYSV void(u8*)>(kAddFills)(song);
++}
++
+ } // namespace
+ 
+ void PatchPlayOptions() {
++    const GameCall fills[] = {{0x12201A3, kAddFills, reinterpret_cast<void*>(&AddFills)}};
++    RedirectCalls("drum fills", fills);
+     const GameCall guitars[] = {{0x1220EB8, kMakeTrack, reinterpret_cast<void*>(&MakeTrack)},
+                                 {0x1222971, kMakeTrack, reinterpret_cast<void*>(&MakeTrack), 0xE9},
+                                 {0x1223986, kMakeTrack, reinterpret_cast<void*>(&MakeTrack)}};
+-- 
+2.43.0
+

@@ -644,6 +644,7 @@ void App::MidiControlRows(std::vector<ControlRow>& rows) {
       Changed();
     };
     rows.push_back(std::move(row));
+    if (o.midi_player) ProfileRow(o.midi_player, rows);
   }
   {
     const std::vector<std::string> inputs = midi_kit::Inputs();

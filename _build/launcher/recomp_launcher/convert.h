@@ -91,6 +91,7 @@ class Conversion {
     SongState state = SongState::kWaiting;
     std::string output;  // the package's file name (UTF-8), once made
     std::string error;   // why it failed (UTF-8): Onyx's last error line
+    bool rebuilt = false;  // an Xbox 360 song ForgeTool took only after Onyx had made its package anew
   };
   struct Progress {
     State state = State::kIdle;
