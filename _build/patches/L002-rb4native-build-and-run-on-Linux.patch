@@ -1814,7 +1814,7 @@ index e1f0e2ba..ec3ccbf8 100644
      std::memcpy(call + 1, &to, 4);
      // An options file of 1.1.3 or before has the opposite, "no box", until the launcher writes it again.
 diff --git a/src/rb4native/host/mouse_menus.cpp b/src/rb4native/host/mouse_menus.cpp
-index 2f4233c0..74883b34 100644
+index d9fe5981..4d7919a9 100644
 --- a/src/rb4native/host/mouse_menus.cpp
 +++ b/src/rb4native/host/mouse_menus.cpp
 @@ -40,12 +40,20 @@
@@ -1838,19 +1838,10 @@ index 2f4233c0..74883b34 100644
  #include "rb4native/host/settings_page.h"
  #include "rb4native/host/sysv.h"
  
-@@ -91,7 +99,7 @@ bool Readable(const void* place, size_t size) {
-     };
-     static std::vector<Region> regions;  // known to be there; asked for again every second
-     static u64 asked = 0;
--    if (const u64 now = GetTickCount64(); now - asked > 1000) {
-+    if (const u64 now = platform::TickMs(); now - asked > 1000) {
-         regions.clear();
-         asked = now;
+@@ -121,6 +129,25 @@ bool Readable(const void* place, size_t size) {
+             if (from + whole.RegionSize > region) regions.back() = {from, from + whole.RegionSize};
+         }
      }
-@@ -109,6 +117,25 @@ bool Readable(const void* place, size_t size) {
-     const u64 region = reinterpret_cast<u64>(info.BaseAddress);
-     if (end > region + info.RegionSize) return Readable(info.BaseAddress ? static_cast<u8*>(info.BaseAddress) + info.RegionSize : nullptr, end - region - info.RegionSize);
-     regions.push_back({region, region + info.RegionSize});
 +#else
 +    constexpr u64 kPage = 0x1000;
 +    static std::unordered_set<u64> pages;  // known to be there; asked for again every second
@@ -1873,7 +1864,7 @@ index 2f4233c0..74883b34 100644
  #endif
      return end > begin;
  }
-@@ -182,7 +209,7 @@ bool SDLCALL OnEvent(void*, SDL_Event* event) {
+@@ -194,7 +221,7 @@ bool SDLCALL OnEvent(void*, SDL_Event* event) {
          return true;
      }
      if (!InMenus()) return true;
@@ -1882,7 +1873,7 @@ index 2f4233c0..74883b34 100644
      std::lock_guard lock(g_mutex);
      if (g_broken) return true;
      if (type == SDL_EVENT_MOUSE_MOTION) {
-@@ -828,7 +855,7 @@ void PlaceBar(OurBar& bar, const Sight& sight, u64 now) {
+@@ -840,7 +867,7 @@ void PlaceBar(OurBar& bar, const Sight& sight, u64 now) {
  
  // Each frame, for each scene, with or without the mouse.
  void ShowBars(u8* input) {
@@ -1891,7 +1882,7 @@ index 2f4233c0..74883b34 100644
      auto& scenes = g_order.scenes;
      if (std::ranges::any_of(scenes, [&](const auto& s) { return s.first == input; })) {
          const auto front = std::find_if(scenes.rbegin(), scenes.rend(), [](const auto& s) { return s.second; });
-@@ -879,7 +906,7 @@ void ShowBars(u8* input) {
+@@ -891,7 +918,7 @@ void ShowBars(u8* input) {
  
  bool OurBarUnder(const Receivers& targets, Pointer p, Bar& bar) {
      for (const OurBar& ours : g_bars) {
@@ -1900,7 +1891,7 @@ index 2f4233c0..74883b34 100644
          const auto it = std::ranges::find_if(targets, [&](const Target& t) { return t.list == ours.list && !t.still; });
          if (it == targets.end()) continue;
          bar = {.target = *it, .thumb = ours.bar.height, .middle = ours.bar.middle, .ours = true};
-@@ -890,7 +917,7 @@ bool OurBarUnder(const Receivers& targets, Pointer p, Bar& bar) {
+@@ -902,7 +929,7 @@ bool OurBarUnder(const Receivers& targets, Pointer p, Bar& bar) {
  }
  
  void Look(u8* input, Task& task) {
@@ -1909,7 +1900,7 @@ index 2f4233c0..74883b34 100644
      // A scene again: the next frame.
      if (std::ranges::any_of(g_frame.scenes, [&](const Found& f) { return f.input == input; })) {
          g_last_frame = std::move(g_frame);
-@@ -981,7 +1008,7 @@ SYSV void Poll(u8* input) {
+@@ -993,7 +1020,7 @@ SYSV void Poll(u8* input) {
          if (g_broken) return;
          if (g_arrow.input == input) {
              constexpr float kLeaves = 25.0f;
@@ -1918,7 +1909,7 @@ index 2f4233c0..74883b34 100644
              const bool there = std::abs(g_pointer.x - g_arrow.x) < kLeaves && std::abs(g_pointer.y - g_arrow.y) < kLeaves;
              if (!g_held || !there) {
                  g_arrow = {};
-@@ -991,7 +1018,7 @@ SYSV void Poll(u8* input) {
+@@ -1003,7 +1030,7 @@ SYSV void Poll(u8* input) {
              }
          }
          ShowBars(input);
@@ -1927,7 +1918,7 @@ index 2f4233c0..74883b34 100644
              g_notches = g_rows = 0.0f;
              return;
          }
-@@ -1030,7 +1057,7 @@ SYSV void Poll(u8* input) {
+@@ -1042,7 +1069,7 @@ SYSV void Poll(u8* input) {
      const bool already = Mark(input, task.target, task.pad);
      if (!task.clicked || (!already && task.target.middle)) return;
      std::lock_guard lock(g_mutex);
@@ -1936,7 +1927,7 @@ index 2f4233c0..74883b34 100644
  }
  
  }  // namespace
-@@ -1042,7 +1069,7 @@ u32 MouseButtons() {
+@@ -1054,7 +1081,7 @@ u32 MouseButtons() {
      std::unique_lock lock(g_mutex, std::try_to_lock);  // never waits: the pads' lock is held here
      if (!lock) return last;
      last = 0;
@@ -1945,7 +1936,7 @@ index 2f4233c0..74883b34 100644
      if (g_drag.input && (!menus || now - g_drag.seen > 500)) g_drag = {};  // its menu has gone
      if (g_presses.empty() && !g_clicked) return 0;
      if (!menus) {
-@@ -1069,7 +1096,7 @@ u32 MouseButtons() {
+@@ -1081,7 +1108,7 @@ u32 MouseButtons() {
  
  // A button was pressed on a player's pad (lib_pad.cpp): the mouse's, or another one.
  void NotePadButton(bool mouses) {
@@ -1954,7 +1945,7 @@ index 2f4233c0..74883b34 100644
  }
  
  // A menu got a button from that pad of the game's (settings_page.cpp): the mouse's, when it is pressing one, or when its
-@@ -1078,7 +1105,7 @@ void NotePadButton(bool mouses) {
+@@ -1090,7 +1117,7 @@ void NotePadButton(bool mouses) {
  void SawButtonOf(s32 pad) {
      std::lock_guard lock(g_mutex);
      if (pad < 0 || pad > 7 || pad == g_pad) return;
