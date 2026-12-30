@@ -107,5 +107,16 @@ jobs:
           else
             options=()
             if [[ "$TAG" == *-* ]]; then options+=(--prerelease); fi
+            # The original project's release of the same version, whose notes say what is new. A fourth number and a
+            # beta are this fork's: the version before them.
+            version="$(grep -oE '^v[0-9]+\.[0-9]+\.[0-9]+' <<< "$TAG")"
+            if url="$(gh release view "$version" --repo Jacxpearce/Rock-Band-4-PCUE --json url --jq .url 2> /dev/null)"; then
+              case "$TAG" in
+                "$version") notes="Linux release of [$version]($url): what is new is in its notes." ;;
+                *-*) notes="Linux beta of [$version]($url)." ;;
+                *) notes="This fork's own update of the Linux release of [$version]($url)." ;;
+              esac
+              options+=(--notes "$notes")
+            fi
             gh release create "$TAG" "$package" --verify-tag --title "$TAG (Linux)" --generate-notes "${options[@]}"
           fi
