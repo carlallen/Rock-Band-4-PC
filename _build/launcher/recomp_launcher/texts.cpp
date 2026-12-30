@@ -6019,6 +6019,14 @@ Texts ForPs4(Texts t) {
   t.gpu_help =
       "On a PC with two graphics cards (a laptop's integrated one and its dedicated one), the one the game draws with. "
       "Automatic takes the first one Windows lists.";
+#ifndef _WIN32
+  // No exclusive mode here: shorter buffers, through the sound server.
+  t.audio_exclusive_hint = "Shorter buffers: the sound comes sooner.";
+  t.audio_exclusive_help =
+      "On: the game mixes its sound in shorter blocks and asks PipeWire or PulseAudio for a shorter buffer, so that the "
+      "sound comes sooner. Other programs keep their sound. Turn it off if the sound crackles. Calibrate the audio again "
+      "after changing it.";
+#endif
   t.xenos_notice = "This game has no upscaling, antialiasing or sharpness settings.";
   t.xenos_notice_dlss = "This game has no upscaling, DLSS, antialiasing or sharpness settings.";
   t.xenos_notice_msaa = "This game has no upscaling or sharpness settings.";
