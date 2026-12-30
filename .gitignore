@@ -43,3 +43,4 @@ _research/
 _build/build-linux-portable/
 _build/ccache-linux/
 _build/launcher/launcher_build_linux_portable/
+_build/launcher/launcher_build_linux*_online_*/

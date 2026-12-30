@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <thread>
 #include "tunnel.h"
+#ifdef _WIN32
 
 namespace {
 
@@ -77,3 +78,24 @@ void Notice(const std::string& text) {
         }
     }).detach();
 }
+
+#else // Linux: the desktop's own notifications, where there are any
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char** environ;
+
+void Notice(const std::string& text) {
+    if (!Hidden()) {
+        return;
+    }
+    std::thread([text] {
+        const char* const arguments[] = {"notify-send", "--app-name=Rock Band 4 PC", "--expire-time=9000", "--",
+                                         "Rock Band 4 online", text.c_str(), nullptr};
+        pid_t program = 0;
+        if (posix_spawnp(&program, arguments[0], nullptr, nullptr, const_cast<char* const*>(arguments), environ) == 0) {
+            waitpid(program, nullptr, 0);
+        }
+    }).detach();
+}
+#endif

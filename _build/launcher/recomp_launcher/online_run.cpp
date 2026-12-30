@@ -11,7 +11,6 @@
 namespace launcher {
 
 bool OnlineRun::Start(const std::filesystem::path& exe_dir, const wchar_t* script) {
-#ifdef _WIN32
   if (Running()) return false;
   log_ = exe_dir / L"logs" / L"online.log";
   // As online\server\config.mjs has it: userdata\ only while it could not be moved into user\ (dlc.cpp, OneUserFolder).
@@ -28,6 +27,7 @@ bool OnlineRun::Start(const std::filesystem::path& exe_dir, const wchar_t* scrip
   std::filesystem::remove(stop_file_, ec);
   std::filesystem::remove(ready_file_, ec);  // of one that was killed
 
+#ifdef _WIN32
   SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
   HANDLE out = CreateFileW(log_.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -71,8 +71,20 @@ bool OnlineRun::Start(const std::filesystem::path& exe_dir, const wchar_t* scrip
   process_ = process.hProcess;
   return true;
 #else
-  (void)exe_dir, (void)script;
-  return false;
+  posix::Child::Options options;
+  options.folder = exe_dir / "online";
+  options.output_file = log_;
+  options.system_program = true;  // without Steam's overlay and libraries, when Steam started the launcher
+  options.environment = {"RB4_ONLINE_HIDDEN=1", "RB4_LAUNCHER_PID=" + std::to_string(posix::ProcessId()), "NODE_NO_WARNINGS=1"};
+  std::string error;
+  // Through the shell: the script needs no permission to be run.
+  if (!process_.Start("/bin/sh", {(options.folder / script).string()}, options, &error)) {
+    lines_ = {"Online play could not be started (" + error + ")."};
+    log_.clear();
+    return false;
+  }
+  running_ = true;
+  return true;
 #endif
 }
 
@@ -82,17 +94,30 @@ void OnlineRun::Stop() {
   stopping_ = true;
 }
 
+void OnlineRun::End() {
+#ifndef _WIN32
+  if (!Running()) return;
+  process_.AskToEnd();
+  if (!process_.Wait(3000)) process_.Kill();
+  Running();
+#endif
+}
+
 bool OnlineRun::Running() {
 #ifdef _WIN32
   if (!process_) return false;
   if (WaitForSingleObject(process_, 0) == WAIT_TIMEOUT) return true;
   CloseHandle(process_);
   process_ = nullptr;
+#else
+  if (!running_) return false;
+  if (!process_.Exited()) return true;
+  running_ = false;
+#endif
   stopping_ = false;
   read_at_ = {};  // its last words
   std::error_code ec;
   std::filesystem::remove(stop_file_, ec);
-#endif
   return false;
 }
 

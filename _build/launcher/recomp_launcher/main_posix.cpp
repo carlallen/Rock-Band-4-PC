@@ -314,6 +314,9 @@ int main(int argc, char** argv) {
   for (;;) {
     launcher::Heartbeat();
     launcher::SetWaiting(app.GameRunning());
+    if (app.result() == App::Result::kPlay && app.RefusePlayUntilOnline()) {
+      continue;
+    }
     if (app.result() == App::Result::kPlay) {
       if (!save()) {
         ShowError(Formatted(app.texts().save_failed, launcher::game::kOptionsFile).c_str());
@@ -334,6 +337,11 @@ int main(int argc, char** argv) {
       posix::Child::Options options;
       options.folder = exe_dir;
       options.die_with_launcher = true;  // started on the main thread: Steam stopping the launcher stops the game
+      // Online (the Online tab's switch): for the game only.
+      if (const std::filesystem::path online = app.OnlineUserFolder(); !online.empty()) {
+        launcher::Log("Play: online");
+        options.environment.push_back("RB4_USER_DIR=" + online.string());
+      }
       std::string error;
       bool started = found && game.Start(exe, posix::SplitArguments(game_arguments), options, &error);
       if (started) {
@@ -530,6 +538,7 @@ int main(int argc, char** argv) {
   launcher::Log(save() ? "options saved" : "the options could not be saved");
   // The game, if it still runs (the launcher closed by the system): it goes with the launcher.
   game.Kill();
+  app.EndOnline();
   app.WaitForTasks();
   app.ReleaseTextures();
   ui::ReleasePictures();

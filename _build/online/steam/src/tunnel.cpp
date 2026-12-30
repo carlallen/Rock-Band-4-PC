@@ -1,6 +1,11 @@
 #include "tunnel.h"
+#ifdef _WIN32
 #include <io.h>
 #include <timeapi.h>
+#else
+#include <signal.h>
+#include <ctime>
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -10,8 +15,10 @@
 
 namespace {
 
+#ifdef _WIN32
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #endif
 
 // Every message: kind (1), flow (4), port (2), then what is carried.
@@ -19,6 +26,7 @@ constexpr size_t kHeader = 7;
 constexpr size_t kChunk = 16 * 1024;
 constexpr size_t kMostWaiting = 16 * 1024 * 1024; // more than the game ever sends at once
 
+#ifdef _WIN32
 BOOL WINAPI OnConsole(DWORD event) {
     g_quit = true;
     if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) {
@@ -26,23 +34,42 @@ BOOL WINAPI OnConsole(DWORD event) {
     }
     return TRUE;
 }
+#else
+void OnSignal(int) {
+    g_quit = true;
+}
+#endif
 
 } // namespace
 
 std::atomic<bool> g_quit = false;
 
 void PrepareProgram() {
+#ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCtrlHandler(OnConsole, TRUE);
     timeBeginPeriod(1); // or a wait of 1 ms takes up to 16
     WSADATA data;
     WSAStartup(MAKEWORD(2, 2), &data);
+#else
+    signal(SIGINT, OnSignal);
+    signal(SIGTERM, OnSignal);
+    signal(SIGHUP, OnSignal);
+    signal(SIGPIPE, SIG_IGN); // a connection that the other program closed is an error of send, not the end of this one
+#endif
 }
 
 void Say(const std::string& text) {
+#ifdef _WIN32
     SYSTEMTIME now;
     GetLocalTime(&now);
     std::printf("%02d:%02d:%02d  %s\n", now.wHour, now.wMinute, now.wSecond, text.c_str());
+#else
+    const std::time_t time = std::time(nullptr);
+    std::tm now{};
+    localtime_r(&time, &now);
+    std::printf("%02d:%02d:%02d  %s\n", now.tm_hour, now.tm_min, now.tm_sec, text.c_str());
+#endif
     std::fflush(stdout);
 }
 
@@ -66,7 +93,17 @@ std::optional<uint64_t> TakeAnswer() {
 void QuitWithInput() {
     std::thread([] {
         std::string line;
-        for (int c; (c = std::getchar()) != EOF;) {
+#ifdef _WIN32
+        const auto next = [] { return std::getchar(); };
+#else
+        // Not getchar: the end of the program would wait for it, as it keeps stdin locked.
+        const auto next = [] {
+            char c;
+            const ssize_t size = read(STDIN_FILENO, &c, 1);
+            return size == 1 ? static_cast<unsigned char>(c) : EOF;
+        };
+#endif
+        for (int c; (c = next()) != EOF;) {
             if (c != '\n') {
                 line += static_cast<char>(c);
                 continue;
@@ -85,11 +122,13 @@ bool Hidden() {
 
 int Fail(const std::string& why) {
     Say(why);
+#ifdef _WIN32
     if (!Hidden() && _isatty(_fileno(stdin))) { // its own window, which would close with the program
         std::printf("Press Enter to close this window.\n");
         std::fflush(stdout);
         std::getchar();
     }
+#endif
     return 1;
 }
 
@@ -102,6 +141,14 @@ sockaddr_in Address(const char* ip, uint16_t port) {
 }
 
 SOCKET OpenSocket(int type) {
+#ifndef _WIN32
+    const SOCKET socket = ::socket(AF_INET, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (type == SOCK_STREAM) {
+        const int on = 1;
+        setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    }
+    return socket;
+#else
     const SOCKET socket = ::socket(AF_INET, type, 0);
     u_long on = 1;
     ioctlsocket(socket, FIONBIO, &on);
@@ -114,6 +161,15 @@ SOCKET OpenSocket(int type) {
         setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
     }
     return socket;
+#endif
+}
+
+SOCKET Accept(SOCKET listener) {
+#ifdef _WIN32
+    return accept(listener, nullptr, nullptr); // it does not block, like its listener
+#else
+    return accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#endif
 }
 
 bool IsServerPort(int type, uint16_t port) {
@@ -269,7 +325,7 @@ bool Tunnel::WorkOn(uint32_t flow, Stream& stream, const Poller& poller) {
             return true;
         }
         int error = 0;
-        int size = sizeof(error);
+        socklen_t size = sizeof(error);
         getsockopt(stream.socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size);
         if (error) {
             return lost();

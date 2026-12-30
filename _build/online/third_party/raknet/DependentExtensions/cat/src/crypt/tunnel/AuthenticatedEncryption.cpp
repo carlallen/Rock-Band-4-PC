@@ -33,10 +33,8 @@
 #include <cat/math/BitMath.hpp>
 using namespace cat;
 
-// RB4PC: AES and SHA-256 are the operating system's.
-#if !defined(_WIN32)
-#error "AuthenticatedEncryption: AES-128-CBC and HMAC-SHA256 are only written for Windows (bcrypt) yet"
-#endif
+// RB4PC: AES and SHA-256 are the operating system's on Windows (bcrypt), PortableCiphers.hpp's elsewhere.
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -93,6 +91,32 @@ static bool CryptCBC(bool encrypt, const u8 *key, u64 iv, u8 *buffer, u32 buffer
 	bytes = out_bytes;
 	return true;
 }
+
+#else // !_WIN32
+#include <cat/crypt/tunnel/PortableCiphers.hpp>
+
+// HMAC-SHA256(key, iv || message)
+static bool MessageMAC(const u8 *key, u64 iv, const u8 *message, u32 message_bytes, u8 *mac)
+{
+	const u64 iv_neutral = getLE(iv);
+	rb4pc::HmacSha256(key, 32, &iv_neutral, sizeof(iv_neutral), message, message_bytes, mac);
+	return true;
+}
+
+// AES-128-CBC with PKCS#7 padding, in place. Sets bytes to the size of the result.
+static bool CryptCBC(bool encrypt, const u8 *key, u64 iv, u8 *buffer, u32 buffer_bytes, u32 &bytes)
+{
+	u8 block[AuthenticatedEncryption::BLOCK_BYTES] = {0};
+	const u64 iv_neutral = getLE(iv);
+	memcpy(block + 8, &iv_neutral, sizeof(iv_neutral));
+	uint32_t size = bytes;
+	if (!(encrypt ? rb4pc::AesCbcEncrypt(key, block, buffer, buffer_bytes, size) : rb4pc::AesCbcDecrypt(key, block, buffer, size)))
+		return false;
+	bytes = size;
+	return true;
+}
+
+#endif // _WIN32
 
 bool AuthenticatedEncryption::SetKey(int KeyBytes, Skein *key, bool is_initiator, const char *key_name)
 {

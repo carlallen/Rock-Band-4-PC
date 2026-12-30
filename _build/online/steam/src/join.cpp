@@ -14,7 +14,9 @@ namespace {
 const char* g_listen = "127.0.0.1";
 bool g_none_chosen = false;
 std::vector<uint64_t> g_asked; // the friends the launcher asks about now; empty: it does not
+#ifdef _WIN32
 constexpr const char* kQuitEvent = "Local\\rb4pc_steam_join_quit"; // client/play.ps1 sets it after the game
+#endif
 
 class JoinTunnel final : public Tunnel {
 public:
@@ -33,8 +35,15 @@ public:
         const auto open = [](int type, uint16_t port, auto& to) {
             const SOCKET socket = OpenSocket(type);
             const sockaddr_in at = Address(g_listen, port);
+#ifdef _WIN32
             const BOOL alone = TRUE;
             setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&alone), sizeof(alone));
+#else
+            if (type == SOCK_STREAM) { // else the last connection's ports are taken for a minute; a listener still is alone
+                const int again = 1;
+                setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &again, sizeof(again));
+            }
+#endif
             if (bind(socket, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) ||
                 (type == SOCK_STREAM && listen(socket, SOMAXCONN))) {
                 closesocket(socket);
@@ -72,15 +81,15 @@ public:
             if (!poller.Readable(socket)) {
                 continue;
             }
-            for (SOCKET client; (client = accept(socket, nullptr, nullptr)) != INVALID_SOCKET;) {
-                AddStream(++last_flow, client, true); // not blocking either, like its listener
+            for (SOCKET client; (client = Accept(socket)) != INVALID_SOCKET;) {
+                AddStream(++last_flow, client, true);
                 Send(Kind::Open, last_flow, port);
             }
         }
         for (const auto& [socket, port] : games) {
             uint8_t data[2048];
             sockaddr_in from{};
-            int from_size = sizeof(from);
+            socklen_t from_size = sizeof(from);
             for (int size; poller.Readable(socket) &&
                            (size = recvfrom(socket, reinterpret_cast<char*>(data), sizeof(data), 0,
                                             reinterpret_cast<sockaddr*>(&from), &from_size)) >= 0;) {
@@ -187,8 +196,13 @@ int main(int count, char** args) {
     if (!steam) {
         return Fail(why);
     }
+#ifdef _WIN32
     const HANDLE quit = CreateEventA(nullptr, TRUE, FALSE, kQuitEvent);
     ResetEvent(quit);
+    const auto told_to_quit = [&] { return g_quit || WaitForSingleObject(quit, 0) == WAIT_OBJECT_0; };
+#else
+    const auto told_to_quit = [] { return g_quit.load(); };
+#endif
 
     std::unique_ptr<JoinTunnel> tunnel;
     uint32_t connection = 0;
@@ -209,7 +223,7 @@ int main(int count, char** args) {
     Say("Looking for a Steam friend who is hosting...");
     hint_at = Clock::now() + std::chrono::seconds{20};
     const Clock::time_point give_up = Clock::now() + std::chrono::seconds{find};
-    while (!g_quit && WaitForSingleObject(quit, 0) != WAIT_OBJECT_0) {
+    while (!told_to_quit()) {
         const auto now = Clock::now();
         if (find && !connection && g_asked.empty() && (lost || now >= give_up)) {
             return kGoOn;

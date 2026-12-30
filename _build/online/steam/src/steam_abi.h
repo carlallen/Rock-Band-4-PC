@@ -34,7 +34,12 @@ struct SteamAddress {
 };
 #pragma pack(pop)
 
+// Valve packs these to 8 bytes on Windows and to 4 elsewhere (VALVE_CALLBACK_PACK_LARGE and _SMALL).
+#ifdef _WIN32
 #pragma pack(push, 8)
+#else
+#pragma pack(push, 4)
+#endif
 struct SteamConnectionInfo {
     SteamIdentity remote;
     int64_t user_data;
@@ -87,4 +92,9 @@ struct SteamFriendGame {
 #pragma pack(pop)
 
 static_assert(sizeof(SteamIdentity) == 136 && sizeof(SteamAddress) == 18);
+#ifdef _WIN32
 static_assert(sizeof(SteamConnectionInfo) == 696 && sizeof(SteamCallback) == 24);
+#else
+static_assert(sizeof(SteamConnectionInfo) == 696 && sizeof(SteamCallback) == 20);
+static_assert(sizeof(SteamConnectionChanged) == 704);
+#endif
