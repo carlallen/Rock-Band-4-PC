@@ -670,7 +670,6 @@ void App::SettingsRowsOf(Page page, Options& o, std::vector<OptionRow>& rows) {
     }
   };
   const auto push_audio_exclusive = [&] {
-#ifdef _WIN32
     // Low latency audio (moved from Game in 3.19).
     if (game::kHasLowLatencyAudio) {
       OptionRow row;
@@ -681,11 +680,12 @@ void App::SettingsRowsOf(Page page, Options& o, std::vector<OptionRow>& rows) {
       row.values = {t_.on, t_.off};
       row.is_switch = true;
       row.index = o.audio_exclusive ? 0 : 1;
-      row.warn = t_.low_latency_warn;
+#ifdef _WIN32
+      row.warn = t_.low_latency_warn;  // not on Linux: the sound server stays, and with it the other programs' sound
+#endif
       row.apply = [&o](int index) { o.audio_exclusive = index == 0; };
       push(std::move(row));
     }
-#endif
   };
   auto toggle_rows = [&](game::ToggleGroup toggle_group, bool children = false) {
     switch_rows(toggle_group, children);
