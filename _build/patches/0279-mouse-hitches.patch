@@ -1,0 +1,51 @@
+From 7d16d7f76fd47aa7dc8c551d33d80e115f7b8934 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 19:52:40 -0500
+Subject: [PATCH] rb4native: no hitches once a second from the mouse's look at
+ the menus
+
+Each frame, also in a song, it asked Windows whether what it reads is there, and forgot the answers after a second. For
+the game's heaps of up to 3 GB an answer takes 15 to 30 ms: two or three late frames every second.
+---
+ src/rb4native/host/mouse_menus.cpp | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/rb4native/host/mouse_menus.cpp b/src/rb4native/host/mouse_menus.cpp
+index 2f4233c0..d9fe5981 100644
+--- a/src/rb4native/host/mouse_menus.cpp
++++ b/src/rb4native/host/mouse_menus.cpp
+@@ -89,10 +89,13 @@ bool Readable(const void* place, size_t size) {
+     struct Region {
+         u64 begin, end;
+     };
+-    static std::vector<Region> regions;  // known to be there; asked for again every second
++    // Known to be there; asked for again every second. Not the large ones, the game's heaps: they stay until it ends, and
++    // Windows goes through all of a region's pages to answer, 15 to 30 ms for those. This is asked in every frame.
++    constexpr u64 kLarge = 64 << 20;
++    static std::vector<Region> regions;
+     static u64 asked = 0;
+     if (const u64 now = GetTickCount64(); now - asked > 1000) {
+-        regions.clear();
++        std::erase_if(regions, [](const Region& r) { return r.end - r.begin < kLarge; });
+         asked = now;
+     }
+     for (const Region& region : regions) {
+@@ -109,6 +112,15 @@ bool Readable(const void* place, size_t size) {
+     const u64 region = reinterpret_cast<u64>(info.BaseAddress);
+     if (end > region + info.RegionSize) return Readable(info.BaseAddress ? static_cast<u8*>(info.BaseAddress) + info.RegionSize : nullptr, end - region - info.RegionSize);
+     regions.push_back({region, region + info.RegionSize});
++    // What Windows tells begins at the page asked for. A large one from its beginning, for the addresses before this.
++    if (info.RegionSize >= kLarge && info.AllocationBase != info.BaseAddress) {
++        MEMORY_BASIC_INFORMATION whole{};
++        if (VirtualQuery(info.AllocationBase, &whole, sizeof(whole)) && whole.State == MEM_COMMIT && (whole.Protect & kRead) &&
++            !(whole.Protect & PAGE_GUARD)) {
++            const u64 from = reinterpret_cast<u64>(whole.BaseAddress);
++            if (from + whole.RegionSize > region) regions.back() = {from, from + whole.RegionSize};
++        }
++    }
+ #endif
+     return end > begin;
+ }
+-- 
+2.43.0
+

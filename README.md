@@ -10,7 +10,7 @@
   <a href="https://discord.gg/GzQ2yq6QhM"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Discord: join the server" title="Join the Discord server"></a>
 </p>
 
-**Latest version: 1.4.8**
+**Latest version: 1.5.0**
 
 [Install](#install) · [Graphics](#graphics) · [Instruments](#instruments-and-controls) · [Start menu](#options-in-the-start-menu) · [Online](#online) · [Songs and characters](#songs-and-characters) · [Problems](#found-a-problem) · [Credits](#credits) · [Building](#for-developers)
 
@@ -252,9 +252,10 @@ and `launcher_*.log` (the launcher).
   - Philips Hue lights ([#50](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/50))
   - no stop at the last step of an add-on's conversion ([#51](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/51))
   - each MIDI pad's hits next to its lightest hit ([#71](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/71))
-- [carlallen](https://github.com/carlallen): hid Get More Songs ([#8](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/8)),
-  fixed the black screen with sound ([#9](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/9)), and the Stage Kit lights
-  and their guide ([#49](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/49)).
+- [carlallen](https://github.com/carlallen):
+  - hid Get More Songs ([#8](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/8)),
+  - fixed the black screen with sound ([#9](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/9)),
+  - the Stage Kit lights and their guide ([#49](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/49)).
 - [Phaedrus88](https://github.com/Phaedrus88):
   - no crash between some song previews ([#52](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/52))
   - text as large above 1080p as at it, and sharp ([#53](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/53))
