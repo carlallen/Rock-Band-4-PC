@@ -226,11 +226,9 @@ void App::PollConvert() {
   }
 }
 
-namespace {
-// As BrowseDlc: the dialog answers on a thread of its own, PollCloneHero takes the folder.
-template <typename DialogResult>
-void ShowFolderDialog(const std::shared_ptr<DialogResult>& dialog, SDL_Window* window) {
-  auto* holder = new std::shared_ptr<DialogResult>(dialog);
+void App::BrowseCloneHero() {
+  // As BrowseDlc: the dialog answers on a thread of its own, PollCloneHero takes the folder.
+  auto* holder = new std::shared_ptr<DialogResult>(clone_hero_dialog_);
   ShowOpenFolderDialog(
       [](void* userdata, const char* const* folders, int) {
         auto* result = static_cast<std::shared_ptr<DialogResult>*>(userdata);
@@ -240,13 +238,8 @@ void ShowFolderDialog(const std::shared_ptr<DialogResult>& dialog, SDL_Window* w
         }
         delete result;
       },
-      holder, window, nullptr, false);
+      holder, window_, nullptr, false);
 }
-}  // namespace
-
-void App::BrowseCloneHero() { ShowFolderDialog(clone_hero_dialog_, window_); }
-
-void App::BrowseRb3con() { ShowFolderDialog(rb3con_dialog_, window_); }
 
 ImGuiID App::FiveLanePill(ImVec2 top_right) {
   PillSpec spec = SoftPill(PadButton::kA);
@@ -362,21 +355,16 @@ void App::StartCloneHeroScan() {
     return;
   }
   clone_hero_folder_ = CloneHeroFolder(exe_dir_);
-  rb3con_folder_ = Rb3conFolder(exe_dir_);
   clone_hero_left_ = 0;
-  if (clone_hero_folder_.empty() && rb3con_folder_.empty()) return;
+  if (clone_hero_folder_.empty()) return;
   // The songs made are on a drive that is not there: nothing is made or removed until it is.
   if (bool ready = true; InstallFolder(exe_dir_, &ready), !ready) {
     clone_hero_note_ = t_.dlc_library_unavailable;
     return;
   }
   clone_hero_note_ = t_.clone_hero_reading;
-  clone_hero_scan_ = std::async(std::launch::async, [dir = exe_dir_, others = clone_hero_remove_others_,
-                                                          other_rb3cons = rb3con_remove_others_] {
-    return ScanCloneHero(dir, others, other_rb3cons);
-  });
+  clone_hero_scan_ = std::async(std::launch::async, [dir = exe_dir_, others = clone_hero_remove_others_] { return ScanCloneHero(dir, others); });
   clone_hero_remove_others_ = false;
-  rb3con_remove_others_ = false;
 #endif
 }
 
@@ -384,13 +372,6 @@ void App::ChangeCloneHeroFolder(const std::filesystem::path& folder, bool remove
   SaveCloneHeroFolder(exe_dir_, folder);
   Log("clone hero: the folder is now %s; the songs of others %s", Utf8Of(folder).c_str(), remove_others ? "are removed" : "stay");
   clone_hero_remove_others_ = remove_others;
-  StartCloneHeroScan();
-}
-
-void App::ChangeRb3conFolder(const std::filesystem::path& folder, bool remove_others) {
-  SaveRb3conFolder(exe_dir_, folder);
-  Log("rb3con: the folder is now %s; the songs of others %s", Utf8Of(folder).c_str(), remove_others ? "are removed" : "stay");
-  rb3con_remove_others_ = remove_others;
   StartCloneHeroScan();
 }
 
@@ -423,49 +404,24 @@ void App::PollCloneHero() {
       }
     }
   }
-  if (!confirm_.open) {
-    std::optional<std::string> chosen;
-    {
-      std::lock_guard lock(rb3con_dialog_->mutex);
-      chosen.swap(rb3con_dialog_->path);
-    }
-    if (chosen) {
-      const std::filesystem::path folder = PathOf(*chosen);
-      const int others = folder == Rb3conFolder(exe_dir_) ? 0 : CloneHeroSongsOutside(exe_dir_, folder, true);
-      if (others > 0) {
-        char text[512];
-        std::snprintf(text, sizeof(text), t_.rb3con_keep_text, others);
-        AskConfirm(t_.rb3con_keep_title, text, t_.clone_hero_keep, [this, folder] { ChangeRb3conFolder(folder, false); },
-                   Icon::kFolder);
-        confirm_.other = t_.clone_hero_remove;
-        confirm_.other_accept = [this, folder] { ChangeRb3conFolder(folder, true); };
-      } else {
-        ChangeRb3conFolder(folder, false);
-      }
-    }
-  }
   if (clone_hero_scan_.valid() && clone_hero_scan_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
     CloneHeroScan scan = clone_hero_scan_.get();
     clone_hero_known_ = scan.known + scan.kept;
     char text[256];
     std::snprintf(text, sizeof(text), t_.clone_hero_ready, clone_hero_known_);
-    clone_hero_note_ = !scan.available ? t_.clone_hero_missing : !scan.rb3con_available ? t_.rb3con_missing : text;
+    clone_hero_note_ = scan.available ? text : t_.clone_hero_missing;
     if (scan.removed) {
       ListDlc();
       ReadDlcLibrary();
     }
     if (!scan.to_make.empty()) {
       const std::filesystem::path forgetool = OnyxProgram(exe_dir_);
-      if (play_songs_ == PlaySongs::kNow) {
-        library_paused_ = true;  // the game is about to start: made after it
-        clone_hero_left_ = int(scan.to_make.size());
-      } else if (forgetool.empty()) {
+      if (forgetool.empty()) {
         clone_hero_note_ = t_.convert_no_onyx;
       } else {
         // Their source, for ForgeTool's game_origin and the game's song list.
         SaveSourceName(exe_dir_, "clone_hero", "Clone Hero");
-        // (Each Clone Hero song has its own set by the reading; a Rock Band 3 package keeps its songs'.)
-        clone_hero_conversion_.SetOrigin({});
+        clone_hero_conversion_.SetOrigin("clone_hero");
         if (clone_hero_conversion_.Start(forgetool, CloneHeroData(exe_dir_) / "work", InstallFolder(exe_dir_),
                                          std::move(scan.to_make))) {
           clone_hero_seen_ = Conversion::State::kRunning;
@@ -888,8 +844,7 @@ void App::CloneHeroBoard(const ImRect& window) {
   const Conversion::Progress making = clone_hero_conversion_.Get();
   const bool running = making.state == Conversion::State::kRunning;
   const bool reading = clone_hero_scan_.valid();
-  const bool has_rb3con = !rb3con_folder_.empty();
-  std::string state = has || has_rb3con ? clone_hero_note_ : std::string(t_.gx_dlc_no_folder);
+  std::string state = has ? clone_hero_note_ : std::string(t_.gx_dlc_no_folder);
   if (reading) state = t_.clone_hero_reading;
   if (running) {
     size_t at = 0;
@@ -976,35 +931,8 @@ void App::CloneHeroBoard(const ImRect& window) {
     LabelMid(kBoardSub, tx + Px(16.0f), sub_cy, ink::kWarmQuiet, Ellipsize(kBoardSub, state, tw - Px(16.0f)));
   }
 
-  // --- The Rock Band 3 packages' folder: a row under the card ---
-  const ImRect row(ImVec2(left, card.Max.y + Px(10.0f)), ImVec2(right, card.Max.y + Px(10.0f + 78.0f)));
-  {
-    FillRect(row, Hex(0xFFFFFF, 9), 18.0f);
-    StrokeRect(row, Hex(0xFFFFFF, 22), 18.0f);
-    const float cy = row.GetCenter().y;
-    PillSpec spec = SoftPill(PadButton::kA);
-    spec.has_key = false;
-    spec.icon = Icon::kFolder;
-    spec.height = 48.0f;
-    spec.font = 18.0f;
-    spec.pad = 22.0f;
-    const char* label = has_rb3con ? t_.dlc_change_folder : t_.dlc_choose_folder;
-    const ImVec2 pos(row.Max.x - Px(22.0f) - PillWidth(spec, label), cy - Px(24.0f));
-    const ItemState pill = PillButton("##rb3con_choose", pos, spec, label);
-    const ImGuiID pill_id = ImGui::GetItemID();
-    if (pill.pressed) BrowseRb3con();
-    choose("r", pill.hovered, pill_id);
-    nav.push_back({pill_id, pill_id});
-    const float tx = row.Min.x + Px(96.0f);
-    DrawIcon(Icon::kFolder, ImVec2(row.Min.x + Px(37.0f), cy - Px(13.0f)), 26.0f, col::kAccent, 1.9f);
-    LabelMid(kBoardCaps, tx, cy - Px(14.0f), ink::kWarmNote, Upper(t_.rb3con_folder));
-    LabelMid(kBoardPath, tx, cy + Px(12.0f), has_rb3con ? col::kText : ink::kWarmQuiet,
-             FitPath(kBoardPath, has_rb3con ? Utf8Of(rb3con_folder_) : std::string(t_.gx_dlc_no_folder),
-                     pos.x - Px(24.0f) - tx));
-  }
-
   // --- The top folders' sources ---
-  y = row.Max.y + Px(30.0f);
+  y = card.Max.y + Px(30.0f);
   {
     const float cy = y + LineHeight(kBoardCaps) * 0.5f;
     LabelMid(kBoardCaps, left + Px(6.0f), cy, ink::kWarmNote, Upper(t_.clone_hero_sources));
@@ -1068,10 +996,6 @@ void App::CloneHeroBoard(const ImRect& window) {
     const std::string& source = clone_hero_sources_[folder];
     py = PanelHeading(inner, py, t_.clone_hero_sources, folder, t_.clone_hero_sources_intro);
     py += PanelFact(inner, py, t_.dlc_change_sources_hint, source.empty() ? std::string("Clone Hero") : source);
-  } else if (chosen == "r") {
-    py = PanelHeading(inner, py, t_.rb3con_title, has_rb3con ? std::string(t_.rb3con_folder) : std::string(t_.gx_dlc_no_folder),
-                      t_.rb3con_none);
-    if (has_rb3con) PanelFact(inner, py, t_.gx_dlc_file, Utf8Of(rb3con_folder_), true);
   } else {
     py = PanelHeading(inner, py, t_.clone_hero_title, has ? std::string(t_.clone_hero_folder) : std::string(t_.gx_dlc_no_folder),
                            t_.clone_hero_none);

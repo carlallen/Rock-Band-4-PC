@@ -6260,9 +6260,9 @@ Texts ForPs4(Texts t) {
   t.clone_hero_none =
       "Choose your Clone Hero songs folder: each song is added to the game once, its audio left as it is, under the "
       "Clone Hero source. New songs are added each time the launcher starts.";
-  t.clone_hero_reading = "Looking for new songs\xE2\x80\xA6";
-  t.clone_hero_making = "Adding songs: %d of %d (%s)";
-  t.clone_hero_ready = "%d songs from your folders in the game.";
+  t.clone_hero_reading = "Looking for new Clone Hero songs\xE2\x80\xA6";
+  t.clone_hero_making = "Adding Clone Hero songs: %d of %d (%s)";
+  t.clone_hero_ready = "%d Clone Hero songs in the game.";
   t.clone_hero_failed = " %d could not be added (see the launcher's log).";
   t.clone_hero_missing = "Your Clone Hero folder is not there (a drive unplugged?): nothing was changed.";
   t.dlc_library_text =

@@ -1346,8 +1346,8 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
         }
       }
       rebuilt = code == 0;
-      // Its ID comes from its name, which Onyx may have changed: never over a song that is there, but its own earlier one.
-      if (rebuilt && Utf8Of(song.filename()) != source.replaces && !FindAddOnAnywhere(exe_dir, song.filename()).empty()) {
+      // Its ID comes from its name, which Onyx may have changed: never over a song that is there.
+      if (rebuilt && !FindAddOnAnywhere(exe_dir, song.filename()).empty()) {
         code = 1;
         why = "a song with its ID (" + Utf8Of(song.filename()) + ") is in the add-ons already, and stays";
       }

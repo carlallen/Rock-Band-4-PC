@@ -290,133 +290,23 @@ bool App::RefusePlayUntilOnline() {
   return true;
 }
 
-bool App::SongsConverting() const {
-  // (Until their ends are taken too, PollConvert and PollCloneHero: the game's lists are read again there.)
-  return conversion_.Get().state == Conversion::State::kRunning || convert_state_seen_ == Conversion::State::kRunning ||
-         clone_hero_conversion_.Get().state == Conversion::State::kRunning ||
-         clone_hero_seen_ == Conversion::State::kRunning;
-}
-
-bool App::SongsBusy() const {
-  return SongsConverting() || dlc_install_.Get().state == DlcInstall::State::kRunning || convert_scan_.valid() ||
-         clone_hero_scan_.valid() || dlc_scan_.valid();
-}
-
-std::string App::SongsProgress() const {
-  if (play_songs_ == PlaySongs::kNow) return t_.play_songs_pausing;
-  if (SongsConverting()) {
-    size_t ended = 0, count = 0;
-    for (const Conversion* conversion : {&conversion_, &clone_hero_conversion_}) {
-      const Conversion::Progress progress = conversion->Get();
-      if (progress.state != Conversion::State::kRunning) continue;
-      count += progress.songs.size();
-      ended += size_t(std::count_if(progress.songs.begin(), progress.songs.end(), [](const Conversion::Song& song) {
-        return song.state == Conversion::SongState::kDone || song.state == Conversion::SongState::kFailed;
-      }));
-    }
-    char text[128];
-    std::snprintf(text, sizeof(text), t_.play_songs_converted, int(ended), int(count));
-    return count ? text : t_.play_songs_checking;
-  }
-  if (dlc_install_.Get().state == DlcInstall::State::kRunning) return t_.play_songs_installing;
-  return t_.play_songs_checking;
-}
-
 bool App::RefusePlayWhileSongs() {
-  if (!SongsBusy()) return false;
+  const char* what = nullptr;
+  if (conversion_.Get().state == Conversion::State::kRunning ||
+      clone_hero_conversion_.Get().state == Conversion::State::kRunning) {
+    what = "Songs are still being converted.";
+  } else if (dlc_install_.Get().state == DlcInstall::State::kRunning) {
+    what = "Songs are still being installed.";
+  } else if (convert_scan_.valid() || clone_hero_scan_.valid() || dlc_scan_.valid()) {
+    what = "Your songs are still being scanned.";
+  }
+  if (!what) return false;
+  Log("Play: refused, %s", what);
   result_ = Result::kNone;
-  if (confirm_.open) return true;  // another question first
-  // Only read so far: Play waits, and asks if there is something to convert.
-  if (SongsConverting() || dlc_install_.Get().state == DlcInstall::State::kRunning) {
-    AskPlaySongs();
-  } else {
-    WaitForSongs(PlaySongs::kCheck);
-  }
-  return true;
-}
-
-void App::AskPlaySongs() {
-  Log("Play: asked, songs are still being converted or installed");
-  play_songs_ = PlaySongs::kNo;
-  // (An installation cannot be paused.)
-  const bool can_pause = dlc_install_.Get().state != DlcInstall::State::kRunning;
-  AskConfirm(t_.play_songs_title, SongsProgress() + "\n\n" + (can_pause ? t_.play_songs_text : t_.play_songs_install_text),
-             t_.play_songs_wait, [this] { WaitForSongs(PlaySongs::kWhenReady); });
-  confirm_.cancel_label = t_.gx_not_now;
-  if (can_pause) {
-    confirm_.other = t_.play_songs_now;
-    confirm_.other_accept = [this] { PauseSongsAndPlay(); };
-  }
-}
-
-void App::WaitForSongs(PlaySongs how) {
-  Log("Play: waiting for the songs (%s)",
-      how == PlaySongs::kCheck ? "being read" : how == PlaySongs::kNow ? "being paused" : "until all are ready");
-  play_songs_ = how;
-  AskConfirm(t_.play_songs_waiting, SongsProgress(), t_.cancel, [this] {
-    Log("Play: no longer waiting for the songs");
-    play_songs_ = PlaySongs::kNo;
-  });
+  AskConfirm("Wait for your songs", std::string(what) + "\n\nThe game would start without them, or with broken ones. "
+             "Press Play again when it is done. The Convert and DLC tabs show how far it is.", "OK", [] {});
   confirm_.buttons = 1;
-  confirm_.busy = true;
-}
-
-void App::PauseSongsAndPlay() {
-  if (conversion_.Get().state == Conversion::State::kRunning) {
-    convert_paused_ = true;
-    conversion_.Cancel();
-  }
-  if (clone_hero_conversion_.Get().state == Conversion::State::kRunning) {
-    library_paused_ = true;
-    clone_hero_conversion_.Cancel();
-  }
-  WaitForSongs(PlaySongs::kNow);
-}
-
-void App::PollPlaySongs() {
-  if (play_songs_ != PlaySongs::kNo) {
-    if (!SongsBusy()) {
-      Log("Play: the songs are %s, the game starts", play_songs_ == PlaySongs::kNow ? "paused" : "ready");
-      play_songs_ = PlaySongs::kNo;
-      confirm_.close = true;
-      result_ = Result::kPlay;
-    } else if (play_songs_ == PlaySongs::kCheck && SongsConverting()) {
-      confirm_ = ConfirmDialog{};  // the question in the waiting's place
-      AskPlaySongs();
-    } else {
-      confirm_.text = SongsProgress();
-      // Tired of waiting: Play now, here too.
-      const bool can_pause = play_songs_ == PlaySongs::kWhenReady && SongsConverting() &&
-                             dlc_install_.Get().state != DlcInstall::State::kRunning;
-      confirm_.other = can_pause ? t_.play_songs_now : "";
-      confirm_.other_accept = [this] { PauseSongsAndPlay(); };
-    }
-    return;
-  }
-  // The songs paused for the game go on once it has closed, or when it does not start after all.
-  if ((!library_paused_ && !convert_paused_) || game_running_ || preparing_ || result_ != Result::kNone ||
-      confirm_.open || play_after_mod_packs_ || play_after_characters_ || SongsConverting()) {
-    return;
-  }
-  Log("the songs paused for the game go on");
-  if (convert_paused_) {
-    convert_paused_ = false;
-    const Conversion::Progress paused = conversion_.Get();
-    if (paused.state == Conversion::State::kCancelled) {
-      convert_list_.clear();
-      for (const Conversion::Song& song : paused.songs) {
-        if (song.state != Conversion::SongState::kDone && song.state != Conversion::SongState::kFailed) {
-          convert_list_.push_back(song.source);
-        }
-      }
-      conversion_.Reset();
-      StartConversion();
-    }
-  }
-  if (library_paused_) {
-    library_paused_ = false;
-    StartCloneHeroScan();
-  }
+  return true;
 }
 
 bool App::Busy() const {
@@ -431,7 +321,7 @@ bool App::Busy() const {
          std::chrono::steady_clock::now() < notice_until_ || achievements_loading_.valid() ||
          std::chrono::steady_clock::now() < settings_moving_until_ ||
          profile_games_loading_.valid() ||
-         hue_.Running() || game_running_ || play_songs_ != PlaySongs::kNo || (page_ == Page::kOnlineTab && settings_.o.online_play) || update_check_.valid() || updating || dlc_scan_.valid() || dlc_listing_.valid() ||
+         hue_.Running() || game_running_ || (page_ == Page::kOnlineTab && settings_.o.online_play) || update_check_.valid() || updating || dlc_scan_.valid() || dlc_listing_.valid() ||
          dlc_freeing_.valid() || dlc_free_confirm_ || dlc_search_.valid() ||
          dlc_install_.Get().state == DlcInstall::State::kRunning || mic_meter_.stream || preparing_ ||
          five_lane_search_.valid() || five_lane_change_.valid() ||
@@ -1095,7 +985,6 @@ void App::FrameContents(ImVec2 size) {
   PollModPacks();
   PollConvert();
   PollCloneHero();
-  PollPlaySongs();
   PollCharacters();
   module_->Poll();
   ImGuiViewport* viewport = ImGui::GetMainViewport();
