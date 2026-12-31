@@ -110,7 +110,10 @@ jobs:
             # The original project's release of the same version, whose notes say what is new. A fourth number and a
             # beta are this fork's: the version before them.
             version="$(grep -oE '^v[0-9]+\.[0-9]+\.[0-9]+' <<< "$TAG")"
-            if url="$(gh release view "$version" --repo Jacxpearce/Rock-Band-4-PCUE --json url --jq .url 2> /dev/null)"; then
+            # By its title when its tag is another (1.5.4 was tagged v5.1.4 by mistake).
+            theirs="$(gh release list --repo Jacxpearce/Rock-Band-4-PCUE --limit 100 --json name,tagName \
+                --jq "([.[]|select(.tagName==\"$version\")]+[.[]|select(.name==\"$version\")])[0].tagName // empty" || true)"
+            if [ -n "$theirs" ] && url="$(gh release view "$theirs" --repo Jacxpearce/Rock-Band-4-PCUE --json url --jq .url 2> /dev/null)"; then
               case "$TAG" in
                 "$version") notes="Linux release of [$version]($url): what is new is in its notes." ;;
                 *-*) notes="Linux beta of [$version]($url)." ;;
