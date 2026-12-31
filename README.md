@@ -10,7 +10,7 @@
   <a href="https://discord.gg/GzQ2yq6QhM"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Discord: join the server" title="Join the Discord server"></a>
 </p>
 
-**Latest version: 1.5.2**
+**Latest version: 1.5.3**
 
 [Install](#install) · [Graphics](#graphics) · [Instruments](#instruments-and-controls) · [Start menu](#options-in-the-start-menu) · [Online](#online) · [Songs and characters](#songs-and-characters) · [Problems](#found-a-problem) · [Credits](#credits) · [Building](#for-developers)
 
@@ -170,12 +170,8 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
   2,500 packages is gone.
 - **Your Clone Hero library:** choose your folder once, and its songs (folders or `.sng`) are added to the game. New and
   changed songs are added when the launcher starts, and deleted ones are removed. A big library takes a while the first time.
-- **Your Rock Band 3 folder:** choose a folder of `rb3con` files under Clone Hero Songs, and it is kept the same way: new
-  and changed packages are converted when the launcher starts, and the songs of deleted ones are removed.
 - **Control the game from a phone** (Settings > General > Remote control, off by default): scan the QR code to pause,
   search songs, fill the queue and vote for the next song. Songs played offline only, and only from your own network.
-- **Play while songs convert:** choose to wait (the game then starts by itself) or to play now. Playing pauses the
-  conversion, which goes on when you close the game.
 - **Convert customs:** Clone Hero songs, and Rock Band 3 and Rock Band 2 packages (`rb3con`, `rb2con`), become Rock Band 4
   songs, with character moods, camera cuts and lip-sync.
   Older Xbox 360 DLC that would not convert is rebuilt with Onyx first.
@@ -320,8 +316,7 @@ and `launcher_*.log` (the launcher).
   - AMD FSR 4 ([#70](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/70))
   - a quiet title screen until your first library song ([#89](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/89))
 - newflux: control the game from a phone ([#83](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/83)).
-- The author of the Rock Band 3 folder and Play while songs convert ([#79](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/79)), and of Rebuild Song Cache finding every
-  song ([#84](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/84)).
+- The author of Rebuild Song Cache finding every song ([#84](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/84)).
 - The players who sent logs, and play tested
 
 **Repositories this project uses**

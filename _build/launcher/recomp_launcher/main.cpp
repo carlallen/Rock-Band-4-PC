@@ -646,7 +646,7 @@ extern "C" __declspec(dllexport) int __cdecl GXNovaRun(const GXNovaStart* start)
     }
     // Play: the game starts, and the launcher stays.
     if (app.result() == App::Result::kPlay &&
-        (app.RefusePlayWithoutSetup() || app.RefusePlayUntilOnline() || app.RefusePlayWhileSongs())) {
+        (app.RefusePlayWithoutSetup() || app.RefusePlayWhileSongs() || app.RefusePlayUntilOnline())) {
       continue;
     }
     if (app.result() == App::Result::kPlay) {

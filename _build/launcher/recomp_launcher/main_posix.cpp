@@ -317,7 +317,7 @@ int main(int argc, char** argv) {
     launcher::SetWaiting(app.GameRunning());
     if (launcher::game::kHasWebServer) app.WebTick();
     if (app.result() == App::Result::kPlay &&
-        (app.RefusePlayWithoutSetup() || app.RefusePlayUntilOnline() || app.RefusePlayWhileSongs())) {
+        (app.RefusePlayWithoutSetup() || app.RefusePlayWhileSongs() || app.RefusePlayUntilOnline())) {
       continue;
     }
     if (app.result() == App::Result::kPlay) {
