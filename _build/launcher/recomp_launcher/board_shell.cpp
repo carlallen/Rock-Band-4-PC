@@ -444,7 +444,7 @@ void App::ConfirmWindow(ImVec2 size) {
       const ItemState state = Item(("##confirm_choice" + std::to_string(i)).c_str(), row);
       FillRect(row, state.focused ? Fade(col::kAccent, 0.14f) : Hex(0xFFFFFF, state.hovered ? 20 : 9), 16.0f);
       StrokeRect(row, state.focused ? col::kAccent : Hex(0xFFFFFF, 31), 16.0f, state.focused ? 2.0f : 1.0f);
-      DrawIcon(Icon::kGlobe, ImVec2(row.Min.x + Px(22.0f), row.GetCenter().y - Px(12.0f)), 24.0f, col::kAccent, 2.0f);
+      DrawIcon(confirm_.icon, ImVec2(row.Min.x + Px(22.0f), row.GetCenter().y - Px(12.0f)), 24.0f, col::kAccent, 2.0f);
       LabelMid(kName, row.Min.x + Px(62.0f), row.GetCenter().y, col::kText,
                Ellipsize(kName, confirm_.choices[i], row.GetWidth() - Px(84.0f)));
       if (state.pressed) chosen = i;

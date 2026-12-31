@@ -1,0 +1,129 @@
+From b1feb95c3e8fd703e6fdef3c3bccf06a8c19ccc7 Mon Sep 17 00:00:00 2001
+From: Carl Allen <github@allenofmn.com>
+Date: Wed, 30 Dec 2026 12:00:00 +0000
+Subject: [PATCH] rb4native: Vocal Overdrive Anytime: a singer's button
+ activates it outside its phrases too
+
+---
+ src/rb4native/host/play_options.cpp    |  2 +-
+ src/rb4native/host/play_options.h      |  1 +
+ src/rb4native/host/settings_page.cpp   |  1 +
+ src/rb4native/host/start_menu.cpp      |  2 +-
+ src/rb4native/host/vocal_overdrive.cpp | 37 ++++++++++++++++++++++++++
+ 5 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/src/rb4native/host/play_options.cpp b/src/rb4native/host/play_options.cpp
+index 610030ee..b5cb764d 100644
+--- a/src/rb4native/host/play_options.cpp
++++ b/src/rb4native/host/play_options.cpp
+@@ -55,7 +55,7 @@ constexpr u32 kDefaults = kAll & ~(Bit(PlayOption::PracticeOverdrive) | Bit(Play
+                                    Bit(PlayOption::StartOnExpert) | Bit(PlayOption::PrecisionMode) |
+                                    Bit(PlayOption::FullComboMarker) | Bit(PlayOption::DrunkMode) |
+                                    Bit(PlayOption::BlackBackground) | Bit(PlayOption::TwoGuitars) |
+-                                   Bit(PlayOption::SkipSongOutro));
++                                   Bit(PlayOption::SkipSongOutro) | Bit(PlayOption::VocalOverdriveAnytime));
+ 
+ template <typename F>
+ F* Game(u64 at) {
+diff --git a/src/rb4native/host/play_options.h b/src/rb4native/host/play_options.h
+index 7b770e9f..d3f02e77 100644
+--- a/src/rb4native/host/play_options.h
++++ b/src/rb4native/host/play_options.h
+@@ -30,6 +30,7 @@ enum class PlayOption : u32 {
+     RockudramaDiscSongs,
+     TwoGuitars,
+     SkipSongOutro,
++    VocalOverdriveAnytime,
+     Count,
+ };
+ 
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index 4bcd05fd..67dd2ae8 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -273,6 +273,7 @@ Category Gameplay() {
+                 {Row::Header, "Playing"},
+                 OptionRow("Overdrive Gain", PlayOption::OverdriveGain),
+                 OptionRow("Overdrive in Practice", PlayOption::PracticeOverdrive),
++                OptionRow("Vocal Overdrive Anytime", PlayOption::VocalOverdriveAnytime),
+                 OptionRow("Same Track Speed", PlayOption::SameTrackSpeed),
+                 OptionRow("Start on Expert", PlayOption::StartOnExpert),
+                 OptionRow("Precision Mode", PlayOption::PrecisionMode),
+diff --git a/src/rb4native/host/start_menu.cpp b/src/rb4native/host/start_menu.cpp
+index bf621e16..6460ec75 100644
+--- a/src/rb4native/host/start_menu.cpp
++++ b/src/rb4native/host/start_menu.cpp
+@@ -165,7 +165,7 @@ SYSV Node* Option(Node* result, Array* command) {
+                                              "Overstrum Sound", "Whammy Bend", "Menu Crowd", "Hit Effects",
+                                              "Track Shine", "Full Combo Marker", "Solo Callouts", "HUD",
+                                              "Drunk Mode", "Black Background", "Streak Pattern", "Rockudrama Disc Songs", "Two Guitars",
+-                                             "Skip Song Outro"};  // the same in the launcher's script
++                                             "Skip Song Outro", "Vocal Overdrive Anytime"};  // the same in the launcher's script
+     static_assert(std::size(kNames) == size_t(PlayOption::Count));
+     const s32 number = command->size > 1 && command->nodes[1].type == kInt ? command->nodes[1].integer : -1;
+     *result = Int(0);
+diff --git a/src/rb4native/host/vocal_overdrive.cpp b/src/rb4native/host/vocal_overdrive.cpp
+index b34cfa06..6483bc71 100644
+--- a/src/rb4native/host/vocal_overdrive.cpp
++++ b/src/rb4native/host/vocal_overdrive.cpp
+@@ -5,7 +5,14 @@
+ // (freestyle_deployment_time) without a moment below, and the smoothing of the voice takes a part of a shout too. A phrase
+ // can be 500 ms long: a short shout cannot do it, however loud, and in a longer one each dip starts the 400 ms anew. Here
+ // 200 ms are enough, and a dip of up to 80 ms does not matter.
++//
++// And with the button (the touchpad; Back, View): the game takes it in a phrase for it only. With Vocal Overdrive Anytime
++// (play_options.h) it does at any time of the song. The voice still needs such a phrase.
+ 
++#include <algorithm>
++#include <span>
++
++#include "rb4native/host/play_options.h"
+ #include "rb4native/host/redirect.h"
+ #include "rb4native/host/sysv.h"
+ #include "rb4native/host/vocal_overdrive.h"
+@@ -21,12 +28,42 @@ SYSV float LoudFor(u8* singer, float now) {
+     return VoiceLoudFor(*reinterpret_cast<VoiceLoudness*>(singer + 0x20), *reinterpret_cast<float*>(singer + 0x5C), now);
+ }
+ 
++// a66d7f, a vocals player's button_down (a65860): the tambourine's button, or the one for Overdrive. For the latter it
++// asks whether one of the player's parts (+0x648) is in a phrase for it (the part's +0xCC, set each frame by a80180), then
++// activates it as every player does (a5da80), if there is enough and it is not on yet (+0x591).
++constexpr GameCall kButtonDown{0xA66D7F, 0xA65860, nullptr};
++constexpr u64 kOnlineSession = 0x1B156A0 + 0x8990;  // as play_options.cpp has it
++
++SYSV void* ButtonDown(void* result, u8* player, void* message) {
++    const u64 base = GameImageBase();
++    const auto button_down = [&] {
++        return reinterpret_cast<SYSV void* (*)(void*, u8*, void*)>(base + kButtonDown.to)(result, player, message);
++    };
++    const std::span<u8*> parts(*reinterpret_cast<u8***>(player + 0x648), *reinterpret_cast<u8***>(player + 0x650));
++    const auto in_phrase = [](const u8* part) { return part[0xCC] != 0; };
++    const bool online = *reinterpret_cast<const u8*>(base + kOnlineSession) != 0;
++    const bool song_ends = player[0x4AD] != 0;  // the Big Rock Ending, where the same button is another thing
++    if (!IsOn(PlayOption::VocalOverdriveAnytime) || online || song_ends || parts.empty() ||
++        std::ranges::any_of(parts, in_phrase)) {
++        return button_down();
++    }
++    const bool was_on = player[0x591] != 0;
++    parts[0][0xCC] = 1;  // for this press only: the voice and the track do not see it
++    void* const handled = button_down();
++    parts[0][0xCC] = 0;
++    if (!was_on && player[0x591] != 0) Log("Vocal Overdrive Anytime: activated outside its phrases");
++    return handled;
++}
++
+ }  // namespace
+ 
+ void PatchVocalOverdrive() {
+     GameCall call = kLoudFor;
+     call.host = reinterpret_cast<void*>(&LoudFor);
+     RedirectCalls("overdrive with the voice", {&call, 1});
++    GameCall button = kButtonDown;
++    button.host = reinterpret_cast<void*>(&ButtonDown);
++    RedirectCalls("vocal overdrive anytime", {&button, 1});
+ }
+ 
+ }  // namespace rb4
+-- 
+2.43.0
+

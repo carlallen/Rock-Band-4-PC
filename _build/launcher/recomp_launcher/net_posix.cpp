@@ -14,6 +14,9 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
+#include <set>
+#include <sstream>
 #include <thread>
 
 #include "game.h"
@@ -150,7 +153,16 @@ bool Download(const std::string& url, const std::filesystem::path& file,
 }
 
 std::vector<LocalAddress> LocalAddresses() {
-  std::vector<LocalAddress> addresses;
+  // The interfaces with a default route, first in the answer: not Docker's or a virtual machine's network.
+  std::set<std::string> with_gateway;
+  std::ifstream routes("/proc/net/route");
+  for (std::string line; std::getline(routes, line);) {
+    std::istringstream words(line);
+    std::string name, destination, gateway, flags, references, use, metric, mask;
+    words >> name >> destination >> gateway >> flags >> references >> use >> metric >> mask;
+    if (destination == "00000000" && mask == "00000000" && gateway != "00000000") with_gateway.insert(name);
+  }
+  std::vector<LocalAddress> addresses, others;
   ifaddrs* list = nullptr;
   if (getifaddrs(&list) != 0) return addresses;
   for (ifaddrs* entry = list; entry; entry = entry->ifa_next) {
@@ -160,11 +172,14 @@ std::vector<LocalAddress> LocalAddresses() {
     }
     char text[INET_ADDRSTRLEN] = {};
     const auto* address = reinterpret_cast<const sockaddr_in*>(entry->ifa_addr);
+    if ((ntohl(address->sin_addr.s_addr) >> 16) == 0xA9FE) continue;  // 169.254.x.x: no DHCP answer
     if (inet_ntop(AF_INET, &address->sin_addr, text, sizeof(text))) {
-      addresses.push_back({text, entry->ifa_name ? entry->ifa_name : ""});
+      const std::string name = entry->ifa_name ? entry->ifa_name : "";
+      (with_gateway.contains(name) ? addresses : others).push_back({text, name});
     }
   }
   freeifaddrs(list);
+  addresses.insert(addresses.end(), others.begin(), others.end());
   return addresses;
 }
 

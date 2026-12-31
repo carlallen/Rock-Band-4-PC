@@ -36,5 +36,12 @@
 #define IDR_LOGO_BLACK_OUTLINED 233
 #define IDR_LOGO_BLACK_WHITE_TEXT 234
 #define IDR_LOGO_BLACK 235
+// Rock Band 4: the web page's files (web/page/, served by web/server.cpp); its fonts are the launcher's own.
+#define IDR_WEB_INDEX 331
+#define IDR_WEB_LOCKED 332
+#define IDR_WEB_STYLE 333
+#define IDR_WEB_APP 334
+#define IDR_WEB_SEARCH 335
+#define IDR_WEB_TEXTS 336
 // Rock Band 4: the other controllers' button pictures (App::UpdateGlyphPictures), 300 to 327.
 #define IDR_GLYPHS 300

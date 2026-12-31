@@ -53,6 +53,11 @@ struct OptionRow;
 #include "texts.h"
 #include "ui/ui.h"
 
+namespace launcher::web {
+struct People;
+class Server;
+}
+
 namespace launcher {
 
 // The launcher's version (res/version.h), shown in the sidebar and the Updates page.
@@ -124,7 +129,8 @@ class App {
   bool RefusePlayWithoutSetup();
   // Play with the Online switch on, before this PC is online: asked first ("Play offline"). True when Play waits.
   bool RefusePlayUntilOnline();
-  // Play while songs are converted, installed or scanned: refused, a dialog saying which. True when refused.
+  // Play while songs are converted, installed or read: the player chooses to wait or to play now, the songs left
+  // converted after the game (PollPlaySongs). True when Play waits.
   bool RefusePlayWhileSongs();
   // The user folder Play starts the game with when it goes online (RB4_USER_DIR); empty: the normal one.
   std::filesystem::path OnlineUserFolder() { return play_offline_ ? std::filesystem::path() : online_.Ready(); }
@@ -136,6 +142,9 @@ class App {
   // The game exited (the launcher shows again): back on the Play page with PLAY focused, the achievements read
   // again, and a notice when the exit code is not 0.
   void GameExited(uint32_t exit_code);
+  // The web page that controls the game (game::kHasWebServer, web/app_web.cpp): its server started, stopped and served,
+  // each turn of main.cpp's loop.
+  void WebTick();
   // Play could not start the game (main.cpp): why, and the system's code ("" for none), in a notice on Home.
   void StartFailed(std::string why, std::string code);
   // Cancel on "Starting the game…" (its button, Escape): main.cpp ends the game that is starting.
@@ -236,6 +245,7 @@ class App {
   void AskOpenUrl(const char* url, ui::Icon icon = ui::Icon::kGlobe);
   void AskQuit();
   void ConfirmWindow(ImVec2 size);
+  void FilePickerWindow(ImVec2 size);  // file_picker.cpp
   ConfirmDialog confirm_;
   uint64_t online_internet_copied_at_ = 0;  // the same for the Internet row
   uint64_t online_copied_at_ = 0;  // Settings > Online: when "Your address" was copied (its line says so for 2 s)
@@ -421,6 +431,16 @@ class App {
   float updates_bottom_ = 0.0f;                          // where UpdatesCategory's rows ended
   // A Settings category's or Mods section's rows (page_settings.cpp), for `o` (the defaults' too: GXNova's reset).
   void SettingsRowsOf(Page page, Options& o, std::vector<OptionRow>& rows);
+  // The web page's (web/app_web.cpp): whether it is on; its port's and its address's rows; the folder of this game's
+  // log; its songs read again; its end.
+  bool WebServerOn() const;
+  std::vector<OptionRow> WebRows(const Options& o);
+  web::People WebPeople() const;
+  void WebGameStarts();
+  void WebSongsChanged();
+  void WebStop();
+  std::shared_ptr<web::Server> web_;
+  std::filesystem::path web_logs_;
   // GXNova's Settings (page_settings_board.cpp, Gustavo's 2026-12-11 design): its sections (General is the Game
   // category with Online under it), the page, and Updates' own (page_updates.cpp).
   struct SettingsSection {
@@ -684,6 +704,23 @@ class App {
   OnlineRun online_;           // the Online tab's switch (Options::online_play)
   void PollOnlineQuestion();   // which friend to join, asked over whatever page is open
   std::string online_asked_;   // the question the dialog is for; empty: none
+  // Play pressed while songs are converted, installed or read: what it waits for, a dialog showing how far they are.
+  enum class PlaySongs {
+    kNo,
+    kCheck,      // the folders are being read: then the game, or the question if there is something to convert
+    kWhenReady,  // all of them
+    kNow,        // the conversion to stop: nothing is converted while the game runs
+  };
+  bool SongsConverting() const;
+  bool SongsBusy() const;
+  std::string SongsProgress() const;
+  void AskPlaySongs();
+  void WaitForSongs(PlaySongs how);
+  void PauseSongsAndPlay();
+  void PollPlaySongs();
+  PlaySongs play_songs_ = PlaySongs::kNo;
+  bool library_paused_ = false;  // the library's making, stopped for the game: it goes on after it
+  bool convert_paused_ = false;  // the same of the Convert tab's songs
   bool play_offline_ = false;  // this Play, asked while not online yet
   // Launcher next (GHWoRRecomp 2026-12-17): another version than the newer one, chosen in Settings > Updates' list. The
   // version being installed (the card's title), and the install itself: the saves backed up first when it is older.
@@ -867,7 +904,7 @@ class App {
   };
   void ConvertPage(const ImRect& rect);
   // A PlayStation 4 game's DLC tab, its sections after Add-ons (DlcSections): Clone Hero (Page::kDlcImport: the
-  // library's folder and each top folder's source) and Convert (Page::kDlcCustom: the songs to convert).
+  // library's folder, the Rock Band 3 packages' folder and each top folder's source) and Convert (Page::kDlcCustom: the songs to convert).
   void CloneHeroBoard(const ImRect& window);
   void ConvertBoard(const ImRect& window);
   std::vector<std::string> clone_hero_folders_;              // the library's top folders, read when its folder changes
@@ -880,6 +917,9 @@ class App {
   void StartCloneHeroScan();
   void ChangeCloneHeroFolder(const std::filesystem::path& folder, bool remove_others);
   void BrowseCloneHero();
+  // The same of the folder of Rock Band 3 packages, read with the library.
+  void ChangeRb3conFolder(const std::filesystem::path& folder, bool remove_others);
+  void BrowseRb3con();
   void BrowseConvertFolder();
   void BrowseConvertFiles();
   void AddConvertPaths(std::vector<std::string> paths);  // UTF-8
@@ -897,11 +937,27 @@ class App {
   ExpertPlusCharts expert_plus_charts_;
   std::shared_ptr<DialogResult> clone_hero_dialog_ = std::make_shared<DialogResult>();
   std::filesystem::path clone_hero_folder_;
+  std::shared_ptr<DialogResult> rb3con_dialog_ = std::make_shared<DialogResult>();
+  std::filesystem::path rb3con_folder_;
+  bool rb3con_remove_others_ = false;  // as clone_hero_remove_others_
   std::string clone_hero_note_;  // what the library's last reading or making did
   bool clone_hero_started_ = false;
   int clone_hero_known_ = 0;  // songs made before the running making
   int clone_hero_left_ = 0;   // songs the player's Stop left unmade: Continue, or the next start, makes them
   bool clone_hero_remove_others_ = false;  // the next reading removes the songs of folders chosen before
+  // "Fix Guitar Hero drums", on the Convert and Clone Hero boards (FindFiveLaneSongs, expert_plus_charts.h): what to do,
+  // the search, what it found, then the change or its undo, each on the question's card.
+  ImGuiID FiveLanePill(ImVec2 top_right);
+  void AskFiveLanes();
+  void FiveLaneWorking(const char* text);
+  void SearchFiveLanes(const std::filesystem::path& folder);
+  void ChangeFiveLanes(std::vector<std::filesystem::path> songs);  // none: the undo
+  void PollFiveLanes();
+  std::shared_ptr<DialogResult> five_lane_dialog_ = std::make_shared<DialogResult>();
+  std::future<FiveLaneSearch> five_lane_search_;
+  std::future<FiveLaneResult> five_lane_change_;
+  std::atomic<bool> five_lane_stop_{false};
+  bool five_lane_card_ = false;  // the card says what runs
   bool clone_hero_rescan_ = false;  // the folder changed while it was read or made: again after
   Conversion::State clone_hero_seen_ = Conversion::State::kIdle;
   std::set<size_t> clone_hero_saved_;                          // the songs of this conversion that the index has already
@@ -1036,6 +1092,12 @@ class App {
   void SwitchProfile(const std::string& id);
   std::string ProfileHome(const std::string& id) const;  // a profile's folder in user\home\ ("1000" or its id)
   int PlayerOf(const std::string& id) const;             // the player a profile is (1-4), 0 none
+  // Who player `player` (1-4) is: their profile, null without one; and their name, "" for "Player 2" to "Player 4".
+  const profiles::Profile* PlayerProfile(int player) const;
+  std::string PlayerName(int player) const;
+  // Who one of players 2 to 4 is, into `o`: "profile:<id>", "name:<a name>" (for the game only) or "" for nobody in
+  // particular. False when there is no such profile or name, or when it is player 1's.
+  bool GivePlayer(Options& o, int player, const std::string& who) const;
   void ForgetPlayerProfile(const std::string& id);       // deleted: no player's, its saves to the Recycle Bin
   std::string UsedText(int64_t unix_time) const;    // "Usado ayer"
   std::string WhenText(int64_t unix_time) const;    // "hoy", "ayer", "3 de diciembre" ("... de 2025" in another year)

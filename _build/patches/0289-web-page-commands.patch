@@ -1,0 +1,916 @@
+From f58c2ecd0adb2921826e724428bff6cf4d80d2cf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 18:58:21 +0100
+Subject: [PATCH] rb4native: the launcher's web page controls a song played
+ offline
+
+With the launcher's "Control from a phone" on (rb4_web_server = true), a new file, game_actions.cpp, takes the page's
+commands: pause, resume, a player's difficulty, a player removed or added, the next song, the setlist. It calls the
+game's own functions, the ones its menus call, on the game's thread, from the main loop's call of the song's update.
+
+- RB4Native_commands.txt, beside RB4.log: a line with a number ("#17 pause") runs once and gets an answer, "" or one
+  word that says why not. "paused" before a command pauses the song for it, and resumes it after.
+- RB4Native_state.json, beside it: the screen, the song (name, position, pause, setlist), the four places (instrument,
+  level, player, profile, what they can take) and what became of the last commands. Written by a thread of its own, when
+  something but the time changes, on a command's answer, and at least once a second.
+- Nothing is done in an online session, behind an open menu, or when the game itself refuses.
+- quit_prompt.cpp: GameScreen(), the screen the game last said it shows.
+
+The functions are version 2.21's, each checked by a hash of its code first: with another version nothing is changed.
+Without the option none of the game's code is changed, and no file is read or written.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                      |   1 +
+ src/rb4native/host/game_actions.cpp | 812 ++++++++++++++++++++++++++++
+ src/rb4native/host/quit_prompt.cpp  |   6 +
+ src/rb4native/host/runtime.cpp      |   4 +
+ 4 files changed, 823 insertions(+)
+ create mode 100644 src/rb4native/host/game_actions.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7f57baa5..45bcbc9f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1231,6 +1231,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/start_menu.h
+     src/rb4native/host/errors.h
+     src/rb4native/host/game.h
++    src/rb4native/host/game_actions.cpp
+     src/rb4native/host/imports.cpp
+     src/rb4native/host/imports.h
+     src/rb4native/host/guitar_timing.cpp
+diff --git a/src/rb4native/host/game_actions.cpp b/src/rb4native/host/game_actions.cpp
+new file mode 100644
+index 00000000..fb92a3d0
+--- /dev/null
++++ b/src/rb4native/host/game_actions.cpp
+@@ -0,0 +1,812 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Commands to a song played offline, from the launcher's web page: the game's own functions, called for one player at a
++// time. Off unless that page is on (rb4_web_server, Settings > General): without it none of the game's code is changed
++// and no file is read or written.
++//
++//   pause, resume                    the song, without opening a menu
++//   difficulty PLACE LEVEL           easy, medium, hard, expert; the song is paused
++//   remove PLACE                     the player leaves the song, which is paused; the game lets it go on
++//   add PLACE [INSTRUMENT LEVEL]     a player who is not playing joins: drums, guitar, bass, vocals. Without an
++//                                    instrument they choose in the game's own menu
++//   skip                             ends a paused song, for the next of the setlist
++//   queue add SONG, queue next SONG  a song's short name, last of the setlist or right after this song
++//   queue set [SONG ...]             the songs after this one
++//
++// PLACE is 1 to 4, the game's own: 1 and 4 guitar or bass, 2 drums, 3 vocals (c109d0).
++//
++// The commands come from RB4Native_commands.txt, in the folder of RB4.log, which the launcher writes (its
++// web/game_link.cpp): a line each, with a number before it, "#17 pause". They stay in the file until they are answered. A
++// number is run once, the greater after the lesser. "#18 paused skip" pauses the song for its command and lets it go on
++// after, unless it was paused already.
++//
++// RB4Native_state.json, in the same folder, says where the game is: written when that changes and at least once a
++// second, by a thread of ours, in one go. From the song's update when there is a song:
++//   beat                             one more each time
++//   screen                           theRBMetaState's current layout: 4 the main menu, 1 the songs, 3 a song
++//   online                           an online session: nothing is done then, and no more is said
++//   song                             null, or its short name, whether it is paused, over, how far it is (ms, and of
++//                                    1), whether a menu is open, the mode's number, and quickplay's setlist
++//   places                           each one's instrument, difficulty, which of the launcher's players 1 to 4 is
++//                                    there and the folder of the profile they have, whether a player could join it
++//   results                          the last commands' numbers, and why not when one was not done: one word
++//
++// Here is what that needs of version 2.21:
++//
++//   278      the main loop, each frame while there is a song, paused or not: its call of a47ec0(song), the
++//            song's update. Ours goes first, on the thread the game itself does all this on.
++//   a48300   (song, 1): pauses it; (song, 0): lets it go on. False when the game does not agree, such as when
++//            the song is over. The song's +0xe4: it is paused; +0x160: it is over. +0xe0 is its time, in ms, a
++//            float; +0x140 that time over the song's length, both kept by its update (a477ef, a47829).
++//   926830   (the players): whether nobody has a menu open. The game asks this before it lets a song go on
++//            when a menu closes; asked here too, so the song never goes on behind an open menu.
++//   a3ee60   (player, difficulty, 0): the player's difficulty, and their track's notes when they have one
++//            (a5f1b0). What the menu's choice comes down to (c12dc0); the rest there is the menu's own state.
++//   1b02c38  the players' menu: its places, a vector at +0x20. A place's +0xa8 is its number, from 0; +0x100 a
++//            vector of the players who could join there.
++//   c0a750   (place): its player, or null. A player's +0x20 is the difficulty, +0x24 the instrument, +0x38 the
++//            track, +0x40 the state of their menu, +0x47 whether they are in a place. +0x18 is their PS4 user, or
++//            -1: what the game asks the name of (get_player_name, 3a81f0) and whether it is signed in (3a80d0).
++//   9a9ae0   (player): the PS4 user of the profile they have (the profile's +0xc0) or, without one, their own. The
++//            game asks c0a750's player for it so (bfd605, bfd610), by the +0x20 of the players' vtable, 1960620.
++//   c0a960   (place): its player leaves (what attempt_remove_user does, c2377b).
++//   be9640   (menu, player): they join the first free place they could be at (attempt_to_add_user). Their menu then
++//            asks for the instrument (state 7), and for the difficulty (state 9).
++//   c0c950   (place, instrument, 0, 0, state that follows): the first choice. The menu passes 8 (c231b0), a wait; what
++//            ends it was not found in the code. 9 goes straight to the difficulty, as the game does itself in beb979.
++//            The two 0 are for the other kinds of vocals and drums. It can go to a warning instead.
++//            The menu's +0x14c: show the places again (becc20), which the menu does each frame.
++//   c12760   (place, difficulty): the other one (c23204). The player enters the song.
++//   c14630   (place): skips the song (its confirmation, c2370c). The game offers it when there are two songs.
++//   1960aa0  the game mode: its number at +0x2328, 1 for quickplay. Of the setlist, +0x2488 is the vector of
++//            songs, +0x2418 which one is on.
++//   969190   (mode, songs, its byte +0x240c, which one is on): sets those.
++//   1adf7d0  the songs still to play, this one first: a list at +0x38, their number at +0x48. The loading screen
++//            fills it from the setlist (ee0530, ee12d0). One of them has its song at +0x18.
++//   8f5540   (them, song, 0): one more, last.       8f5a20 (them): the last one goes, but for the song that is on.
++//   256fd0   (place for it, text): the game's token for a name; it points to the text.
++//   f2e840   (songs, token, 1): what the game knows of the song, or null.       1b43a10: the songs.
++//
++// A player joins a song without pausing it. The others need it paused, since that is how the game was seen doing
++// them. A pause without a menu is one the game knows (its toggle_pause, c14240): opening and closing the Start
++// menu ends it, as any pause. Not online: opening the menu does not pause a song there either.
++
++#include <algorithm>
++#include <cmath>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <mutex>
++#include <span>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <windows.h>
++
++#include "common/types.h"
++#include "core/user_manager.h"
++#include "core/user_settings.h"
++#include "rb4native/host/log.h"
++#include "rb4native/host/options.h"
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++
++u64 GameImageBase();                                      // runtime.cpp
++u8* GameNearMemory(size_t size, uintptr_t near_address);  // song_sources.cpp
++bool InSong();                                            // quit_prompt.cpp: the song screen is up
++int GameScreen();                                         // quit_prompt.cpp: which screen is, -1 when not known
++
++namespace {
++
++constexpr u64 kUpdateCall = 0x278;  // "call 0xa47ec0"
++constexpr u64 kUpdate = 0xA47EC0;
++constexpr u64 kPause = 0xA48300, kNoMenuOpen = 0x926830, kSetDifficulty = 0xA3EE60, kPlayerAt = 0xC0A750;
++constexpr u64 kSlotPlayer = 0xA40C50;  // what kPlayerAt goes on to
++constexpr u64 kRemove = 0xC0A960, kJoin = 0xBE9640, kChooseInstrument = 0xC0C950, kChooseDifficulty = 0xC12760;
++constexpr u64 kSkip = 0xC14630, kSetSetlist = 0x969190, kAddLast = 0x8F5540, kDropLast = 0x8F5A20;
++constexpr u64 kSymbol = 0x256FD0, kSongInfo = 0xF2E840;
++constexpr u64 kIsSignedIn = 0x3A80D0;  // not called: it reads a player's kUser
++constexpr u64 kProfileUser = 0x9A9AE0, kPlayerVtable = 0x1960620;
++
++// Where the game keeps the address of its...
++constexpr u64 kPlayers = 0x1ADFB18, kSong = 0x1AEF778, kMenu = 0x1B02C38, kMode = 0x1960AA0, kQueue = 0x1ADF7D0;
++constexpr u64 kSongs = 0x1B43A10;
++constexpr u64 kOnlineSession = 0x1B156A0 + 0x8990;  // a byte, as c14930 reads it
++
++// In a song, the menu, a place, a player, the mode, the songs to play.
++constexpr size_t kTime = 0xE0, kPaused = 0xE4, kProgress = 0x140, kOver = 0x160;
++constexpr size_t kPlaces = 0x20, kShowAgain = 0x14C;
++constexpr size_t kNumber = 0xA8, kCouldJoin = 0x100;
++constexpr size_t kUser = 0x18, kDifficulty = 0x20, kInstrument = 0x24, kTrack = 0x38, kState = 0x40, kInPlace = 0x47;
++constexpr size_t kModeNumber = 0x2328, kSetlistByte = 0x240C, kSongOn = 0x2418, kSetlist = 0x2488;
++constexpr size_t kFirstSong = 0x38, kSongCount = 0x48, kSongName = 0x18;
++
++constexpr s32 kQuickplay = 1;
++constexpr s32 kChoosingInstrument = 7, kChoosingDifficulty = 9;  // states of a menu
++constexpr const char* kLevels[] = {"easy", "medium", "hard", "expert"};
++constexpr const char* kInstruments[] = {"drums", "guitar", "bass", "vocals"};
++constexpr int kPlaceCount = 4;
++constexpr bool kFits[kPlaceCount][std::size(kInstruments)] = {
++    {false, true, true, false}, {true, false, false, false}, {false, false, false, true}, {false, true, true, false}};
++
++// The functions called here: their size, and the FNV-1a hash of their code in version 2.21.
++struct Known {
++    u64 at;
++    u32 size, hash;
++};
++constexpr Known kKnown[] = {
++    {kPause, 144, 0x56F8DCC8},           {kNoMenuOpen, 177, 0xB8F1E69B},
++    {kSetDifficulty, 34, 0x8E35F837},    {kPlayerAt, 32, 0xFA130C54},
++    {kSlotPlayer, 147, 0x1991EBBA},      {kRemove, 255, 0xEDFE9B4F},
++    {kJoin, 541, 0x7D4604B5},            {kChooseInstrument, 1057, 0x0E3CABB9},
++    {kChooseDifficulty, 1625, 0x65DD53A1}, {kSkip, 440, 0xF7751F89},
++    {kSetSetlist, 383, 0xE446A527},      {kAddLast, 1157, 0xF2C804F2},
++    {kDropLast, 102, 0x0E174D2A},        {kSymbol, 684, 0x4D9CE599},
++    {kSongInfo, 398, 0xD66367A5},        {kIsSignedIn, 25, 0xC02794CB},
++    {kProfileUser, 47, 0x60E3DFC0}};
++
++std::filesystem::path g_commands;  // the file they come from
++std::filesystem::path g_state;     // what the web page is told
++
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++
++template <typename T>
++T& At(void* object, size_t offset) {
++    return *reinterpret_cast<T*>(static_cast<u8*>(object) + offset);
++}
++
++// The game's vector there.
++template <typename T>
++std::span<T> Vector(void* object, size_t offset) {
++    return {At<T*>(object, offset), At<T*>(object, offset + 8)};
++}
++
++template <typename... Args>
++void Say(const char* format, Args... args) {
++    Log((std::string("game actions: ") + format).c_str(), args...);
++}
++
++// Why the command being run was not done, in one word for the web page; "" when it was.
++const char* g_why = "";
++
++template <typename... Args>
++void No(const char* why, const char* format, Args... args) {
++    g_why = why;
++    Say(format, args...);
++}
++
++bool MenuOpen() {
++    void* const players = *Game<void*>(kPlayers);
++    return !players || !Game<SYSV bool(void*)>(kNoMenuOpen)(players);
++}
++
++enum class Needs { Nothing, NoMenu, Paused };  // Paused: and no menu open
++
++// Whether this is a song played offline, as the command needs it; logs why not.
++bool Allowed(const char* action, u8* song, Needs needs) {
++    if (!InSong()) {
++        No("not-in-song", "%s: not on the song screen, nothing done", action);
++    } else if (*Game<const u8>(kOnlineSession)) {
++        No("online", "%s: an online session, nothing done", action);
++    } else if (needs != Needs::Nothing && MenuOpen()) {
++        No("menu-open", "%s: a player has a menu open, nothing done", action);
++    } else if (needs == Needs::Paused && !song[kPaused]) {
++        No("not-paused", "%s: the song is not paused, nothing done", action);
++    } else {
++        return true;
++    }
++    return false;
++}
++
++void PauseOrResume(u8* song, bool pause) {
++    const char* const action = pause ? "pause" : "resume";
++    if ((song[kPaused] != 0) == pause) {
++        Say("%s: the song already is, nothing done", action);
++        return;
++    }
++    if (!Allowed(action, song, pause ? Needs::Nothing : Needs::NoMenu)) return;
++    const bool agreed = Game<SYSV bool(u8*, u32)>(kPause)(song, pause ? 1 : 0);
++    if (!agreed) g_why = "refused";
++    Say("%s: the game %s; the song is %s", action, agreed ? "agreed" : "refused",
++        song[kPaused] ? "paused" : "not paused");
++}
++
++std::span<u8*> Places() {
++    u8* const menu = *Game<u8*>(kMenu);
++    return menu ? Vector<u8*>(menu, kPlaces) : std::span<u8*>{};
++}
++
++u8* PlaceNumber(int number) {
++    for (u8* place : Places()) {
++        if (place && At<s64>(place, kNumber) == number - 1) return place;
++    }
++    return nullptr;
++}
++
++u8* PlayerAt(u8* place) {
++    return place ? Game<SYSV u8*(u8*)>(kPlayerAt)(place) : nullptr;
++}
++
++template <size_t N>
++const char* Name(const char* const (&names)[N], s32 value) {
++    return value >= 0 && value < s32(N) ? names[value] : "unknown";
++}
++
++void SetDifficulty(u8* song, int number, s32 level) {
++    if (!Allowed("difficulty", song, Needs::Paused)) return;
++    u8* const player = PlayerAt(PlaceNumber(number));
++    if (!player || !At<void*>(player, kTrack)) {
++        No("no-player", "difficulty: no player with a track at place %d, nothing done", number);
++        return;
++    }
++    const s32 before = At<s32>(player, kDifficulty);
++    Game<SYSV void(u8*, s32, u32)>(kSetDifficulty)(player, level, 0);
++    if (At<s32>(player, kDifficulty) != level) g_why = "refused";
++    Say("difficulty: place %d, %s to %s; the game has %s", number, Name(kLevels, before), Name(kLevels, level),
++        Name(kLevels, At<s32>(player, kDifficulty)));
++}
++
++void Remove(u8* song, int number) {
++    if (!Allowed("remove", song, Needs::Paused)) return;
++    u8* const place = PlaceNumber(number);
++    if (!PlayerAt(place)) {
++        No("no-player", "remove: no player at place %d, nothing done", number);
++        return;
++    }
++    Game<SYSV void(u8*)>(kRemove)(place);
++    if (PlayerAt(place)) g_why = "refused";
++    Say("remove: place %d %s; the song is %s", number, PlayerAt(place) ? "still has a player" : "is free",
++        song[kPaused] ? "paused" : "not paused");
++}
++
++// Where the game puts a player who joins: the first free place they could be at (be9640, c0bb10).
++u8* PlaceFor(u8* player) {
++    for (u8* place : Places()) {
++        if (!place || PlayerAt(place)) continue;
++        const auto could_join = Vector<u8*>(place, kCouldJoin);
++        if (std::find(could_join.begin(), could_join.end(), player) != could_join.end()) return place;
++    }
++    return nullptr;
++}
++
++// The first player in no place whom the game would put at this one.
++u8* FreePlayer(u8* place) {
++    if (!place || PlayerAt(place)) return nullptr;
++    for (u8* player : Vector<u8*>(place, kCouldJoin)) {
++        if (player && !At<u8>(player, kInPlace) && PlaceFor(player) == place) return player;
++    }
++    return nullptr;
++}
++
++// For each place, the choices to make for a player who joined, when their menu asks.
++struct Joining {
++    u64 until = 0;  // 0: none
++    s32 instrument = 0, level = 0;
++    bool told = false;  // the instrument is chosen
++};
++Joining g_joining[kPlaceCount];
++
++void Add(u8* song, int number, s32 instrument, s32 level) {  // an instrument of -1: they choose
++    if (!Allowed("add", song, Needs::Nothing)) return;
++    u8* const place = PlaceNumber(number);
++    if (PlayerAt(place)) {
++        No("place-taken", "add: place %d has a player already, nothing done", number);
++        return;
++    }
++    u8* const player = FreePlayer(place);
++    if (!player) {
++        No("nobody-free", "add: no player whom the game would put at place %d, nothing done", number);
++        return;
++    }
++    if (instrument >= 0 && !kFits[number - 1][instrument]) {
++        No("wrong-instrument", "add: no %s at place %d, nothing done", kInstruments[instrument], number);
++        return;
++    }
++    Game<SYSV void(u8*, u8*)>(kJoin)(*Game<u8*>(kMenu), player);
++    if (PlayerAt(place) != player) {
++        No("refused", "add: the game refused");
++        return;
++    }
++    Say("add: a player joined place %d; their menu is in state %d%s", number, At<s32>(player, kState),
++        instrument < 0 ? ", they choose there" : "");
++    if (instrument >= 0) g_joining[number - 1] = {GetTickCount64() + 10000, instrument, level};
++}
++
++// Each frame: makes the choices of the player who joined there, once their menu asks.
++void GoOnJoining(int number) {
++    Joining& joining = g_joining[number - 1];
++    if (!joining.until) return;
++    u8* const place = PlaceNumber(number);
++    u8* const player = PlayerAt(place);
++    const s32 state = player ? At<s32>(player, kState) : 0;
++    if (!player || !InSong() || GetTickCount64() > joining.until) {
++        Say("add: place %d: %s (state %d)", number, player ? "their menu did not come; left to them" : "they are gone",
++            state);
++    } else if (state == kChoosingInstrument && !joining.told) {
++        Game<SYSV void(u8*, s32, u32, u32, s32)>(kChooseInstrument)(place, joining.instrument, 0, 0, kChoosingDifficulty);
++        At<u8>(*Game<u8*>(kMenu), kShowAgain) = 1;
++        joining.told = true;
++        return;
++    } else if (state == kChoosingDifficulty && At<s32>(player, kInstrument) == joining.instrument) {
++        Game<SYSV void(u8*, s32)>(kChooseDifficulty)(place, joining.level);
++        Say("add: place %d plays %s, %s; %s", number, Name(kInstruments, At<s32>(player, kInstrument)),
++            Name(kLevels, At<s32>(player, kDifficulty)), At<void*>(player, kTrack) ? "in the song" : "no track yet");
++    } else if (state == kChoosingInstrument) {
++        return;  // the game did not take it yet
++    } else {
++        Say("add: place %d: their menu asks for something else (state %d); left to them", number, state);
++    }
++    joining = {};
++}
++
++// The setlist, when it is quickplay's and agrees with the songs still to play.
++struct Setlist {
++    u8* mode = nullptr;
++    u8* queue = nullptr;
++    std::vector<u64> songs;
++    u64 on = 0;  // which one is on
++};
++
++// Why it cannot be changed: a word, and what the log says; null when it can.
++struct Refusal {
++    const char* word = nullptr;
++    const char* text = nullptr;
++};
++
++Refusal LookAtSetlist(u8* song, Setlist& list) {
++    list.mode = *Game<u8*>(kMode);
++    list.queue = *Game<u8*>(kQueue);
++    if (!list.mode || !list.queue || At<s32>(list.mode, kModeNumber) != kQuickplay) return {"not-quickplay", "not in quickplay"};
++    if (song[kOver]) return {"song-over", "the song is over"};
++    const auto songs = Vector<u64>(list.mode, kSetlist);
++    list.songs.assign(songs.begin(), songs.end());
++    list.on = At<u64>(list.mode, kSongOn);
++    const u64 to_play = At<u64>(list.queue, kSongCount);
++    if (list.on >= list.songs.size() || to_play != list.songs.size() - list.on ||
++        At<u64>(At<u8*>(list.queue, kFirstSong), kSongName) != list.songs[list.on]) {
++        return {"setlist", "the setlist is not the songs to play"};
++    }
++    return {};
++}
++
++bool ReadSetlist(const char* action, u8* song, Setlist& list) {
++    const Refusal why = LookAtSetlist(song, list);
++    if (why.word) No(why.word, "%s: %s, nothing done", action, why.text);
++    return !why.word;
++}
++
++void Skip(u8* song) {
++    Setlist list;
++    if (!Allowed("skip", song, Needs::Paused) || !ReadSetlist("skip", song, list)) return;
++    u8* place = nullptr;
++    for (int number = 1; number <= kPlaceCount && !PlayerAt(place); ++number) place = PlaceNumber(number);
++    if (list.songs.size() < 2 || !PlayerAt(place)) {
++        const bool one = list.songs.size() < 2;
++        No(one ? "last-song" : "no-player", "skip: %s, nothing done", one ? "the setlist has one song" : "no player");
++        return;
++    }
++    Game<SYSV void(u8*)>(kSkip)(place);
++    if (!song[kOver]) g_why = "refused";
++    Say("skip: the song is %s; %llu to play after it", song[kOver] ? "over" : "still on",
++        list.songs.size() - list.on - 1);
++}
++
++u64 SongNamed(const std::string& name) {
++    void* const songs = *Game<void*>(kSongs);
++    if (!songs || name.size() > 64) return 0;
++    u64 token = 0;
++    Game<SYSV void(u64*, const char*)>(kSymbol)(&token, name.c_str());
++    return Game<SYSV void*(void*, u64, u32)>(kSongInfo)(songs, token, 1) ? token : 0;
++}
++
++void ChangeQueue(u8* song, const std::string& how, const std::vector<std::string>& names) {
++    Setlist list;
++    if (!Allowed("queue", song, Needs::Nothing) || !ReadSetlist("queue", song, list)) return;
++    std::vector<u64> added;
++    for (const std::string& name : names) {
++        added.push_back(SongNamed(name));
++        if (!added.back()) {
++            No("unknown-song", "queue: the game has no song \"%s\", nothing done", name.c_str());
++            return;
++        }
++    }
++    const auto next = list.songs.begin() + s64(list.on) + 1;
++    std::vector<u64> after(next, list.songs.end());
++    if (how == "set") after.clear();
++    after.insert(how == "next" ? after.begin() : after.end(), added.begin(), added.end());
++
++    // The songs both have stay; those after them go, last first, and the new ones come.
++    const size_t same = size_t(std::mismatch(next, list.songs.end(), after.begin(), after.end()).first - next);
++    for (size_t left = list.songs.size() - list.on - 1; left > same; --left) {
++        Game<SYSV u64(u8*)>(kDropLast)(list.queue);
++    }
++    for (size_t i = same; i < after.size(); ++i) Game<SYSV void(u8*, u64, u32)>(kAddLast)(list.queue, after[i], 0);
++    std::vector<u64> all(list.songs.begin(), next);
++    all.insert(all.end(), after.begin(), after.end());
++    const u64* const range[] = {all.data(), all.data() + all.size()};  // the start of the game's vector
++    Game<SYSV void(u8*, const u64* const*, u32, u64)>(kSetSetlist)(list.mode, range, At<u8>(list.mode, kSetlistByte),
++                                                                   list.on);
++    Say("queue: %zu after this one; the game has %llu to play, this one counted", after.size(),
++        At<u64>(list.queue, kSongCount));
++}
++
++template <size_t N>
++bool Read(const std::string& word, const char* const (&names)[N], s32& value) {
++    for (value = 0; value < s32(N); ++value) {
++        if (word == names[value]) return true;
++    }
++    return false;
++}
++
++void Run(u8* song, const std::string& line) {
++    std::istringstream in(line);
++    std::vector<std::string> words{std::istream_iterator<std::string>(in), {}};
++    if (words.empty()) return;
++    const std::string action = words[0];
++    const size_t count = words.size();
++    const int number = count > 1 && words[1].size() == 1 ? words[1][0] - '0' : 0;
++    const bool placed = number >= 1 && number <= kPlaceCount;
++    s32 instrument = -1, level = -1;
++    if ((action == "pause" || action == "resume") && count == 1) {
++        PauseOrResume(song, action == "pause");
++    } else if (action == "difficulty" && count == 3 && placed && Read(words[2], kLevels, level)) {
++        SetDifficulty(song, number, level);
++    } else if (action == "remove" && count == 2 && placed) {
++        Remove(song, number);
++    } else if (action == "add" && placed &&
++               (count == 2 || (count == 4 && Read(words[2], kInstruments, instrument) && Read(words[3], kLevels, level)))) {
++        Add(song, number, instrument, level);
++    } else if (action == "skip" && count == 1) {
++        Skip(song);
++    } else if (action == "queue" && ((count == 3 && (words[1] == "add" || words[1] == "next")) ||
++                                     (count >= 2 && words[1] == "set"))) {
++        ChangeQueue(song, words[1], {words.begin() + 2, words.end()});
++    } else {
++        No("not-a-command", "\"%s\" is no command", line.substr(0, 100).c_str());
++    }
++}
++
++// The web page's commands: numbered, run one after another, with some time before and after when they need the song
++// paused, as the menus' own pauses have. The game's thread alone.
++struct Order {
++    u64 id = 0;
++    bool paused = false;  // for a paused song: paused first, and let go on after
++    std::string line;
++};
++struct Result {
++    u64 id = 0;
++    const char* why = "";
++};
++constexpr u64 kStepMs = 150;
++std::deque<Order> g_orders;
++std::deque<Result> g_results;  // the last ones, for the state
++u64 g_last_order = 0;          // the greatest number seen
++bool g_answered = false;       // since the state was last given
++
++struct Doing {
++    enum class Step { First, Command, After } step = Step::First;
++    u64 not_before = 0;
++    bool resume = false;  // the song was not paused before
++    const char* why = "";
++} g_doing;
++
++void Answer(const char* why) {
++    g_results.push_back({g_orders.front().id, why});
++    if (g_results.size() > 32) g_results.pop_front();
++    g_orders.pop_front();
++    g_doing = {};
++    g_answered = true;
++}
++
++// "#17 paused skip" into the orders; nothing for a line without a number.
++void TakeOrder(const std::string& line) {
++    if (line.size() < 2 || line[0] != '#' || line[1] < '0' || line[1] > '9') return;
++    char* end = nullptr;
++    Order order;
++    order.id = std::strtoull(line.c_str() + 1, &end, 10);
++    if (order.id <= g_last_order || g_orders.size() >= 64) return;
++    g_last_order = order.id;
++    order.line = end;
++    order.line.erase(0, std::min(order.line.find_first_not_of(' '), order.line.size()));
++    if ((order.paused = order.line.starts_with("paused "))) order.line.erase(0, 7);
++    g_orders.push_back(std::move(order));
++}
++
++// Each frame: a step of the first order.
++void GoOnOrders(u8* song) {
++    static u8* of = nullptr;
++    if (song != of) {  // another song: what was asked of the last one is not for it
++        of = song;
++        while (!g_orders.empty()) Answer("song-over");
++    }
++    if (g_orders.empty() || GetTickCount64() < g_doing.not_before) return;
++    const Order& order = g_orders.front();
++    g_why = "";
++    switch (g_doing.step) {
++    case Doing::Step::First:
++        if (order.paused && !song[kPaused]) {
++            // Not behind an open menu: the command would not be done, and the song would stay paused.
++            if (Allowed("pause", song, Needs::NoMenu)) PauseOrResume(song, true);
++            if (!song[kPaused]) {
++                Answer(*g_why ? g_why : "refused");
++                return;
++            }
++            g_doing = {Doing::Step::Command, GetTickCount64() + kStepMs, true, ""};
++            return;
++        }
++        [[fallthrough]];
++    case Doing::Step::Command: {
++        const std::string line = order.line;
++        const bool resume = g_doing.resume;
++        Run(song, line);
++        if (!resume) {
++            Answer(g_why);
++            return;
++        }
++        g_doing = {Doing::Step::After, GetTickCount64() + kStepMs, true, g_why};
++        return;
++    }
++    case Doing::Step::After:
++        // The game may have let it go on by itself (a player removed), or be done with it (skipped).
++        if (song[kPaused] && !song[kOver]) PauseOrResume(song, false);
++        Answer(g_doing.why);
++        return;
++    }
++}
++
++// Takes the file's orders when it was saved: looked at ten times a second, and read once it is the same twice.
++void ReadCommands() {
++    struct Stamp {
++        std::filesystem::file_time_type time{};
++        std::uintmax_t size = 0;
++        bool operator==(const Stamp&) const = default;
++    };
++    static Stamp done, last;
++    static u64 looked_at = 0;
++    const u64 now = GetTickCount64();
++    if (now - looked_at < 100) return;
++    looked_at = now;
++    Stamp stamp;
++    std::error_code error;
++    stamp.time = std::filesystem::last_write_time(g_commands, error);
++    if (!error) stamp.size = std::filesystem::file_size(g_commands, error);
++    if (error) stamp = {};
++    const bool settled = stamp == last;
++    last = stamp;
++    if (!settled || stamp == done) return;
++    std::ifstream file(g_commands);
++    if (!file) return;  // still being written
++    done = stamp;
++    if (stamp.size > 0x10000) return;
++    for (std::string line; std::getline(file, line);) {
++        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
++        TakeOrder(line);
++    }
++}
++
++// --- The state, for the web page ---
++
++// The text the writer puts in the file, without its beat; the game's thread leaves it here.
++std::mutex g_said_mutex;
++std::condition_variable g_said_wake;
++std::string g_said;
++u64 g_said_at = 0;
++bool g_said_new = false;
++
++// A name of the game's in JSON: its short names are plain words.
++std::string Quoted(const char* text) {
++    std::string out = "\"";
++    for (size_t i = 0; text && text[i] && i < 64; ++i) {
++        const char c = text[i];
++        out += c < ' ' || c > '~' || c == '"' || c == '\\' ? '?' : c;
++    }
++    return out + "\"";
++}
++
++const char* YesNo(bool value) { return value ? "true" : "false"; }
++
++std::string SongJson(u8* song) {
++    Setlist list;
++    const bool open = !LookAtSetlist(song, list).word;
++    const char* name = nullptr;
++    if (open) {
++        name = reinterpret_cast<const char*>(list.songs[list.on]);
++    } else if (list.queue && At<u64>(list.queue, kSongCount)) {
++        name = At<const char*>(At<u8*>(list.queue, kFirstSong), kSongName);
++    }
++    const float time = At<float>(song, kTime), progress = At<float>(song, kProgress);
++    char numbers[160];
++    std::snprintf(numbers, sizeof(numbers), ",\"position\":%.0f,\"progress\":%.5f,\"mode\":%d",
++                  std::isfinite(time) ? time : 0.0f, std::isfinite(progress) ? progress : 0.0f,
++                  list.mode ? At<s32>(list.mode, kModeNumber) : -1);
++    std::string out = "{\"name\":" + Quoted(name) + ",\"paused\":" + YesNo(song[kPaused]) + ",\"over\":" +
++                      YesNo(song[kOver]) + ",\"menu_open\":" + YesNo(MenuOpen()) + numbers;
++    if (open) {
++        out += ",\"on\":" + std::to_string(list.on) + ",\"setlist\":[";
++        for (size_t i = 0; i < list.songs.size(); ++i) {
++            out += (i ? "," : "") + Quoted(reinterpret_cast<const char*>(list.songs[i]));
++        }
++        out += "]";
++    }
++    return out + "}";
++}
++
++// Which of the launcher's players 1 to 4 a player of the game is; 0 when they have no user.
++int LauncherPlayer(u8* player) {
++    const User* const user = UserManagement.GetUserByID(At<s32>(player, kUser));
++    return user ? user->player_index : 0;
++}
++
++// The folder in user\home\ of the profile a player has, which can be another than the launcher's for them: the game
++// lets every player change it (guest_players.cpp). "" without one.
++std::string ProfileFolder(u8* player) {
++    if (At<u64>(player, 0) != GameImageBase() + kPlayerVtable) return {};
++    const s32 user = Game<SYSV s32(u8*)>(kProfileUser)(player);
++    if (user == -1 || UserManagement.IsGuest(UserManagement.GetUserByID(user))) return {};
++    return PlayerHomeFolder(user).filename().string();
++}
++
++std::string PlacesJson() {
++    std::string out;
++    for (int number = 1; number <= kPlaceCount; ++number) {
++        u8* const place = PlaceNumber(number);
++        if (!place) continue;
++        u8* const player = PlayerAt(place);
++        out += out.empty() ? "" : ",";
++        out += "{\"place\":" + std::to_string(number) + ",\"playing\":" + YesNo(player);
++        if (player) {
++            out += ",\"player\":" + std::to_string(LauncherPlayer(player)) + ",\"home\":" + Quoted(ProfileFolder(player).c_str());
++            out += std::string(",\"instrument\":\"") + Name(kInstruments, At<s32>(player, kInstrument)) + "\",\"level\":\"" +
++                   Name(kLevels, At<s32>(player, kDifficulty)) + "\",\"track\":" + YesNo(At<void*>(player, kTrack)) +
++                   ",\"menu\":" + std::to_string(At<s32>(player, kState));
++        }
++        out += std::string(",\"can_join\":") + YesNo(!player && FreePlayer(place)) + ",\"fits\":[";
++        const char* comma = "";
++        for (size_t i = 0; i < std::size(kInstruments); ++i) {
++            if (!kFits[number - 1][i]) continue;
++            out += std::string(comma) + "\"" + kInstruments[i] + "\"";
++            comma = ",";
++        }
++        out += "]}";
++    }
++    return "[" + out + "]";
++}
++
++std::string ResultsJson() {
++    std::string out;
++    for (const Result& result : g_results) {
++        out += (out.empty() ? "" : ",") + ("{\"id\":" + std::to_string(result.id)) + ",\"why\":\"" + result.why + "\"}";
++    }
++    return "[" + out + "]";
++}
++
++// What is said with no song, or online.
++std::string Said(const std::string& song, const std::string& places, const std::string& results) {
++    return "\"screen\":" + std::to_string(GameScreen()) + ",\"online\":" + YesNo(*Game<const u8>(kOnlineSession)) +
++           ",\"song\":" + song + ",\"places\":" + places + ",\"results\":" + results + "}\n";
++}
++
++// Five times a second in a song, and as soon as a command is answered. The game's thread: it only leaves the text.
++void SayState(u8* song) {
++    static u64 said_at = 0;
++    const u64 now = GetTickCount64();
++    if (now - said_at < 200 && !g_answered) return;
++    said_at = now;
++    g_answered = false;
++    const bool offline = InSong() && !*Game<const u8>(kOnlineSession);
++    std::string text = Said(offline ? SongJson(song) : "null", offline ? PlacesJson() : "[]", ResultsJson());
++    // The time that passes is not a change: once a second is enough for it.
++    static std::string last;
++    std::string but_time = text;
++    if (const size_t from = text.find("\"position\""), to = text.find("\"mode\""); from < to && to != std::string::npos) {
++        but_time.erase(from, to - from);
++    }
++    const bool changed = but_time != last;
++    last = std::move(but_time);
++    {
++        std::lock_guard lock(g_said_mutex);
++        g_said_new = g_said_new || changed;
++        g_said = std::move(text);
++        g_said_at = now;
++    }
++    g_said_wake.notify_one();
++}
++
++bool WriteState(const std::string& text) {
++    std::filesystem::path beside = g_state;
++    beside += L".new";
++    const HANDLE file = CreateFileW(beside.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (file == INVALID_HANDLE_VALUE) return false;
++    DWORD written = 0;
++    const bool whole = WriteFile(file, text.data(), DWORD(text.size()), &written, nullptr) && written == text.size();
++    CloseHandle(file);
++    return whole && MoveFileExW(beside.c_str(), g_state.c_str(), MOVEFILE_REPLACE_EXISTING);
++}
++
++// The writer's thread: the disk is not the game's thread's to wait for.
++void WriteStates() {
++    u64 beat = 0, written_at = 0;
++    bool failed = false;
++    for (;;) {
++        std::string text;
++        {
++            std::unique_lock lock(g_said_mutex);
++            g_said_wake.wait_for(lock, std::chrono::milliseconds(250), [] { return g_said_new; });
++            const u64 now = GetTickCount64();
++            const bool song = g_said_at && now - g_said_at < 1500;
++            if (!(song && g_said_new) && now - written_at < 1000) continue;
++            g_said_new = false;
++            if (song) text = g_said;
++            written_at = now;
++        }
++        // No song's update for a while: the menus, or a screen that loads.
++        if (text.empty()) text = Said("null", "[]", "[]");
++        if (!WriteState("{\"beat\":" + std::to_string(++beat) + "," + text) && !failed) {
++            failed = true;
++            Say("the state could not be written; it is tried again each time");
++        }
++    }
++}
++
++SYSV void Update(u8* song) {
++    ReadCommands();
++    GoOnOrders(song);
++    for (int number = 1; number <= kPlaceCount; ++number) GoOnJoining(number);
++    if (*Game<u8*>(kSong) != song) return;  // a command ended it
++    SayState(song);
++    Game<SYSV void(u8*)>(kUpdate)(song);
++}
++
++bool IsVersion221() {
++    return std::all_of(std::begin(kKnown), std::end(kKnown), [](const Known& known) {
++        u32 hash = 0x811C9DC5;
++        for (const u8* at = Game<u8>(known.at); at != Game<u8>(known.at + known.size); ++at) {
++            hash = (hash ^ *at) * 0x01000193;
++        }
++        return hash == known.hash;
++    });
++}
++
++}  // namespace
++
++// Called with the game's image mapped and still writable. `logs`: the folder of RB4.log.
++void PatchGameActions(const std::filesystem::path& logs) {
++    if (Option("rb4_web_server") != "true") return;
++    u8* const call = Game<u8>(kUpdateCall);
++    s32 to = 0;
++    std::memcpy(&to, call + 1, 4);
++    if (call[0] != 0xE8 || s64(kUpdateCall) + 5 + to != s64(kUpdate) || !IsVersion221()) {
++        Say("not where version 2.21 has them; off");
++        return;
++    }
++    u8* const stub = GameNearMemory(16, uintptr_t(call));
++    if (!stub) {
++        Say("no memory near the game's code; off");
++        return;
++    }
++    g_commands = logs / "RB4Native_commands.txt";
++    g_state = logs / "RB4Native_state.json";
++    const u64 host = reinterpret_cast<u64>(&Update);  // "mov rax, host; jmp rax"
++    stub[0] = 0x48, stub[1] = 0xB8;
++    std::memcpy(stub + 2, &host, 8);
++    stub[10] = 0xFF, stub[11] = 0xE0;
++    FlushInstructionCache(GetCurrentProcess(), stub, 16);
++    to = s32(s64(reinterpret_cast<u64>(stub)) - s64(reinterpret_cast<u64>(call) + 5));
++    std::memcpy(call + 1, &to, 4);
++    std::thread(WriteStates).detach();
++    Say("on for the launcher's web page (rb4_web_server)");
++}
++
++}  // namespace rb4
+diff --git a/src/rb4native/host/quit_prompt.cpp b/src/rb4native/host/quit_prompt.cpp
+index b40605f6..fd31e9ce 100644
+--- a/src/rb4native/host/quit_prompt.cpp
++++ b/src/rb4native/host/quit_prompt.cpp
+@@ -172,6 +172,12 @@ bool InSong() {
+            (pending == -1 || pending == kLayoutGame);
+ }
+ 
++// theRBMetaState's current layout; -1 when it is not where version 2.21 has it (game_actions.cpp's state).
++int GameScreen() {
++    s32 current = 0, pending = 0;
++    return ReadLayouts(current, pending, nullptr) ? current : -1;
++}
++
+ // The menus take the pads: no song on, or its screen shows something else than the song (the results, a failed
+ // song, the vote for the next one: theRBMetaState's gameplay state, +0x164), or the song is paused (its pause
+ // menu): the "seconds" clock of TheTimeMgr (0x19F2520 holds its address; its timelines at +240, 32 bytes each,
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index ab4a4042..c9f989a1 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -111,6 +111,7 @@ bool PatchPreviewMixer();  // preview_mixer.cpp
+ void PatchLibraryMusic();  // library_music.cpp
+ void InstallDrumTiming(u64 base);  // drum_timing.cpp
+ void InstallExpertPlus(u64 base);  // expert_plus_menu.cpp
++void PatchGameActions(const std::filesystem::path& logs);  // game_actions.cpp
+ u8* GameNearMemory(size_t size, uintptr_t near_address);  // song_sources.cpp: executable, a rel32 from the game
+ 
+ const LoadedModule* ModuleAt(u64 address) {
+@@ -125,6 +126,7 @@ namespace {
+ constexpr u64 kBase = 0x40000000ULL;
+ LinkedImage g_image;
+ bool g_prepared = false;
++fs::path g_logs;  // the folder of RB4.log
+ 
+ // The libraries the runtime implements in place of shadPS4's: each function the game imports from
+ // them is the runtime's (one it does not implement is a logged stub, never shadPS4's). The other
+@@ -863,6 +865,7 @@ void PrepareImage(const fs::path& game_folder) {
+     InstallDrumTiming(g_image.base);
+     InstallExpertPlus(g_image.base);
+     PatchContentScan();
++    PatchGameActions(g_logs);  // nothing without the launcher's web page
+     g_prepared = true;
+ }
+ 
+@@ -1057,6 +1060,7 @@ void InstallHooks() {
+     fs::create_directories(logs, ec);
+     fs::remove(logs / "RB4Native.log", ec);  // its name up to 1.2.6
+     rb4::OpenLog((logs / "RB4.log").string().c_str());
++    rb4::g_logs = logs;
+     rb4::Log("RB4Native: Rock Band 4's code on the native runtime, with shadPS4's renderer");
+     auto& hooks = Rb4::Native::Get();
+     hooks.enabled = true;
+-- 
+2.43.0
+

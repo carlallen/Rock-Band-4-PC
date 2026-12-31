@@ -61,7 +61,8 @@ enum class ToggleGroup {
   kDeveloper,  // launcher next: Settings > Developer (a PlayStation 4 game's; page_settings_board.cpp)
   kQuality,  // a PlayStation 4 game's Settings > Graphics: its picture's quality
   kLauncher,  // Settings > General > Launcher (Rock Band 4's buttons shown)
-  kStageKit  // Settings > Stage Kit (Rock Band 4: lights in the room that follow the song)
+  kStageKit,  // Settings > Stage Kit (Rock Band 4: lights in the room that follow the song)
+  kWebServer  // Settings > General > Remote control (Rock Band 4's web page, launcher/web)
 };
 
 // When a switch under Upscaling is shown (it is ignored otherwise; its value is kept): always, while something enlarges

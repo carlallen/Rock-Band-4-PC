@@ -4,6 +4,7 @@
 // pages draw with (the avatars, their pickers).
 
 #include "app.h"
+#include "file_picker.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -272,7 +273,7 @@ void App::FitPlayerProfiles() {
     for (size_t before = 1; before < p; ++before) taken |= id == o.player_profiles[before];
     const profiles::Profile* profile = id.empty() || taken ? nullptr : store_.Find(id);
     if (!profile) id.clear();
-    settings_.player_names[p] = profile ? profile->name : std::string();
+    settings_.player_names[p] = profile ? profile->name : o.player_guest_names[p];
     settings_.player_homes[p] = profile ? ProfileHome(profile->id) : std::string();
   }
   constexpr size_t kMostSpare = 8;  // as many as the game takes (the port's options.h)
@@ -299,6 +300,42 @@ int App::PlayerOf(const std::string& id) const {
     if (settings_.o.player_profiles[p] == id) return int(p) + 1;
   }
   return 0;
+}
+
+const profiles::Profile* App::PlayerProfile(int player) const {
+  if (player == 1) return store_.Current();
+  const std::string& id = settings_.o.player_profiles[size_t(player - 1)];
+  const auto it = std::find_if(store_.profiles.begin(), store_.profiles.end(), [&](const profiles::Profile& each) { return each.id == id; });
+  return id.empty() || it == store_.profiles.end() ? nullptr : &*it;
+}
+
+std::string App::PlayerName(int player) const {
+  const profiles::Profile* const profile = PlayerProfile(player);
+  return profile ? profile->name : player == 1 ? std::string() : settings_.o.player_guest_names[size_t(player - 1)];
+}
+
+bool App::GivePlayer(Options& o, int player, const std::string& who) const {
+  constexpr std::string_view kProfile = "profile:", kName = "name:";
+  if (player < 2 || player > 4) return false;
+  std::string id, name;
+  if (who.starts_with(kProfile)) {
+    id = who.substr(kProfile.size());
+    if (id == store_.current ||
+        std::none_of(store_.profiles.begin(), store_.profiles.end(), [&](const profiles::Profile& each) { return each.id == id; })) {
+      return false;
+    }
+    for (std::string& other : o.player_profiles) {  // one player a profile
+      if (other == id) other.clear();
+    }
+  } else if (who.starts_with(kName)) {
+    name = profiles::Clip(profiles::Trim(who.substr(kName.size())), profiles::kNameMax);
+    if (name.empty() || std::any_of(name.begin(), name.end(), [](char c) { return static_cast<unsigned char>(c) < ' '; })) return false;
+  } else if (!who.empty()) {
+    return false;
+  }
+  o.player_profiles[size_t(player - 1)] = id;
+  o.player_guest_names[size_t(player - 1)] = name;
+  return true;
 }
 
 void App::ForgetPlayerProfile([[maybe_unused]] const std::string& id) {
@@ -382,7 +419,7 @@ void App::BrowsePhoto() {
   static SDL_DialogFileFilter filters[1];
   filters[0] = {"JPG, PNG", "jpg;jpeg;png;bmp;gif;webp;heic"};
   auto* holder = new std::shared_ptr<DialogResult>(photo_dialog_);
-  SDL_ShowOpenFileDialog(
+  ShowOpenFileDialog(
       [](void* userdata, const char* const* files, int) {
         auto* result = static_cast<std::shared_ptr<DialogResult>*>(userdata);
         if (files && files[0]) {
@@ -437,6 +474,11 @@ void App::DrawAvatar(ImVec2 pos, float size, std::string_view avatar, ImTextureI
 void App::ProfileDialogs(ImVec2 size) {
   PollPhoto();
   if (profile_dialog_ == ProfileDialog::kNone) {
+    return;
+  }
+  // The photo's own dialog takes this one's place, which opens again after it.
+  if (FilePickerOpen()) {
+    profile_dialog_opened_ = false;
     return;
   }
   constexpr const char* kPopup = "##profiles";

@@ -150,6 +150,12 @@ inline int MulDiv(int a, int b, int c) {
   return int((product >= 0) == (c >= 0) ? (product + (product >= 0 ? half : -half)) / c
                                         : (product - (product >= 0 ? half : -half)) / c);
 }
+// Milliseconds since the start, the time asleep with them.
+inline uint64_t GetTickCount64() {
+  timespec now = {};
+  clock_gettime(CLOCK_BOOTTIME, &now);
+  return uint64_t(now.tv_sec) * 1000 + uint64_t(now.tv_nsec) / 1'000'000;
+}
 // Windows' count of 100 ns units that stops while the computer sleeps: CLOCK_MONOTONIC does not count a suspend either.
 inline int QueryUnbiasedInterruptTime(uint64_t* time) {
   timespec now = {};

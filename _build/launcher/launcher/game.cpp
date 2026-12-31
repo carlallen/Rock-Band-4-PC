@@ -26,7 +26,9 @@ const GameTexts& GameTextsFor(uint32_t) {
                   "Broadcast on the network", "Stage Kit commands, for StageKitPied and programs like it.",
                   "WLED", "The game lights a WLED device itself, with no other program.",
                   "Automatically turn on/off", "The WLED device on when the game starts, and off when you are back here.",
-                  "Philips Hue", "Your Hue lights follow the song, through their bridge."},
+                  "Philips Hue", "Your Hue lights follow the song, through their bridge.",
+                  "Control from a phone", "A web page on your network: pause, difficulty, songs and the queue.",
+                  "Connect without the QR code", "The page's address is enough to open it."},
       .toggle_help = {"While Discord is open on this PC, your profile shows Playing Rock Band 4, with the main menu "
                       "or the song you play (its title, artist and time). Off: Discord shows nothing from the game.",
                       "When the render resolution (Display) is lower than the window or screen, AMD FidelityFX Super "
@@ -70,7 +72,22 @@ const GameTexts& GameTextsFor(uint32_t) {
                       "On, the game shows the song's lights on the lights of a Hue entertainment area, and gives them back "
                       "after the song. Make the area in the Hue app first, and close Hue Sync: the bridge takes one "
                       "program at a time. If the lights come late or early, change Lights Ahead in the song's Start menu: "
-                      "RB4PC Settings > Visuals > Graphics > Picture. Has flashing lights. It applies the next time the game starts."},
+                      "RB4PC Settings > Visuals > Graphics > Picture. Has flashing lights. It applies the next time the game starts.",
+                      "On, the launcher opens a web page for the phones, tablets and PCs of your network, while the "
+                      "launcher or the game runs. Only a device that scanned the QR code, or opened the page from this "
+                      "PC, can use it, unless Connect without the QR code is on. "
+#ifdef _WIN32
+                      "Windows asks once whether to let the "
+                      "launcher through its firewall: allow private networks. "
+#else
+                      "If this PC has a firewall, let the page's port through it. "
+#endif
+                      "The game takes the page's commands the "
+                      "next time it starts.",
+                      "On, any device on your network opens the page with the address below, typed in its browser: no "
+                      "QR code to scan. Anyone on that network can then control the game, so keep it off on a network "
+                      "you share with people you do not know. Off, only the devices that scanned the QR code can. It "
+                      "applies at once."},
       .choices = {"Player 1's instrument", "What the game sees player 1's controller as.",
                   "Player 2's instrument", "What the game sees player 2's controller as.",
                   "Player 3's instrument", "What the game sees player 3's controller as.",
@@ -107,7 +124,10 @@ const GameTexts& GameTextsFor(uint32_t) {
                   "Launcher logo", "The logo on the Home page.",
                   "Guitar timing", "How strict the game is with guitar and bass notes.",
                   "Guitar effects switch", "The sound effect picked by a Rock Band guitar's five-way switch.",
-                  "Menu music", "The songs that play in the game's menus."},
+                  "Menu music", "The songs that play in the game's menus.",
+                  "QR code in the game", "It opens the page on a phone.",
+                  "QR code's corner", "Where it is on the screen.",
+                  "QR code's size", "100 % is its normal size."},
       .choice_help = {
           "Vocals: a controller as the game's own, for a player who sings (with the microphone chosen on the "
           "Controls tab) or only uses the menus. Guitar: a guitar the PC sees as a controller (an Xbox 360 guitar, "
@@ -182,7 +202,12 @@ const GameTexts& GameTextsFor(uint32_t) {
           "Shuffle all: both. With these, the songs come in a random order. Game's own: the game's own order. The title "
           "screen keeps its music.\nYour library: random songs of your own, on the title screen too, each from where its preview "
           "starts. Songs you rated 1 star are left out. Volume Controls > Background Music in the game sets how loud they "
-          "are.\nIt applies the next time the game starts."},
+          "are.\nIt applies the next time the game starts.",
+          "While paused: shown over a paused song. The whole song: shown while you play too. It holds the key to the "
+          "page: whoever sees it can control the game, so mind it when you stream.",
+          "The corner of the screen the QR code is in.",
+          "In percent of its normal size, from 10 to 200. Smaller hides less of the game, but the phone has to be "
+          "closer to read it, and may not manage at the smallest sizes."},
       .choice_values = {{{"Vocals", "Guitar", "Drums"},
                          {"Vocals", "Guitar", "Drums"},
                          {"Vocals", "Guitar", "Drums"},
@@ -219,11 +244,29 @@ const GameTexts& GameTextsFor(uint32_t) {
                          {"Color", "Color outlined", "Black outlined", "Black, white text", "Black", "Rock Band 4", "Rivals"},
                          {"Rock Band 4", "Casual"},
                          {"The guitar's own", "No effect", "Wah-wah", "Echo", "Vibe", "Chorus"},
-                         {"Game's own", "Original", "Rivals", "Shuffle all", "Your library"}}},
+                         {"Game's own", "Original", "Rivals", "Shuffle all", "Your library"},
+                         {"Off", "While paused", "The whole song"},
+                         {"Top left", "Top right", "Bottom left", "Bottom right"},
+                         {}}},
       .extracting_title = "Installing the game",
       .extracting_text =
           "RB4.exe installs the game, its update and its add-ons from your packages. This takes 10 to 30 "
           "minutes. Do not close the launcher.",
+      .web_group = "Remote control",
+      .web_port = "Port",
+      .web_port_hint = "The page's TCP port on this PC.",
+      .web_port_help = "The page's TCP port on this PC, 8480 by default. Change it when another program uses it; the "
+                       "phones scan the QR code again.",
+      .web_port_sheet = "A number from 1024 to 65535. 8480 unless another program on this PC uses it.",
+      .web_port_invalid = "A number from 1024 to 65535.",
+      .web_address = "Address",
+      .web_address_help = "The page's address on your network. Choose it to open the page on this PC.",
+      .web_address_hint = "Opens the page on this PC.",
+      .web_address_open_hint = "Type it on your phone, or choose it to open the page here.",
+      .web_off = "Off",
+      .web_starting = "Starting...",
+      .web_failed = "Not running",
+      .web_failed_hint = "Another program uses this port: choose another one.",
   };
   return kEnglish;
 }

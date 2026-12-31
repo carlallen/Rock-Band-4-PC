@@ -1,0 +1,532 @@
+From cf20c43c6fcb7877ec71f718954c06119559d323 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 18:58:21 +0100
+Subject: [PATCH] rb4native: a QR code over the song, to open the launcher's
+ web page
+
+In a corner of the screen, while the song is paused or all the song long, a QR code with the web page's address.
+
+What to show comes from RB4Native_companion.txt, beside RB4.log, which the launcher writes when its web page starts and
+deletes when it stops: the address, when, which corner, and the size in percent (10 to 200, never less than a pixel a
+module). It is looked at once a second. Without the file nothing is drawn. None of the game's code is changed.
+
+The code is made here (qr_code.h: bytes, level M, versions 1 to 9, 180 characters at most). The address can hold the
+page's key, so it is never written in the log.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                   |   2 +
+ src/rb4native/host/companion.cpp | 193 +++++++++++++++++++++++
+ src/rb4native/host/qr_code.h     | 259 +++++++++++++++++++++++++++++++
+ src/rb4native/host/runtime.cpp   |   2 +
+ 4 files changed, 456 insertions(+)
+ create mode 100644 src/rb4native/host/companion.cpp
+ create mode 100644 src/rb4native/host/qr_code.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 45bcbc9f..8b653894 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1212,6 +1212,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/loader/linker.h
+     src/rb4native/host/content_scan.cpp
+     src/rb4native/host/activity_box.cpp
++    src/rb4native/host/companion.cpp
+     src/rb4native/host/discord_presence.cpp
+     src/rb4native/host/drum_timing.cpp
+     src/rb4native/host/expert_plus.cpp
+@@ -1259,6 +1260,7 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/options.cpp
+     src/rb4native/host/options.h
+     src/rb4native/host/game_font.h
++    src/rb4native/host/qr_code.h
+     src/rb4native/host/lyrics.cpp
+     src/rb4native/host/lyrics_text.h
+     src/rb4native/host/menu_music.h
+diff --git a/src/rb4native/host/companion.cpp b/src/rb4native/host/companion.cpp
+new file mode 100644
+index 00000000..f5a89a08
+--- /dev/null
++++ b/src/rb4native/host/companion.cpp
+@@ -0,0 +1,193 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// A QR code over the song, for a phone to open the companion site: the web page that controls the game. Drawn like
++// the lyrics (lyrics.cpp); none of the game's code is changed.
++//
++// What it says comes from RB4Native_companion.txt, in the folder of RB4.log, a word and its value on each line:
++//
++//   address http://192.168.1.20:8080/    the page: http or https, 180 characters at most
++//   show pause                           while the song is paused; or song: all the song long
++//   corner bottom-right                  or top-left, top-right, bottom-left
++//   size 100                             in percent of its normal size: 10 to 200
++//
++// Only the address is needed. No file, or none in it, and there is no code: so it is for the site's server to write
++// the file when it starts and to delete it when it stops. It is looked at once a second, during the game too.
++//
++// The address can hold a key to the game: it is never written in the log.
++//
++// Of version 2.21: 1aef778 holds the song's address (game_actions.cpp), whose byte +0xe4 says it is paused.
++
++#include <algorithm>
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <sstream>
++#include <string>
++
++#include <imgui.h>
++#include <windows.h>
++
++#include "common/types.h"
++#include "imgui/imgui_layer.h"
++#include "rb4native/host/log.h"
++#include "rb4native/host/qr_code.h"
++
++namespace rb4 {
++
++u64 GameImageBase();  // runtime.cpp
++bool InSong();        // quit_prompt.cpp
++
++namespace {
++
++constexpr u64 kSong = 0x1AEF778;
++constexpr size_t kPaused = 0xE4;
++constexpr const char* kCorners[] = {"top-left", "top-right", "bottom-left", "bottom-right"};
++constexpr float kSide = 300.0f;  // the normal size, on a screen 1080 lines high
++
++struct Companion {
++    Qr::Code code;
++    bool all_song = false;
++    size_t corner = 3;
++    int percent = 100;
++};
++
++// What the file asks for; `why` says what is wrong with it.
++Companion Parse(std::istream& in, std::string& why) {
++    Companion companion;
++    std::string line;
++    for (int number = 1; std::getline(in, line); ++number) {
++        if (line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);  // the mark some editors put first
++        std::istringstream words(line);
++        std::string key, value, more;
++        if (!(words >> key)) continue;
++        words >> value;
++        if (words >> more) {
++            why = "line " + std::to_string(number) + " has more than one value";
++        } else if (key == "address") {
++            const bool web = value.starts_with("http://") || value.starts_with("https://");
++            const bool plain = std::ranges::all_of(value, [](char c) { return c > ' ' && c < 0x7F; });
++            if (web && plain) companion.code = Qr::Make(value);
++            if (!companion.code.size) why = "the address is not http or https, or is too long";
++        } else if (key == "show" && (value == "pause" || value == "song")) {
++            companion.all_song = value == "song";
++        } else if (const auto corner = std::ranges::find(kCorners, value); key == "corner" && corner != std::end(kCorners)) {
++            companion.corner = size_t(corner - std::begin(kCorners));
++        } else if (key == "size" && !value.empty() && value.size() <= 3 &&
++                   std::ranges::all_of(value, [](char c) { return c >= '0' && c <= '9'; })) {
++            companion.percent = std::clamp(std::stoi(value), 10, 200);
++        } else {
++            why = "line " + std::to_string(number) + " is not understood";
++        }
++    }
++    if (why.empty() && !companion.code.size) why = "no address";
++    if (!why.empty()) companion.code = {};
++    return companion;
++}
++
++// Whether the song is paused. The game's threads can end it meanwhile, so its memory is not read directly.
++bool Paused() {
++    const auto read = [](u64 at, auto& value) {
++        SIZE_T size = 0;
++        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), &value, sizeof(value), &size) &&
++               size == sizeof(value);
++    };
++    u64 song = 0;
++    u8 paused = 0;
++    return read(GameImageBase() + kSong, song) && song && read(song + kPaused, paused) && paused;
++}
++
++class CompanionLayer final : public ImGui::Layer {
++public:
++    std::filesystem::path file;
++
++    void Draw() override {
++        Look();
++        const Qr::Code& code = companion.code;
++        if (!code.size || !InSong() || !(companion.all_song || Paused())) return;
++        const ImGuiViewport* viewport = ImGui::GetMainViewport();
++        ImDrawList* draw = ImGui::GetForegroundDrawList();
++        const float k = viewport->Size.y / 1080.0f;  // laid out for 1080 lines
++        // Four modules stay white all around: phones need that. At the normal size each module is a whole number of
++        // pixels; at another one its edges are on whole pixels still, and two modules can differ by one. None is left
++        // without a pixel, or the code would say nothing: the smallest ones stop there.
++        const int across = code.size + 8;
++        const float normal = std::max(2.0f, std::floor(kSide * k / float(across))) * float(across);
++        const float side = std::max(std::round(normal * float(companion.percent) / 100.0f), float(across));
++        const auto edge = [&](int module) { return std::round(side * float(module) / float(across)); };
++        const float frame = k * side / normal;  // the frame follows the code
++        const float pad = std::max(1.0f, std::floor(14.0f * frame)), margin = 36.0f * k, whole = side + pad * 2.0f;
++
++        const bool right = companion.corner & 1, bottom = companion.corner & 2;
++        const ImVec2 a(std::floor(viewport->Pos.x + (right ? viewport->Size.x - margin - whole : margin)),
++                       std::floor(viewport->Pos.y + (bottom ? viewport->Size.y - margin - whole : margin)));
++        draw->AddRectFilled(a, ImVec2(a.x + whole, a.y + whole), IM_COL32(28, 28, 32, 250), 18.0f * frame);
++        const ImVec2 white(a.x + pad, a.y + pad);
++        draw->AddRectFilled(white, ImVec2(white.x + side, white.y + side), IM_COL32(255, 255, 255, 255));
++        for (int y = 0; y < code.size; ++y) {
++            for (int x = 0, end; x < code.size; x = end) {
++                for (end = x + 1; end < code.size && code.At(end, y) == code.At(x, y);) ++end;
++                if (!code.At(x, y)) continue;
++                draw->AddRectFilled(ImVec2(white.x + edge(x + 4), white.y + edge(y + 4)),
++                                    ImVec2(white.x + edge(end + 4), white.y + edge(y + 5)), IM_COL32(0, 0, 0, 255));
++            }
++        }
++    }
++    bool ShouldKeepDrawing() override { return false; }
++
++private:
++    struct Stamp {
++        std::filesystem::file_time_type time{};
++        std::uintmax_t size = 0;
++        bool operator==(const Stamp&) const = default;
++    };
++
++    // Reads the file again when it changed.
++    void Look() {
++        const u64 now = GetTickCount64();
++        if (now - looked_at < 1000) return;
++        looked_at = now;
++        Stamp stamp;
++        std::error_code error;
++        stamp.time = std::filesystem::last_write_time(file, error);
++        if (!error) stamp.size = std::filesystem::file_size(file, error);
++        if (error) stamp = {};
++        if (stamp == read) return;
++        std::string why;
++        if (!stamp.size) {
++            companion = {};
++            why = "no file, or an empty one";
++        } else if (stamp.size > 0x1000) {
++            companion = {};
++            why = "the file is too long";
++        } else {
++            std::ifstream in(file);
++            if (!in) return;  // still being written
++            companion = Parse(in, why);
++        }
++        read = stamp;
++        if (!why.empty()) {
++            Log("companion: no QR code: %s", why.c_str());
++        } else {
++            Log("companion: a QR code of %d modules, %d %%, %s, %s", companion.code.size, companion.percent,
++                kCorners[companion.corner], companion.all_song ? "all the song long" : "while the song is paused");
++        }
++    }
++
++    Companion companion;
++    Stamp read;  // the file as it was read; at first, no file
++    u64 looked_at = 0;
++};
++
++CompanionLayer g_layer;
++
++}  // namespace
++
++// `logs`: the folder of RB4.log.
++void RegisterCompanion(const std::filesystem::path& logs) {
++    g_layer.file = logs / "RB4Native_companion.txt";
++    ImGui::Layer::AddLayer(&g_layer);
++}
++
++}  // namespace rb4
+diff --git a/src/rb4native/host/qr_code.h b/src/rb4native/host/qr_code.h
+new file mode 100644
+index 00000000..13d0fc94
+--- /dev/null
++++ b/src/rb4native/host/qr_code.h
+@@ -0,0 +1,259 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// A short text as a QR code (companion.cpp), as ISO/IEC 18004 has it: bytes, error correction level M (15 % of it can
++// be hidden), the smallest of versions 1 to 9 that holds it, so 180 bytes at most.
++
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <iterator>
++#include <string_view>
++#include <vector>
++
++namespace rb4::Qr {
++
++struct Code {
++    int size = 0;  // modules on a side, 0: the text is empty or too long
++    int mask = 0;
++    std::vector<uint8_t> dark;  // size * size, row after row
++
++    bool At(int x, int y) const { return dark[size_t(y * size + x)] != 0; }
++};
++
++namespace Detail {
++
++// Level M of each version: the blocks, the error correction bytes of each, and the data bytes of them all. When these
++// do not divide, the last blocks have one more.
++struct Version {
++    int blocks, correction, data;
++};
++constexpr Version kVersions[] = {{1, 10, 16},  {1, 16, 28},  {1, 26, 44},  {2, 18, 64}, {2, 24, 86},
++                                 {4, 16, 108}, {4, 18, 124}, {4, 22, 154}, {5, 22, 182}};
++
++// A product in GF(256), of the polynomial 0x11d.
++constexpr uint8_t Times(uint8_t a, uint8_t b) {
++    int product = 0;
++    for (int bit = 7; bit >= 0; --bit) {
++        product = (product << 1) ^ ((product >> 7) * 0x11D);
++        product ^= ((b >> bit) & 1) * a;
++    }
++    return uint8_t(product);
++}
++
++// The Reed-Solomon bytes of some data.
++inline std::vector<uint8_t> Correction(const std::vector<uint8_t>& data, int count) {
++    std::vector<uint8_t> divisor(size_t(count), 0), rest(size_t(count), 0);
++    divisor.back() = 1;
++    uint8_t root = 1;
++    for (int i = 0; i < count; ++i) {
++        for (size_t j = 0; j < divisor.size(); ++j) {
++            divisor[j] = Times(divisor[j], root);
++            if (j + 1 < divisor.size()) divisor[j] ^= divisor[j + 1];
++        }
++        root = Times(root, 2);
++    }
++    for (const uint8_t byte : data) {
++        const uint8_t factor = byte ^ rest.front();
++        rest.erase(rest.begin());
++        rest.push_back(0);
++        for (size_t j = 0; j < rest.size(); ++j) rest[j] ^= Times(divisor[j], factor);
++    }
++    return rest;
++}
++
++// Everything the code holds, in the order it is drawn.
++inline std::vector<uint8_t> Bytes(std::string_view text, const Version& version) {
++    // The mode (4: bytes) and the length come first, 12 bits; the end is 4 zero bits.
++    std::vector<uint8_t> data = {uint8_t(0x40 | (text.size() >> 4)), uint8_t(text.size() << 4)};
++    for (const char c : text) {
++        data.back() |= uint8_t(c) >> 4;
++        data.push_back(uint8_t(uint8_t(c) << 4));
++    }
++    for (uint8_t pad = 0xEC; data.size() < size_t(version.data); pad ^= 0xEC ^ 0x11) data.push_back(pad);
++
++    std::vector<std::vector<uint8_t>> blocks, corrections;
++    auto from = data.begin();
++    for (int i = 0; i < version.blocks; ++i) {
++        const int longer = i >= version.blocks - version.data % version.blocks ? 1 : 0;
++        const auto to = from + version.data / version.blocks + longer;
++        blocks.emplace_back(from, to);
++        corrections.push_back(Correction(blocks.back(), version.correction));
++        from = to;
++    }
++    std::vector<uint8_t> all;
++    for (const auto* parts : {&blocks, &corrections}) {
++        for (size_t i = 0; i < parts->back().size(); ++i) {
++            for (const auto& part : *parts) {
++                if (i < part.size()) all.push_back(part[i]);
++            }
++        }
++    }
++    return all;
++}
++
++inline bool Masked(int mask, int x, int y) {
++    switch (mask) {
++    case 0: return (x + y) % 2 == 0;
++    case 1: return y % 2 == 0;
++    case 2: return x % 3 == 0;
++    case 3: return (x + y) % 3 == 0;
++    case 4: return (x / 3 + y / 2) % 2 == 0;
++    case 5: return x * y % 2 + x * y % 3 == 0;
++    case 6: return (x * y % 2 + x * y % 3) % 2 == 0;
++    default: return ((x + y) % 2 + x * y % 3) % 2 == 0;
++    }
++}
++
++// `value` followed by the rest of its division by the polynomial `by`, whose degree is `bits`.
++constexpr int WithCheck(int value, int by, int bits) {
++    int rest = value << bits;
++    for (int bit = 17; bit >= bits; --bit) {
++        if (rest >> bit & 1) rest ^= by << (bit - bits);
++    }
++    return value << bits | rest;
++}
++
++// What makes a code hard to read: rows of one colour, squares of one colour, what looks like a corner, too much of a
++// colour.
++inline int Penalty(const Code& code) {
++    int penalty = 0, dark = 0;
++    for (int line = 0; line < code.size; ++line) {
++        for (const bool across : {true, false}) {
++            const auto at = [&](int i) { return across ? code.At(i, line) : code.At(line, i); };
++            int same = 0, last = 0;  // the last 11 modules, as bits
++            for (int i = 0; i < code.size; ++i) {
++                same = i > 0 && at(i) == at(i - 1) ? same + 1 : 1;
++                if (same == 5) penalty += 3;
++                if (same > 5) ++penalty;
++                last = (last << 1 | int(at(i))) & 0x7FF;
++                if (i >= 10 && (last == 0x5D0 || last == 0x05D)) penalty += 40;
++            }
++        }
++        for (int x = 0; x < code.size; ++x) {
++            dark += code.At(x, line);
++            if (x && line && code.At(x, line) == code.At(x - 1, line) && code.At(x, line) == code.At(x, line - 1) &&
++                code.At(x, line) == code.At(x - 1, line - 1)) {
++                penalty += 3;
++            }
++        }
++    }
++    const int modules = code.size * code.size;
++    return penalty + std::abs(dark * 20 - modules * 10) / modules * 10;
++}
++
++}  // namespace Detail
++
++// `mask`: one of the eight, or the easiest to read.
++inline Code Make(std::string_view text, int mask = -1) {
++    using namespace Detail;
++    Code code;
++    size_t number = 0;
++    while (number < std::size(kVersions) && text.size() + 2 > size_t(kVersions[number].data)) ++number;
++    if (text.empty() || number == std::size(kVersions)) return code;
++    const int size = int(number) * 4 + 21;
++    code.size = size;
++    code.dark.assign(size_t(size * size), 0);
++    std::vector<uint8_t> fixed(code.dark.size(), 0);  // not the text's modules
++    const auto set = [&](int x, int y, bool dark) {
++        if (x < 0 || y < 0 || x >= size || y >= size) return;
++        code.dark[size_t(y * size + x)] = dark;
++        fixed[size_t(y * size + x)] = 1;
++    };
++
++    // The lines of alternating modules, the three corners, the small squares.
++    for (int i = 0; i < size; ++i) {
++        set(6, i, i % 2 == 0);
++        set(i, 6, i % 2 == 0);
++    }
++    const auto square = [&](int x, int y, int radius) {
++        for (int dy = -radius; dy <= radius; ++dy) {
++            for (int dx = -radius; dx <= radius; ++dx) {
++                const int ring = std::max(std::abs(dx), std::abs(dy));
++                set(x + dx, y + dy, radius == 4 ? ring != 2 && ring != 4 : ring != 1);
++            }
++        }
++    };
++    if (number >= 1) {
++        const int last = size - 7, middle = (6 + last) / 2;
++        std::vector<int> centres = {6, last};
++        if (number >= 6) centres.push_back(middle);
++        for (const int x : centres) {
++            for (const int y : centres) {
++                const bool corner = (x == 6 && y == 6) || (x == 6 && y == last) || (x == last && y == 6);
++                if (!corner) square(x, y, 2);
++            }
++        }
++    }
++    square(3, 3, 4), square(size - 4, 3, 4), square(3, size - 4, 4);
++
++    // From version 7 on, its number, twice.
++    if (number >= 6) {
++        const int bits = WithCheck(int(number) + 1, 0x1F25, 12);
++        for (int i = 0; i < 18; ++i) {
++            set(size - 11 + i % 3, i / 3, bits >> i & 1);
++            set(i / 3, size - 11 + i % 3, bits >> i & 1);
++        }
++    }
++    // The level (M: 0) and the mask, twice, around the corners.
++    const auto format = [&](int which) {
++        const int bits = WithCheck(which, 0x537, 10) ^ 0x5412;
++        for (int i = 0; i < 15; ++i) {
++            const bool dark = bits >> i & 1;
++            const int along = i < 6 ? i : i < 8 ? i + 1 : 14 - i;  // over the line of alternating modules
++            if (i < 8) {
++                set(8, along, dark);
++                set(size - 1 - i, 8, dark);
++            } else {
++                set(i == 8 ? 7 : along, 8, dark);
++                set(8, size - 15 + i, dark);
++            }
++        }
++        set(8, size - 8, true);
++    };
++    format(0);
++
++    // The bytes, two columns at a time from the right, up then down.
++    const std::vector<uint8_t> bytes = Bytes(text, kVersions[number]);
++    size_t bit = 0;
++    bool up = true;
++    for (int right = size - 1; right > 0; right -= 2, up = !up) {
++        if (right == 6) right = 5;
++        for (int i = 0; i < size; ++i) {
++            const int y = up ? size - 1 - i : i;
++            for (const int x : {right, right - 1}) {
++                const size_t at = size_t(y * size + x);
++                if (fixed[at]) continue;
++                code.dark[at] = bit < bytes.size() * 8 && (bytes[bit / 8] >> (7 - bit % 8) & 1);
++                ++bit;
++            }
++        }
++    }
++
++    const auto apply = [&](int which) {  // twice: as before
++        for (int y = 0; y < size; ++y) {
++            for (int x = 0; x < size; ++x) {
++                const size_t at = size_t(y * size + x);
++                if (!fixed[at] && Masked(which, x, y)) code.dark[at] ^= 1;
++            }
++        }
++    };
++    if (mask < 0) {
++        int least = 0;
++        for (int which = 0; which < 8; ++which) {
++            format(which);
++            apply(which);
++            const int penalty = Penalty(code);
++            if (which == 0 || penalty < least) least = penalty, mask = which;
++            apply(which);
++        }
++    }
++    format(mask);
++    apply(mask);
++    code.mask = mask;
++    return code;
++}
++
++}  // namespace rb4::Qr
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index c9f989a1..b83e4eef 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -112,6 +112,7 @@ void PatchLibraryMusic();  // library_music.cpp
+ void InstallDrumTiming(u64 base);  // drum_timing.cpp
+ void InstallExpertPlus(u64 base);  // expert_plus_menu.cpp
+ void PatchGameActions(const std::filesystem::path& logs);  // game_actions.cpp
++void RegisterCompanion(const std::filesystem::path& logs);  // companion.cpp
+ u8* GameNearMemory(size_t size, uintptr_t near_address);  // song_sources.cpp: executable, a rel32 from the game
+ 
+ const LoadedModule* ModuleAt(u64 address) {
+@@ -866,6 +867,7 @@ void PrepareImage(const fs::path& game_folder) {
+     InstallExpertPlus(g_image.base);
+     PatchContentScan();
+     PatchGameActions(g_logs);  // nothing without the launcher's web page
++    RegisterCompanion(g_logs);  // nothing without RB4Native_companion.txt
+     g_prepared = true;
+ }
+ 
+-- 
+2.43.0
+

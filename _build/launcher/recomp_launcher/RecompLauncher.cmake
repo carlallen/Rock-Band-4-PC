@@ -134,6 +134,7 @@ function(recomp_launcher_add target)
   set(dll ${target}_dll)
   add_library(${dll} SHARED
       "${dir}/main.cpp"
+      "${dir}/file_picker.cpp"
       "${dir}/launcher_log.cpp"
       "${dir}/app.cpp"
       "${dir}/shell.cpp"
@@ -289,8 +290,8 @@ function(recomp_launcher_add_posix target)
     message(FATAL_ERROR "recomp_launcher_add(${target}): MODULES are Windows only")
   endif()
 
-  # The resources: each "ID RCDATA "file"" of the script, the file looked for beside the script, in this folder and
-  # in the game's folder (as the resource compiler does with the include directories).
+  # The resources: each "ID RCDATA "file"" of the script, the file looked for beside the script, in this folder, in
+  # the game's and in INCLUDE_DIRS (as the resource compiler does with the include directories).
   get_filename_component(rc_dir "${ARG_RC}" DIRECTORY)
   file(STRINGS "${ARG_RC}" rc_lines REGEX "^[A-Z_0-9]+[ \t]+RCDATA[ \t]+\"")
   set(cases "")
@@ -301,7 +302,7 @@ function(recomp_launcher_add_posix target)
     set(id "${CMAKE_MATCH_1}")
     set(relative "${CMAKE_MATCH_2}")
     set(found "")
-    foreach(base "${rc_dir}" "${dir}" "${ARG_GAME_DIR}")
+    foreach(base "${rc_dir}" "${dir}" "${ARG_GAME_DIR}" ${ARG_INCLUDE_DIRS})
       if(NOT found AND EXISTS "${base}/${relative}")
         set(found "${base}/${relative}")
       endif()
@@ -336,6 +337,7 @@ std::string_view Resource(int id) {
 
   add_executable(${target}
       "${dir}/main_posix.cpp"
+      "${dir}/file_picker.cpp"
       "${dir}/posix.cpp"
       "${dir}/launcher_log_posix.cpp"
       "${dir}/net_posix.cpp"

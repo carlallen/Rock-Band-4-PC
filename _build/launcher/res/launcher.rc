@@ -12,6 +12,13 @@
 #endif
 
 #ifndef GXNOVA_HOST
+IDR_WEB_INDEX RCDATA "page/index.html"
+IDR_WEB_LOCKED RCDATA "page/locked.html"
+IDR_WEB_STYLE RCDATA "page/style.css"
+IDR_WEB_APP RCDATA "page/app.js"
+IDR_WEB_SEARCH RCDATA "page/search.js"
+IDR_WEB_TEXTS RCDATA "page/texts.js"
+
 IDR_FONT_REGULAR RCDATA "fonts/SourceSans3-Regular.ttf"
 IDR_FONT_MEDIUM RCDATA "fonts/SourceSans3-Medium.ttf"
 IDR_FONT_SEMIBOLD RCDATA "fonts/SourceSans3-SemiBold.ttf"

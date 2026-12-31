@@ -1,0 +1,671 @@
+From 49eb3e09461d778139a12983d3e45a88bb234e70 Mon Sep 17 00:00:00 2001
+From: Carl Allen <github@allenofmn.com>
+Date: Wed, 30 Dec 2026 20:00:00 +0000
+Subject: [PATCH] rb4native: Modern Fills, a fourth choice of the drum fills:
+ the song's own note activates Overdrive, not a green crash
+
+---
+ CMakeLists.txt                         |   2 +
+ src/rb4/native_materials.h             |   2 +
+ src/rb4/native_materials_source.cpp    |  26 ++
+ src/rb4/renderer/gpu.cpp               |  11 +
+ src/rb4/renderer/look.cpp              |  39 ++-
+ src/rb4/renderer/look.h                |  11 +
+ src/rb4native/host/drum_activation.cpp | 361 +++++++++++++++++++++++++
+ src/rb4native/host/drum_activation.h   |  18 ++
+ src/rb4native/host/runtime.cpp         |  14 +-
+ 9 files changed, 475 insertions(+), 9 deletions(-)
+ create mode 100644 src/rb4native/host/drum_activation.cpp
+ create mode 100644 src/rb4native/host/drum_activation.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f7d8554d..7f57baa5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1293,6 +1293,8 @@ set(RB4NATIVE_SOURCES
+     src/rb4native/host/camera_shake.h
+     src/rb4native/host/stage.h
+     src/rb4native/host/visuals.h
++    src/rb4native/host/drum_activation.cpp
++    src/rb4native/host/drum_activation.h
+     src/rb4native/host/vocal_overdrive.cpp
+     src/rb4native/host/vocal_overdrive.h
+ )
+diff --git a/src/rb4/native_materials.h b/src/rb4/native_materials.h
+index d7c8ad35..cb78afe8 100644
+--- a/src/rb4/native_materials.h
++++ b/src/rb4/native_materials.h
+@@ -19,6 +19,8 @@ namespace Rb4::NativeMaterials {
+ 
+ // The tail of a sustained guitar note.
+ constexpr std::string_view kTailMaterial = "ps4/track/guitar/whammy_tail.sgraph_ps4ps4";
++// What leads to the note at a drum fill's end.
++constexpr std::string_view kFillLeadMaterial = "ps4/track/shared/drum_fill_beard_unlit.sgraph_ps4ps4";
+ 
+ // The game's folder: RB4.exe's, with assets\ and native_shaders\.
+ void UseGameArchives(const std::filesystem::path& game_folder);
+diff --git a/src/rb4/native_materials_source.cpp b/src/rb4/native_materials_source.cpp
+index 1cb6788d..ec46e180 100644
+--- a/src/rb4/native_materials_source.cpp
++++ b/src/rb4/native_materials_source.cpp
+@@ -1277,6 +1277,29 @@ std::string WithTailColor(std::string source) {
+     return source;
+ }
+ 
++// What leads to a drum fill's end is green. With a color in the instance's last float (look.h's FillLeadColor, as a
++// tail's) it is of that one.
++std::string WithFillLeadColor(std::string source) {
++    constexpr std::string_view line = "float3 _ColorRGB = float3(0.0000, 1.0000, 0.0000);";
++    constexpr std::string_view added =
++        "\n   float rb4Lead = floor(-vsOutput.instanceExtra1.w) - 1.0;\n"
++        "   if (rb4Lead >= 0.0)\n"
++        "   {\n"
++        "      float3 rb4Root = float3(floor(rb4Lead / 4096.0), fmod(floor(rb4Lead / 64.0), 64.0), "
++        "fmod(rb4Lead, 64.0)) / 63.0;\n"
++        "      _ColorRGB = rb4Root * rb4Root;\n"
++        "   }";
++    size_t count = 0;
++    for (size_t at = source.find(line); at != std::string::npos; at = source.find(line, at), ++count) {
++        at += line.size();
++        source.insert(at, added);
++    }
++    if (count == 0) {
++        LOG_WARNING(Render_Vulkan, "native materials: the color of a drum fill's lead was not found in its material");
++    }
++    return source;
++}
++
+ } // namespace
+ 
+ std::optional<std::vector<u32>> CompileProgram(const SourceProgram& program,
+@@ -1308,6 +1331,9 @@ std::optional<std::vector<u32>> CompileProgram(const SourceProgram& program,
+     if (program.stage == Stage::Pixel && program.material == kTailMaterial) {
+         source = WithTailColor(std::move(source));
+     }
++    if (program.stage == Stage::Pixel && program.material == kFillLeadMaterial) {
++        source = WithFillLeadColor(std::move(source));
++    }
+     const u64 key = Fnv(source, Fnv(program.material + preamble, HeadersKey(headers)));
+     if (!cache.empty()) {
+         if (auto kept = LoadCached(cache, key); !kept.empty()) {
+diff --git a/src/rb4/renderer/gpu.cpp b/src/rb4/renderer/gpu.cpp
+index c6989f2c..6b7208b8 100644
+--- a/src/rb4/renderer/gpu.cpp
++++ b/src/rb4/renderer/gpu.cpp
+@@ -459,6 +459,7 @@ struct Program {
+     bool clip_distances = false;
+     bool highway = false; // the track skins' material (Highway, below)
+     bool tail = false;    // a sustained note's
++    bool fill_lead = false; // what leads to a drum fill's end
+     bool cut_out = false; // leaves pixels out by its texture
+     vk::Pipeline compute;
+     vk::PipelineLayout compute_layout;
+@@ -558,6 +559,7 @@ Program* ProgramOf(u64 hash, StageIndex stage, bool clip_distances) {
+                  const std::string material = stage == kPixel ? NativeMaterials::MaterialOf(hash) : "";
+                  program->highway = material == "ps4/track/shared/track_skin_swap.sgraph_ps4ps4";
+                  program->tail = material == NativeMaterials::kTailMaterial;
++                 program->fill_lead = material == NativeMaterials::kFillLeadMaterial;
+                  program->cut_out =
+                      stage == kPixel && CountDiscards(source->spirv) > (clip_distances ? 1u : 0u);
+                  program->reflection = std::move(source->reflection);
+@@ -2800,6 +2802,15 @@ void DrawMesh(const Draw& draw) {
+     const Transient instances = Allocate(instance_bytes);
+     if (draw.instances) {
+         std::memcpy(instances.data, draw.instances, instance_bytes);
++        if (pixel && pixel->fill_lead) {
++            for (size_t at = 0; at < instance_bytes; at += kInstanceStride) {
++                float place; // across the highway, in the transform
++                std::memcpy(&place, static_cast<const u8*>(draw.instances) + at + 12, sizeof(place));
++                if (const float color = FillLeadColor(place); color != 0.0f) {
++                    std::memcpy(static_cast<u8*>(instances.data) + at + 116, &color, sizeof(color));
++                }
++            }
++        }
+         if (ColorsNow().any) {
+             // Gems, tails and lanes have their color in the instance's "extra_data" (two of four floats).
+             const auto* from = static_cast<const u8*>(draw.instances);
+diff --git a/src/rb4/renderer/look.cpp b/src/rb4/renderer/look.cpp
+index b4d136d5..5a5d7490 100644
+--- a/src/rb4/renderer/look.cpp
++++ b/src/rb4/renderer/look.cpp
+@@ -142,6 +142,17 @@ bool Recolor(float* rgb) {
+     return false;
+ }
+ 
++namespace {
++// A linear color as the tail's program takes it.
++float Packed(float r, float g, float b) {
++    u32 packed = 0;
++    for (const float c : {r, g, b}) {
++        packed = packed << 6 | u32(std::sqrt(c) * 63.0f + 0.5f);
++    }
++    return -(float(packed) + 1.5f);
++}
++} // namespace
++
+ float TailColor(float game_color) {
+     static constexpr size_t kLanes[] = {4, 0, 1, 2, 3};
+     const long number = std::lround(game_color);
+@@ -152,11 +163,31 @@ float TailColor(float game_color) {
+     if (color == kGameColor) {
+         return 0.0f;
+     }
+-    u32 packed = 0;
+-    for (const u32 shift : {16, 8, 0}) {
+-        packed = packed << 6 | u32(std::sqrt(Linear(color >> shift)) * 63.0f + 0.5f);
++    return Packed(Linear(color >> 16), Linear(color >> 8), Linear(color));
++}
++
++FillLeads& GetFillLeads() {
++    static FillLeads leads;
++    return leads;
++}
++
++float FillLeadColor(float place) {
++    // The game's red, yellow and blue, as bright as its green is here.
++    static constexpr float kGame[][3] = {{1.0f, 0.02f, 0.04f}, {1.0f, 0.81f, 0.04f}, {0.02f, 0.59f, 1.0f}};
++    static constexpr size_t kLanes[] = {1, 2, 3, 0};
++    constexpr float kNear = 0.1f;
++    const auto& places = GetFillLeads().places;
++    for (size_t i = 0; i < places.size(); ++i) {
++        if (!(std::abs(places[i] - place) < kNear)) {
++            continue;
++        }
++        const u32 color = ColorsNow().lanes[kLanes[i]];
++        if (color != kGameColor) {
++            return Packed(Linear(color >> 16), Linear(color >> 8), Linear(color));
++        }
++        return i < std::size(kGame) ? Packed(kGame[i][0], kGame[i][1], kGame[i][2]) : 0.0f;
+     }
+-    return -(float(packed) + 1.5f);
++    return 0.0f;
+ }
+ 
+ std::shared_ptr<const Bitmap> LoadPicture(const std::filesystem::path& file) {
+diff --git a/src/rb4/renderer/look.h b/src/rb4/renderer/look.h
+index d7dbbed7..5bc645bf 100644
+--- a/src/rb4/renderer/look.h
++++ b/src/rb4/renderer/look.h
+@@ -6,6 +6,7 @@
+ #include <array>
+ #include <atomic>
+ #include <filesystem>
++#include <limits>
+ #include <memory>
+ #include <span>
+ #include <vector>
+@@ -58,6 +59,16 @@ bool Recolor(float* rgb);
+ // 6 bits each, below 0. 0: the game's.
+ float TailColor(float game_color);
+ 
++// Where on the highway what leads to a drum fill's end is in its lane's color, not the game's green: the places across
++// it of the red, yellow, blue and green lanes (rb4native/host/drum_activation.cpp sets them; none: NaN).
++constexpr float kNoPlace = std::numeric_limits<float>::quiet_NaN();
++struct FillLeads {
++    std::array<std::atomic<float>, 4> places{kNoPlace, kNoPlace, kNoPlace, kNoPlace};
++};
++FillLeads& GetFillLeads();
++// The color for the one at `place`, as TailColor's. 0: the game's.
++float FillLeadColor(float place);
++
+ // A picture of the player's.
+ struct Bitmap {
+     u32 width = 1, height = 1;
+diff --git a/src/rb4native/host/drum_activation.cpp b/src/rb4native/host/drum_activation.cpp
+new file mode 100644
+index 00000000..4d61f0ac
+--- /dev/null
++++ b/src/rb4native/host/drum_activation.cpp
+@@ -0,0 +1,361 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Modern Fills, a fourth choice of the drum fills in the instrument options. With Static fills the song's notes stay as
++// they are up to the fill's end. There the game hides them and shows a green crash in their place, and only the green pad
++// activates Overdrive. With Modern fills the notes at the end stay too, and a hit of any of them but the kick activates it.
++// The crash is not shown, and what leads to it on the track is put in the note's lane, in its color. Where the song has no
++// note for the hands, all is as with Static fills. For the game, and in its save, Modern is Static: that it is Modern is in
++// a file of ours beside the save, so each profile has its own. Online it is Static.
++
++#include <algorithm>
++#include <bit>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <map>
++#include <mutex>
++#include <string>
++
++#include <windows.h>
++
++#include "rb4native/host/drum_activation.h"
++#include "rb4native/host/options.h"
++#include "rb4native/host/redirect.h"
++#include "rb4/renderer/look.h"
++
++namespace rb4 {
++namespace {
++
++constexpr u64 kSongGame = 0x1AEFCE0;                // its notes, by track (a6d7e0)
++constexpr u64 kOnlineSession = 0x1B156A0 + 0x8990;  // as play_options.cpp has it
++constexpr u64 kTrackNotes = 0xA6D7E0;
++constexpr u64 kSongPlayers = 0x1AEF778, kPlayerOfTrack = 0xA485E0;
++constexpr s32 kStaticFills = 1;  // 0 Freestyle ("Classic" in the menu), 2 Dynamic
++constexpr s32 kGreen = 4;        // slots: the kick, red, yellow, blue, green
++constexpr u32 kHands = 0x1E;
++constexpr u16 kOfAFill = 0x10;  // a note of the game's own fills, not the song's
++constexpr s32 kNear = 15;       // ticks
++
++struct Gem {
++    float ms;
++    s32 tick;
++    u8 unk_08[8];
++    u32 lanes;
++    u16 flags;
++    u16 unk_16;
++};
++static_assert(sizeof(Gem) == 24);
++
++struct Fill {
++    s32 start, end;
++    u8 big_rock_ending;
++};
++
++template <typename F>
++F* Game(u64 at) {
++    return reinterpret_cast<F*>(GameImageBase() + at);
++}
++
++template <typename T>
++T At(const void* object, size_t offset) {
++    return *reinterpret_cast<const T*>(static_cast<const u8*>(object) + offset);
++}
++
++bool Online() {
++    return *Game<const u8>(kOnlineSession) != 0;
++}
++
++// ---- The choice ----
++// Of a player of the band's (a40c50): with a profile, in a file beside its save; a guest's is kept until the game closes.
++struct Chooser {
++    s32 user;
++    bool guest;
++};
++
++Chooser ChooserOf(u8* player) {
++    // As 9a9ae0: the user of their profile or, without one, of their controller.
++    const u8* profile = At<SYSV u8* (*)(u8*, s32)>(At<u8*>(player, 0), 0xA8)(player, 0);
++    return profile ? Chooser{At<s32>(profile, 0xC0), false} : Chooser{At<s32>(player, 0x18), true};
++}
++
++std::filesystem::path File(s32 user) {
++    return PlayerHomeFolder(user) / "drum_fills.txt";
++}
++
++std::mutex s_choices_mutex;
++
++bool& Choice(const Chooser& who) {  // with the mutex held
++    static std::map<std::pair<s32, bool>, bool> choices;
++    const auto [at, is_new] = choices.try_emplace({who.user, who.guest}, false);
++    if (is_new && !who.guest) {
++        std::string word;
++        at->second = std::ifstream(File(who.user)) >> word && word == "modern";
++    }
++    return at->second;
++}
++
++bool Modern(const Chooser& who) {
++    std::scoped_lock lock{s_choices_mutex};
++    return Choice(who);
++}
++
++void SetModern(const Chooser& who, bool on) {
++    std::scoped_lock lock{s_choices_mutex};
++    bool& choice = Choice(who);
++    if (choice == on) return;
++    choice = on;
++    if (!who.guest) {
++        std::error_code error;
++        std::filesystem::create_directories(PlayerHomeFolder(who.user), error);
++        std::ofstream(File(who.user)) << (on ? "modern" : "static") << '\n';
++    }
++    Log("Modern Fills: %s for user %d%s", on ? "on" : "off", who.user, who.guest ? " (a guest)" : "");
++}
++
++// c15440 and c156a0, cycle_drum_fills_forward and cycle_drum_fills_backward: Classic, Static, Dynamic. Modern is between
++// the last two.
++constexpr GameCall kForward{0xC2328C, 0xC15440, nullptr};
++constexpr GameCall kBackward{0xC2329D, 0xC156A0, nullptr};
++constexpr u64 kBand = 0x1AEF5D8, kPlayerOf = 0xA40C50;
++
++void Cycle(u8* slot, const GameCall& game, s32 step) {
++    // The slot's player's options, as both have them.
++    const s64 index = At<s64>(slot, 0xA8);
++    u8* player = Game<SYSV u8*(void*, s64)>(kPlayerOf)(*Game<void*>(kBand), index == -1 ? 0 : index);
++    const Chooser who = ChooserOf(player);
++    u8* options = At<SYSV u8* (*)(u8*)>(At<u8*>(player, 0), 0x98)(player);
++    const s32 mode = At<SYSV s32 (*)(u8*)>(At<u8*>(options, 0), 0x30)(options);
++    const auto set_mode = At<SYSV void (*)(u8*, s32)>(At<u8*>(options, 0), 0x38);
++    if (mode == kStaticFills && Modern(who) != (step > 0)) {
++        // From Static to Modern or back: the game goes to Static, from the one before it on its way.
++        SetModern(who, step > 0);
++        set_mode(options, kStaticFills - step);
++    } else {
++        SetModern(who, step < 0 && mode + step == kStaticFills);
++    }
++    Game<SYSV void(u8*)>(game.to)(slot);
++}
++SYSV void CycleForward(u8* slot) {
++    Cycle(slot, kForward, 1);
++}
++SYSV void CycleBackward(u8* slot) {
++    Cycle(slot, kBackward, -1);
++}
++
++// eefe40 writes the row. Modern's has Static's token, so that the menu's script knows it, with a text of its own.
++constexpr u64 kLocale = 0x19FDE08, kMakeSymbol = 0x256FD0, kWriteRow = 0xEEFE40;
++
++void NameStaticFills(bool modern) {
++    struct Locale {  // in the order of the tokens' addresses
++        s32 count;
++        const char** tokens;
++        const char** texts;
++    };
++    static constexpr const char* kModern = "Modern Fills";
++    static const char* game_text = nullptr;
++    const auto* locale = Game<const Locale>(kLocale);
++    const char* token = nullptr;
++    Game<SYSV void(const char**, const char*)>(kMakeSymbol)(&token, "overshell_drumfill_static");
++    const char** end = locale->tokens + std::max(locale->count, 0);
++    const char** at = std::lower_bound(locale->tokens, end, token);
++    if (at == end || *at != token) return;
++    const char*& text = locale->texts[at - locale->tokens];
++    if (text != kModern) game_text = text;
++    text = modern ? kModern : game_text;
++}
++
++// eed910 fills in the instrument options for a player, before any of their rows is written.
++constexpr GameCall kFillIn{0xEED910, 0xEED920, nullptr, 0xE9};
++
++std::map<void*, Chooser>& Rows() {
++    static std::map<void*, Chooser> rows;  // by the view: one for each place in the band
++    return rows;
++}
++
++SYSV void FillIn(void* view, u8* player) {
++    Rows().insert_or_assign(view, ChooserOf(player));
++    Game<SYSV void(void*, u8*)>(kFillIn.to)(view, player);
++}
++
++SYSV void WriteRow(void* row, s32 mode) {
++    const auto write = Game<SYSV void(void*, s32)>(kWriteRow);
++    const auto who = Rows().find(row);
++    NameStaticFills(mode == kStaticFills && who != Rows().end() && Modern(who->second) && !Online());
++    if (mode == kStaticFills) write(row, 0);  // else, from Static to Modern, it is the same token and not written again
++    write(row, mode);
++}
++
++bool IsActivation(const Gem& gem, s32 fill_end) {
++    return (gem.lanes & kHands) && !(gem.flags & kOfAFill) && std::abs(gem.tick - fill_end) <= kNear;
++}
++
++// The song's notes for the hands at a fill's end, a bit for each slot. None: the game's green crash.
++u32 KeptNotes(u8* player, s32 fill_end) {
++    if (!player || At<s32>(player, 0x510) != 0 || Online()) return 0;  // not the drums
++    if (At<SYSV s32 (*)(u8*)>(At<u8*>(player, 0), 0x240)(player) != kStaticFills) return 0;
++    u8* of_the_band = At<u8*>(player, 0x508);
++    u8* game = *Game<u8*>(kSongGame);
++    if (!game || !of_the_band || !Modern(ChooserOf(of_the_band))) return 0;
++    const Gem* const* notes = Game<SYSV const Gem* const*(u8*, s32)>(kTrackNotes)(game, At<s32>(player, 0x518));
++    u32 lanes = 0;
++    for (const Gem* gem = notes[0]; gem != notes[1]; ++gem) {
++        if (IsActivation(*gem, fill_end)) lanes |= gem->lanes & kHands;
++    }
++    return lanes;
++}
++
++u32 KeptNotesOfBeatmatcher(const u8* self, s32 fill_end) {
++    void* players = *Game<void*>(kSongPlayers);
++    if (!players) return 0;
++    return KeptNotes(Game<SYSV u8*(void*, s32)>(kPlayerOfTrack)(players, At<s32>(self, 0xC8)), fill_end);
++}
++
++// ---- The hits ----
++// 1231c00 has a hit note, 1231e10 a hit with none: both ask for slot 4 at a ready fill's end (1231540).
++SYSV bool HitActivates(const u8* self, const u8* node, s32 slot, s32 fill_end) {
++    return GemActivates(self, node, slot, fill_end);
++}
++
++SYSV bool SwingActivates(const u8* self, s32 slot, s32 fill_end) {
++    return slot == kGreen && !KeptNotesOfBeatmatcher(self, fill_end);
++}
++
++// ---- The track ----
++// f906e0: whether a tick is in a ready fill, and whether it is its end, where f907e0 then hides every note.
++constexpr GameCall kInFill{0xF90844, 0xF906E0, nullptr};
++
++SYSV bool InFill(u8* gems, s32 tick, u8* at_end) {
++    const bool in_fill = Game<SYSV bool(u8*, s32, u8*)>(kInFill.to)(gems, tick, at_end);
++    if (*at_end && KeptNotes(At<u8*>(gems, 0x200), tick)) *at_end = 0;
++    return in_fill;
++}
++
++// f81620 makes a fill on the track. Its crash, and what leads to it, are put at the now bar's slot 4 (f9d6d0).
++constexpr GameCall kMakeFill{0xF83934, 0xF81620, nullptr};
++constexpr GameCall kCrashSlot{0xF81805, 0xF9D6D0, nullptr};
++thread_local bool t_kept = false;
++constexpr size_t kNoCrash = 0x31;  // a byte of the fill's that the game does not use
++thread_local s32 t_slot = kGreen;
++
++SYSV void* CrashSlot(u8* now_bar, s64) {
++    const auto place_of = Game<SYSV void*(u8*, s64)>(kCrashSlot.to);
++    // What leads to a note that stays is in its lane's color; the renderer knows it by its place.
++    auto& places = Rb4::Renderer::GetFillLeads().places;
++    for (s32 slot = 1; slot <= kGreen; ++slot) {
++        const bool ours = t_kept || slot != kGreen;
++        places[slot - 1] = ours ? At<float>(place_of(now_bar, slot), 0x24) : Rb4::Renderer::kNoPlace;
++    }
++    return place_of(now_bar, t_slot);
++}
++
++SYSV void MakeFill(u8* view, void** from) {
++    const Fill* fill = static_cast<const Fill*>(from[0]);
++    const u32 kept = fill->big_rock_ending ? 0 : KeptNotes(At<u8*>(from[1], 0x18), fill->end);
++    view[kNoCrash] = t_kept = kept != 0;
++    t_slot = kept ? std::bit_width(kept) - 1 : kGreen;
++    Game<SYSV void(u8*, void**)>(kMakeFill.to)(view, from);
++    t_slot = kGreen;
++    if (kept) Log("Modern Fills: the fill %d-%d ends on the song's notes (%#x)", fill->start, fill->end, kept);
++}
++
++// f82280 and f822b0, show_normal_crash and show_pro_crash, whole: not while the lanes of a Freestyle fill have too few
++// hits, nor once it was hit.
++bool ShowCrash(const u8* view, bool pro) {
++    if (view[kNoCrash]) return false;
++    if (view[0x2D] && At<s32>(view, 0x28) < At<s32>(view, 0x24)) return false;
++    return (view[0x2E] != 0) == pro && !view[0x2C];
++}
++SYSV bool ShowNormalCrash(const u8* const* view) {
++    return ShowCrash(*view, false);
++}
++SYSV bool ShowProCrash(const u8* const* view) {
++    return ShowCrash(*view, true);
++}
++
++void Jump(u8* at, const void* to) {  // mov rax, to; jmp rax
++    at[0] = 0x48, at[1] = 0xB8;
++    std::memcpy(at + 2, &to, 8);
++    at[10] = 0xFF, at[11] = 0xE0;
++}
++
++void Relative(u8* at, const u8* to) {  // the 4 bytes a jump ends with
++    const s32 rel = s32(to - (at + 4));
++    std::memcpy(at, &rel, 4);
++}
++
++}  // namespace
++
++bool GemActivates(const u8* self, const u8* node, s32 slot, s32 fill_end) {
++    if (!KeptNotesOfBeatmatcher(self, fill_end)) return slot == kGreen;
++    const bool activates = slot > 0 && node && IsActivation(*At<const Gem*>(node, 0x18), fill_end);
++    if (activates) Log("Modern Fills: activated in slot %d, at tick %d", slot, fill_end);
++    return activates;
++}
++
++void PatchDrumActivation() {
++    // mov r15d, [rbp-48]; cmp r15d, 4; jne +35; mov al, [rbp-41]; xor al, 1; jne +2e
++    constexpr u8 kHit[] = {0x44, 0x8B, 0x7D, 0xB8, 0x41, 0x83, 0xFF, 0x04, 0x75, 0x35, 0x8A, 0x45, 0xBF, 0x34, 0x01, 0x75, 0x2E};
++    // cmp r14d, 4; jne +142
++    constexpr u8 kSwing[] = {0x41, 0x83, 0xFE, 0x04, 0x0F, 0x85, 0x42, 0x01, 0x00, 0x00};
++    // mov rax, [rdi]; cmp byte [rax+2d], 0; je +b
++    constexpr u8 kShow[] = {0x48, 0x8B, 0x07, 0x80, 0x78, 0x2D, 0x00, 0x74, 0x0B};
++    u8 *hit = Game<u8>(0x1231D43), *swing = Game<u8>(0x1231F49), *normal = Game<u8>(0xF82280), *pro = Game<u8>(0xF822B0);
++    if (std::memcmp(hit, kHit, sizeof(kHit)) != 0 || std::memcmp(swing, kSwing, sizeof(kSwing)) != 0 ||
++        std::memcmp(normal, kShow, sizeof(kShow)) != 0 || std::memcmp(pro, kShow, sizeof(kShow)) != 0) {
++        Log("Modern Fills: not where version 2.21 has it; left out");
++        return;
++    }
++    u8* stubs = GameNearMemory(128, uintptr_t(hit));
++    if (!stubs) {
++        Log("Modern Fills: no memory near the game's code; left out");
++        return;
++    }
++    GameCall calls[] = {kInFill, kMakeFill, kCrashSlot, kForward, kBackward, kFillIn,
++                        {0xBFFF7D, kWriteRow, nullptr, 0xE9}, {0xC024A9, kWriteRow, nullptr}, {0xEEE2AB, kWriteRow, nullptr}};
++    calls[0].host = reinterpret_cast<void*>(&InFill);
++    calls[1].host = reinterpret_cast<void*>(&MakeFill);
++    calls[2].host = reinterpret_cast<void*>(&CrashSlot);
++    calls[3].host = reinterpret_cast<void*>(&CycleForward);
++    calls[4].host = reinterpret_cast<void*>(&CycleBackward);
++    calls[5].host = reinterpret_cast<void*>(&FillIn);
++    for (size_t i = 6; i < std::size(calls); ++i) calls[i].host = reinterpret_cast<void*>(&WriteRow);
++    if (!RedirectCalls("Modern Fills", calls)) return;
++
++    u8 on_hit[] = {0x44, 0x8B, 0x7D, 0xB8,                    // 00 mov r15d, [rbp-48]: the slot
++                   0x80, 0x7D, 0xBF, 0x00,                    // 04 cmp byte [rbp-41], 0: a ready fill's end
++                   0x0F, 0x84, 0, 0, 0, 0,                    // 08 je: a plain hit
++                   0x48, 0x89, 0xDF, 0x4C, 0x89, 0xF6,        // 0e mov rdi, rbx; mov rsi, r14
++                   0x44, 0x89, 0xFA, 0x8B, 0x4D, 0xC4,        // 14 mov edx, r15d; mov ecx, [rbp-3c]
++                   0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,        // 1a mov rax, HitActivates
++                   0xFF, 0xD0, 0x84, 0xC0,                    // 24 call rax; test al, al
++                   0x0F, 0x84, 0, 0, 0, 0,                    // 28 je: a plain hit
++                   0xE9, 0, 0, 0, 0};                         // 2e jmp: activates
++    u8 on_swing[] = {0x4C, 0x89, 0xE7, 0x44, 0x89, 0xF6,      // 00 mov rdi, r12; mov esi, r14d
++                     0x8B, 0x55, 0xC4,                        // 06 mov edx, [rbp-3c]
++                     0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,      // 09 mov rax, SwingActivates
++                     0xFF, 0xD0, 0x84, 0xC0,                  // 13 call rax; test al, al
++                     0x0F, 0x84, 0, 0, 0, 0,                  // 17 je: does not
++                     0xE9, 0, 0, 0, 0};                       // 1d jmp: activates
++    static_assert(sizeof(on_hit) == 0x33 && sizeof(on_swing) == 0x22);
++    const auto hit_activates = &HitActivates;
++    const auto swing_activates = &SwingActivates;
++    std::memcpy(on_hit + 0x1C, &hit_activates, 8);
++    std::memcpy(on_swing + 0x0B, &swing_activates, 8);
++    u8* swing_stub = stubs + 64;
++    std::memcpy(stubs, on_hit, sizeof(on_hit));
++    std::memcpy(swing_stub, on_swing, sizeof(on_swing));
++    Relative(stubs + 0x0A, Game<u8>(0x1231D82));
++    Relative(stubs + 0x2A, Game<u8>(0x1231D82));
++    Relative(stubs + 0x2F, Game<u8>(0x1231D54));
++    Relative(swing_stub + 0x19, Game<u8>(0x1232095));
++    Relative(swing_stub + 0x1E, Game<u8>(0x1231F53));
++    FlushInstructionCache(GetCurrentProcess(), stubs, 128);
++    hit[0] = 0xE9, swing[0] = 0xE9;
++    Relative(hit + 1, stubs);
++    Relative(swing + 1, swing_stub);
++    Jump(normal, reinterpret_cast<const void*>(&ShowNormalCrash));
++    Jump(pro, reinterpret_cast<const void*>(&ShowProCrash));
++}
++
++}  // namespace rb4
+diff --git a/src/rb4native/host/drum_activation.h b/src/rb4native/host/drum_activation.h
+new file mode 100644
+index 00000000..66b676c6
+--- /dev/null
++++ b/src/rb4native/host/drum_activation.h
+@@ -0,0 +1,18 @@
++// SPDX-FileCopyrightText: Copyright 2026 RB4Recomp
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Modern Fills (drum_activation.cpp).
++
++#pragma once
++
++#include "rb4native/host/sysv.h"
++
++namespace rb4 {
++
++/// Whether a hit of this gem, at the end of a fill that is ready, activates Overdrive: the green pad's, or with
++/// Modern Fills, that of the song's own note there.
++bool GemActivates(const u8* beatmatcher, const u8* node, s32 slot, s32 fill_end);
++
++void PatchDrumActivation();
++
++}  // namespace rb4
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index 8cc871c9..ab4a4042 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -4,6 +4,7 @@
+ #include "rb4native/host/runtime.h"
+ 
+ #include <atomic>
++#include <bit>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -27,6 +28,7 @@
+ #include "rb4/launcher_mode.h"
+ #include "rb4/native_hooks.h"
+ #include "rb4native/host/audio_exclusive.h"
++#include "rb4native/host/drum_activation.h"
+ #include "rb4native/host/game.h"
+ #include "rb4native/host/imports.h"
+ #include "rb4native/host/keys_chart.h"
+@@ -363,7 +365,8 @@ SYSV void BotFillSwing(u8* self, s32 tick) {
+ // The bot's hit of a gem (Poll's autoplay at 0x122F52E: Hit, 0x1230EF0). A drum gem on the green pad
+ // (slot 4) that ends a fill (0x1231540: a ready fill ends at its tick, in the window) is hit as a
+ // player's crash is (0x1231D54: Swing(tick, 4, gem, crash) at the drum's 0x100, then 0xF0 with the
+-// fill's end): the fill's crash, which deploys Overdrive. A plain hit never does. The crash counts only
++// fill's end): the fill's crash, which deploys Overdrive. A plain hit never does (GemActivates: which one it is, where
++// that is not the green one). The crash counts only
+ // once the fill has its crash_fill_ready_hits (+0x174) fill hits (+0x170, counted by the drum's Swing at
+ // 0x1232DA3); the bot's fill hits need the fill autoplay (+0xE5), so a fill without them gets its count here.
+ SYSV void BotHit(u8* self, u8* node, u32 lanes, u32 flags, float ms) {
+@@ -371,7 +374,7 @@ SYSV void BotHit(u8* self, u8* node, u32 lanes, u32 flags, float ms) {
+     const u64 vtable = *reinterpret_cast<const u64*>(self);
+     const bool ours = self[0xE4] && !IsAnothers(self);
+     if (ours) g_bot_played = true;  // else a hit Poll makes for the player
+-    if (ours && vtable == g_image.base + 0x19A7698 + 0x10 && (lanes & 0x10)) {
++    if (ours && vtable == g_image.base + 0x19A7698 + 0x10 && (lanes & 0x1E)) {
+         using FillEnd = SYSV bool (*)(u8*, s32, s32*, float);
+         using InFill = SYSV bool (*)(u8*, s32, s32);
+         using Swing = SYSV void (*)(u8*, s32, s32, u8*, s32);
+@@ -386,13 +389,13 @@ SYSV void BotHit(u8* self, u8* node, u32 lanes, u32 flags, float ms) {
+         s32& hits = *reinterpret_cast<s32*>(self + 0x170);
+         const s32 ready = *reinterpret_cast<const s32*>(self + 0x174);
+         static std::atomic<int> logged{0};
+-        if (fill[1] != s32(0x80000001) && logged.fetch_add(1) < 40) {  // a fill found here, ready or not
+-            Log("autoplay: green at tick %d: %s (fill %d-%d), %s, %d of %d fill hits, fill autoplay %d", tick,
++        if ((end || (lanes & 0x10)) && fill[1] != s32(0x80000001) && logged.fetch_add(1) < 40) {  // a fill found here, ready or not
++            Log("autoplay: lanes %#x at tick %d: %s (fill %d-%d), %s, %d of %d fill hits, fill autoplay %d", lanes, tick,
+                 end ? "the fill's end, ready" : "a fill, not ready or out of time", fill[0], fill[1],
+                 in_fill ? "in the fill" : "after it",
+                 hits, ready, self[0xE5]);
+         }
+-        if (end && !in_fill) {
++        if (end && !in_fill && GemActivates(self, node, std::bit_width(lanes & 0x1E) - 1, fill[1])) {
+             if (hits < ready) hits = ready;
+             (*reinterpret_cast<const Swing*>(vtable + 0x100))(self, tick, 4, node, 1);
+             (*reinterpret_cast<const Deploy*>(vtable + 0xF0))(self, fill[1]);
+@@ -842,6 +845,7 @@ void PrepareImage(const fs::path& game_folder) {
+     PatchGuestPlayers();
+     PatchInstrumentVolumes();
+     PatchVocalOverdrive();
++    PatchDrumActivation();
+     PatchSettingsPage();
+     PatchActivityBox();
+     PatchQuitItem();
+-- 
+2.43.0
+

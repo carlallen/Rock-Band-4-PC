@@ -38,6 +38,7 @@
 #include "posix.h"
 #include "resources.h"
 #include "ui/gfx.h"
+#include "ui/keyboard.h"
 #include "ui/ui.h"
 
 namespace {
@@ -319,7 +320,9 @@ int main(int argc, char** argv) {
   for (;;) {
     launcher::Heartbeat();
     launcher::SetWaiting(app.GameRunning());
-    if (app.result() == App::Result::kPlay && app.RefusePlayUntilOnline()) {
+    if (launcher::game::kHasWebServer) app.WebTick();
+    if (app.result() == App::Result::kPlay &&
+        (app.RefusePlayWithoutSetup() || app.RefusePlayUntilOnline() || app.RefusePlayWhileSongs())) {
       continue;
     }
     if (app.result() == App::Result::kPlay) {
@@ -506,10 +509,17 @@ int main(int argc, char** argv) {
       logged_page = app.page();
       launcher::Log("page: %s", launcher::PageName(logged_page));
     }
-    if (primed && !app.Listening() && !app.GamepadLocked() && !app.GameRunning()) {
+    // Nor while the on-screen keyboard is open (ui/keyboard.h): it alone reads the controller and the keyboard.
+    const bool typing = ui::KeyboardOpen();
+    if (primed && !app.Listening() && !app.GamepadLocked() && !app.GameRunning() && !typing) {
       io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     } else {
       io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    }
+    if (typing) {
+      io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
+    } else {
+      io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     }
 
     ImGui_ImplSDLGPU3_NewFrame();

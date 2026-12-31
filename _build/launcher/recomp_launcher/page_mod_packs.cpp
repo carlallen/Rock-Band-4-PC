@@ -23,6 +23,7 @@
 #include <imgui_internal.h>
 
 #include "app.h"
+#include "file_picker.h"
 #include "game.h"
 #include "launcher_log.h"
 #include "pages.h"
@@ -135,7 +136,7 @@ void App::BrowseModPack() {
   // folder).
   static const SDL_DialogFileFilter kFilters[] = {{"Mod (.zip, mod.toml, patch_xbox.hdr)", "zip;toml;hdr"}};
   auto* holder = new std::shared_ptr<DialogResult>(mod_pack_dialog_);
-  SDL_ShowOpenFileDialog(
+  ShowOpenFileDialog(
       [](void* userdata, const char* const* files, int) {
         auto* result = static_cast<std::shared_ptr<DialogResult>*>(userdata);
         if (files && files[0]) {

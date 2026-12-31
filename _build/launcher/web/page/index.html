@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="{{language}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0C0A10">
+<title>Rock Band 4 PC</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/web/style.css">
+<script src="/web/texts.js" defer></script>
+<script src="/web/search.js" defer></script>
+<script src="/web/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="logo"><div class="dot" aria-hidden="true"></div><span class="brand">Rock Band 4 PC</span></div>
+  <nav data-t-aria-label="nav.label">
+    <a href="#partie" data-page="partie" data-t="game"></a>
+    <a href="#chansons" data-page="chansons" data-t="songs"></a>
+    <a href="#file" data-page="file"><span class="long" data-t="queue"></span><span class="short" data-t="queue.short"></span></a>
+    <a href="#profils" data-page="profils" data-t="profiles"></a>
+  </nav>
+  <div class="status" id="status" role="status"></div>
+</header>
+
+<main>
+  <!-- The vote for the next song, over every page while it is on -->
+  <section class="panel vote" id="vote" data-t-aria-label="vote" hidden>
+    <div class="heading">
+      <h2 data-t="vote.title"></h2>
+      <span class="muted count" id="vote-line"></span>
+    </div>
+    <div class="vote-songs" id="vote-songs"></div>
+    <div class="vote-actions">
+      <a class="chip" id="vote-propose" href="#chansons" data-t="vote.propose"></a>
+      <button class="chip" id="vote-end" type="button" data-t="vote.end"></button>
+    </div>
+    <a class="vote-go" href="#file" data-t="vote.go"></a>
+  </section>
+
+  <!-- The song being played -->
+  <section class="page" id="page-partie" hidden>
+    <div class="columns">
+      <div class="play">
+        <p class="kicker" id="now-kicker"></p>
+        <h1 id="now-title"></h1>
+        <p class="now-artist" id="now-artist"></p>
+        <p class="now-line" id="now-line"></p>
+        <div class="progress" id="now-progress" hidden><div></div></div>
+        <p class="notice" id="now-notice" hidden></p>
+        <div class="slots" id="slots"></div>
+        <div class="buttons" id="now-buttons" hidden>
+          <button class="btn main" id="pause" type="button" data-t="pause"></button>
+          <button class="btn ghost" id="skip" type="button" data-t="skip"></button>
+        </div>
+      </div>
+      <aside class="panel side">
+        <h2 data-t="queue"></h2>
+        <p class="small muted" data-queue-note></p>
+        <ol class="queue" data-queue="short"></ol>
+        <a class="btn line wide" href="#chansons" data-t="queue.add-song"></a>
+        <button class="btn ghost wide" type="button" data-vote-start data-t="vote.start"></button>
+        <p class="small muted" data-vote-note hidden></p>
+      </aside>
+    </div>
+  </section>
+
+  <!-- The songs -->
+  <section class="page" id="page-chansons" hidden>
+    <div class="heading">
+      <h1 data-t="songs"></h1>
+      <span class="muted count" id="count" aria-live="polite"></span>
+    </div>
+    <div class="search" role="search">
+      <span class="muted" aria-hidden="true">⌕</span>
+      <input id="q" type="search" data-t-placeholder="search.placeholder" data-t-aria-label="search.label" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+      <kbd>/</kbd><kbd data-t="search.escape"></kbd>
+    </div>
+    <p class="small muted hint" data-t="search.hint"></p>
+    <div class="recent" id="recent" hidden></div>
+    <div class="chips" id="parts" role="group" data-t-aria-label="instrument">
+      <button type="button" class="chip on" data-part="" data-t="parts.all"></button>
+      <button type="button" class="chip" data-part="0" data-t="part.guitar"></button>
+      <button type="button" class="chip" data-part="1" data-t="part.bass"></button>
+      <button type="button" class="chip" data-part="2" data-t="part.drums"></button>
+      <button type="button" class="chip" data-part="3" data-t="part.vocals"></button>
+      <button type="button" class="chip push" id="favourites" aria-pressed="false"></button>
+    </div>
+    <details class="limits" id="limits">
+      <summary><span class="chip" id="limits-fold"></span> <span class="muted" id="limits-said"></span></summary>
+      <div class="limits-rows" id="limits-rows"></div>
+      <p class="small muted" data-t="limits.note"></p>
+      <button type="button" class="link small" id="limits-clear" data-t="limits.clear" hidden></button>
+    </details>
+    <p class="notice" id="songs-notice" hidden></p>
+    <table class="songs">
+      <thead>
+        <tr>
+          <th><button type="button" data-sort="title" data-t="column.title"></button></th>
+          <th><button type="button" data-sort="artist" data-t="column.artist"></button></th>
+          <th class="wide-only"><button type="button" data-sort="year" data-t="column.year"></button></th>
+          <th class="wide-only"><button type="button" data-sort="genre" data-t="column.genre"></button></th>
+          <th class="mid-only"><button type="button" data-sort="length" data-t="column.length"></button></th>
+          <th class="mid-only"><button type="button" data-sort="level" data-t="difficulty"></button></th>
+          <th class="wide-only"><button type="button" data-sort="source" data-t="column.source"></button></th>
+          <th><span class="hidden-text" data-t="column.actions"></span></th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <button class="btn ghost wide" id="more" type="button" hidden></button>
+    <p class="small muted hint"><button type="button" class="link" id="read-again" data-t="songs.read-again"></button></p>
+  </section>
+
+  <!-- The queue -->
+  <section class="page" id="page-file" hidden>
+    <div class="heading">
+      <h1 data-t="queue"></h1>
+      <span class="muted count" id="queue-count"></span>
+    </div>
+    <p class="muted" data-queue-note></p>
+    <div class="panel">
+      <ol class="queue" data-queue="long"></ol>
+      <div class="buttons">
+        <a class="btn line" href="#chansons" data-t="queue.add-song"></a>
+        <button class="btn ghost" type="button" data-vote-start data-t="vote.start"></button>
+        <button class="btn ghost" id="clear" type="button" data-t="queue.clear"></button>
+      </div>
+      <p class="small muted" data-vote-note hidden></p>
+    </div>
+  </section>
+
+  <!-- The profiles -->
+  <section class="page" id="page-profils" hidden>
+    <div class="heading">
+      <h1 data-t="profiles"></h1>
+      <button type="button" class="chip push" id="new-profile" data-t="profiles.new"></button>
+    </div>
+    <p class="muted profiles-note" data-t="profiles.note"></p>
+    <p class="notice" id="profiles-notice" hidden></p>
+    <div class="profiles" id="profiles"></div>
+  </section>
+</main>
+
+<dialog id="ask">
+  <form method="dialog">
+    <h2 id="ask-title"></h2>
+    <p id="ask-text"></p>
+    <div id="ask-choices"></div>
+    <div class="buttons end">
+      <button class="btn ghost" type="button" id="ask-no" data-t="cancel"></button>
+      <button class="btn main" value="yes" id="ask-yes"></button>
+    </div>
+  </form>
+</dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

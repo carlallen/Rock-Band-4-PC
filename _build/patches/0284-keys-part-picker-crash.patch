@@ -1,0 +1,32 @@
+From fb2d9417bb64958d83aed94139a7ef8d8f93ff5f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 17:13:22 -0600
+Subject: [PATCH] rb4native: no crash in the part picker of a song with keys
+
+The game makes room for two rows in a guitar's part picker, Guitar and Bass. KEYS was written to a third without adding
+it first, past the end of the list: a fault at rockband_ps4_s+0x2385d1 as the picker opened, also when nobody chose KEYS.
+The row is added first now, as Expert+'s is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/rb4native/host/expert_plus_menu.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/rb4native/host/expert_plus_menu.cpp b/src/rb4native/host/expert_plus_menu.cpp
+index 98bfdf5f..43cbbb71 100644
+--- a/src/rb4native/host/expert_plus_menu.cpp
++++ b/src/rb4native/host/expert_plus_menu.cpp
+@@ -150,7 +150,9 @@ SYSV void PartList(u8* list, void* slot) {
+     std::memcpy(&controller, list + 0x80, 4);
+     if (!user || controller != kGuitarController || g_keys_user || InOnlineSession() || InSong()) return;
+     if (At<SYSV u64 (*)(void*)>(0x8C3BE0)(list) != 2 || PlaceForKeys(user) == KeysPlace::None) return;
+-    At<SYSV void (*)(void*, const char*, s32 track, s64 row)>(0xC047B0)(list, Symbol(kKeys), kBassTrack, 2);
++    // The game made room for its own two rows only: one more first, else this writes past the end of them.
++    const u64 row = At<SYSV u64 (*)(void*)>(0x8C39D0)(list);
++    At<SYSV void (*)(void*, const char*, s32 track, s64 row)>(0xC047B0)(list, Symbol(kKeys), kBassTrack, s64(row));
+     g_parts[list] = user;
+ }
+ 
+-- 
+2.43.0
+

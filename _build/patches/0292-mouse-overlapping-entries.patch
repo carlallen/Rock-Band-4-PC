@@ -1,0 +1,36 @@
+From 1651b0cdb5f5e48d9eff37a5bc5a7c262f5dad15 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 22:32:00 -0500
+Subject: [PATCH] rb4native: the mouse takes the menu entry it is nearest to,
+ where two overlap
+
+By Xyberlix (PR 77).
+---
+ src/rb4native/host/mouse_menus.cpp | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/src/rb4native/host/mouse_menus.cpp b/src/rb4native/host/mouse_menus.cpp
+index d9fe5981..77f223e0 100644
+--- a/src/rb4native/host/mouse_menus.cpp
++++ b/src/rb4native/host/mouse_menus.cpp
+@@ -469,15 +469,14 @@ Receivers TargetsOf(u8* input, bool all = false) {
+     return out;
+ }
+ 
+-// The smallest that the pointer is in; else the nearest one it is just beside (rows have room between them).
++// The target whose middle is nearest the pointer; where those are alike, the smaller one.
+ const Target* Under(const Receivers& targets, Pointer p) {
+     const Target* best = nullptr;
+     for (const float more : {0.0f, 10.0f}) {
+         for (const Target& t : targets) {
+             if (!t.rect.Has(p, more)) continue;
+             const float nearer = best ? std::abs(t.rect.MiddleY() - p.y) - std::abs(best->rect.MiddleY() - p.y) : 0.0f;
+-            const bool alike = best && std::abs(t.rect.Area() - best->rect.Area()) < 0.35f * best->rect.Area();
+-            if (!best || (alike || more > 0.0f ? nearer < 0.0f : t.rect.Area() < best->rect.Area())) best = &t;
++            if (!best || nearer < -0.5f || (std::abs(nearer) <= 0.5f && t.rect.Area() < best->rect.Area())) best = &t;
+         }
+         if (best) return best;
+     }
+-- 
+2.43.0
+

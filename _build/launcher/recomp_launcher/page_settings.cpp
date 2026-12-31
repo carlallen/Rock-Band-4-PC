@@ -1446,6 +1446,11 @@ void App::SettingsRowsOf(Page page, Options& o, std::vector<OptionRow>& rows) {
     push_audio_output();
     push_audio_exclusive();
 #endif
+    if (game::kHasWebServer) {
+      group(own.web_group);
+      toggle_rows(game::ToggleGroup::kWebServer);
+      for (OptionRow& row : WebRows(o)) push(std::move(row));
+    }
     // GXNova: the tools (Customize had them in the older pages) under General.
     if (!old_pages_) {
       group(t_.group_tools);
