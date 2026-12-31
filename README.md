@@ -10,7 +10,7 @@
   <a href="https://discord.gg/GzQ2yq6QhM"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Discord: join the server" title="Join the Discord server"></a>
 </p>
 
-**Latest version: 1.5.0**
+**Latest version: 1.5.2**
 
 [Install](#install) · [Graphics](#graphics) · [Instruments](#instruments-and-controls) · [Start menu](#options-in-the-start-menu) · [Online](#online) · [Songs and characters](#songs-and-characters) · [Problems](#found-a-problem) · [Credits](#credits) · [Building](#for-developers)
 
@@ -96,8 +96,15 @@ Up to **four players**, each with their own controller and instrument. Set them 
 - Each pad can have its own lightest hit, and hits that one pad sets off on another can be ignored.
 - **Expert+:** converted Clone Hero songs with notes for a second kick pedal get an Expert+ row under Expert.
   Their original drum chart is kept with the converted song, so it still works in a copied add-on.
+- **Guitar Hero songs' drums:** a Clone Hero song from Guitar Hero World Tour or a later game is recognised even when its
+  song.ini does not say that it has five lanes. **Fix Guitar Hero drums** (DLC → Clone Hero or Convert) adds the missing
+  `five_lane_drums = True` line to the songs of a folder; it shows how many first, and can be undone. A song without any
+  drum fills gets them when it is converted, so Overdrive can be started on the drums.
 - **Five-lane drums** (Guitar Hero charts for Clone Hero) are converted to Pro Drums: yellow and orange are cymbals, blue
   and green are toms.
+- **Modern Fills:** a fourth choice of drum fills, in the game's own Instrument Options. As Static Fills, but the song's own
+  note at the end of a fill stays, in any lane, and activates Overdrive, instead of a green crash. The strip that leads to
+  it is in that lane's color. Each profile has its own choice. Online it plays as Static Fills.
 
 **Sound**
 
@@ -105,6 +112,8 @@ Up to **four players**, each with their own controller and instrument. Set them 
   Calibrate the audio again after changing it. **Output device** picks where it plays.
 - **Surround sound:** 5.1 and 7.1 play when the device is set up as surround in Windows' sound settings, with low latency
   audio off.
+- **Stage Fireworks** (RB4PC Settings → Sound, or with the volumes in the Start menu): how loud the bangs on the stage are,
+  60% at first.
 
 ## Options in the Start menu
 
@@ -128,6 +137,9 @@ They are in the main menu too: Settings > **RB4PC Settings**.
 - **Lyrics Color:** the color of the karaoke lyrics as they are sung.
 - **Skip Song Outro** (Gameplay > More Options): back to the Music Library at once after a song, without the closing shot.
   Off by default. Online the shot always plays.
+- **Vocal Overdrive Anytime** (Gameplay > More Options): a singer's Overdrive button (Back, View or the touchpad)
+  activates it anywhere in the song, not only in the sections for it. The voice still needs those. Off by default, and
+  always off online.
 
 Songs played below 100% speed, with autoplay, in Drunk Mode, on bass with Two Guitars, or on KEYS don't save a score.
 
@@ -158,6 +170,12 @@ Play with friends, thanks to [shreddingvegeta](https://github.com/shreddingveget
   2,500 packages is gone.
 - **Your Clone Hero library:** choose your folder once, and its songs (folders or `.sng`) are added to the game. New and
   changed songs are added when the launcher starts, and deleted ones are removed. A big library takes a while the first time.
+- **Your Rock Band 3 folder:** choose a folder of `rb3con` files under Clone Hero Songs, and it is kept the same way: new
+  and changed packages are converted when the launcher starts, and the songs of deleted ones are removed.
+- **Control the game from a phone** (Settings > General > Remote control, off by default): scan the QR code to pause,
+  search songs, fill the queue and vote for the next song. Songs played offline only, and only from your own network.
+- **Play while songs convert:** choose to wait (the game then starts by itself) or to play now. Playing pauses the
+  conversion, which goes on when you close the game.
 - **Convert customs:** Clone Hero songs, and Rock Band 3 and Rock Band 2 packages (`rb3con`, `rb2con`), become Rock Band 4
   songs, with character moods, camera cuts and lip-sync.
   Older Xbox 360 DLC that would not convert is rebuilt with Onyx first.
@@ -259,11 +277,25 @@ and `launcher_*.log` (the launcher).
   - Philips Hue lights ([#50](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/50))
   - no stop at the last step of an add-on's conversion ([#51](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/51))
   - each MIDI pad's hits next to its lightest hit ([#71](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/71))
+  - a stop before the drive is full while songs convert ([#74](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/74))
+  - text of the same size below 1080p too ([#75](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/75))
+  - a launcher that draws while its window is moved ([#76](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/76))
+  - the right menu entry under the mouse ([#77](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/77))
+  - the launcher back at once after a game ([#78](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/78))
+  - one cymbal at the end of a drum fill ([#80](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/80))
+  - stricter drum hits ([#90](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/90))
+  - Stage Fireworks volume ([#91](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/91))
+  - Guitar Hero songs' drums ([#92](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/92))
 - [carlallen](https://github.com/carlallen):
   - hid Get More Songs ([#8](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/8)),
   - fixed the black screen with sound ([#9](https://github.com/Jacxpearce/Rock-Band-4-PC/pull/9)),
   - the Stage Kit lights and their guide ([#49](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/49)),
-  - a profile for each player, changed in the game too ([#72](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/72)).
+  - a profile for each player, changed in the game too ([#72](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/72)),
+  - Quick Join when nobody plays yet ([#73](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/73)),
+  - Vocal Overdrive Anytime ([#81](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/81)),
+  - Modern Fills ([#86](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/86)),
+  - the launcher's own file picker for controllers ([#87](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/87)),
+  - no crash in the part picker of songs with KEYS ([#88](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/88)).
 - [gabrielofavero](https://github.com/gabrielofavero): the way to convert older Xbox 360 DLC, from their
   [rock-band-tools](https://github.com/gabrielofavero/rock-band-tools).
 - [Phaedrus88](https://github.com/Phaedrus88):
@@ -286,6 +318,10 @@ and `launcher_*.log` (the launcher).
   - all venues unlocked ([#68](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/68))
   - random venues that do not repeat ([#69](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/69))
   - AMD FSR 4 ([#70](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/70))
+  - a quiet title screen until your first library song ([#89](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/89))
+- newflux: control the game from a phone ([#83](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/83)).
+- The author of the Rock Band 3 folder and Play while songs convert ([#79](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/79)), and of Rebuild Song Cache finding every
+  song ([#84](https://github.com/Jacxpearce/Rock-Band-4-PCUE/pull/84)).
 - The players who sent logs, and play tested
 
 **Repositories this project uses**

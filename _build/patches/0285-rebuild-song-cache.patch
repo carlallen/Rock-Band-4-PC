@@ -1,0 +1,86 @@
+From 7934692b9e089f803b2ed36ce1e650a752351d8e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 15:08:38 -0500
+Subject: [PATCH] rb4native: Rebuild Song Cache finds every song again
+
+The game kept which songs there were from before the rebuild and looked for each
+in the add-on it had been in. One that is in another add-on now was not found, and
+left the song list.
+---
+ src/rb4native/host/content_scan.cpp | 47 +++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
+
+diff --git a/src/rb4native/host/content_scan.cpp b/src/rb4native/host/content_scan.cpp
+index a5d4851a..ac9c6fca 100644
+--- a/src/rb4native/host/content_scan.cpp
++++ b/src/rb4native/host/content_scan.cpp
+@@ -8,9 +8,13 @@
+ // add-on needs several of those: 42 ms for each at 120 fps, 21 s for 509 songs, nearly all of it waiting. Where the game
+ // must have it done at once (3951b0) it calls Poll and ThreadCallPoll (259f90) in turn until it is; the same is done
+ // here in each frame, for a part of one.
++//
++// And its options' "Rebuild Song Cache", which lost songs (ForgetSongs, below).
+ 
+ #include <chrono>
++#include <cstddef>
+ #include <cstring>
++#include <iterator>
+ #include <utility>
+ 
+ #include <windows.h>
+@@ -73,9 +77,52 @@ constexpr u8 kResultFirst[] = {0x48, 0x8D, 0x0C, 0x89, 0x41, 0x89, 0x44, 0xCE,
+                                0x20, 0xC6, 0x05, 0xAC, 0x86, 0x79, 0x01, 0x01};
+ static_assert(sizeof(kDoneFirst) == sizeof(kResultFirst));
+ 
++// "Rebuild Song Cache" has SongMgr (*1b43a10) forget its songs (f2e290) and ContentMgr look through every add-on again. As
++// it looks, each song's data is opened by the song's name, and f2a860 makes the path. A name it has a song for, that is
++// among those there are (a set of their numbers, at +0x38), it takes for that song and goes to the add-on the song was
++// noted in; any other to the add-on that is being looked at. f2e290 forgets the songs' data and what is in each add-on, but
++// not that set nor where the songs were. So all of them were still looked for where they had been before, and a song that is
++// now in an add-on of another label was not found and not listed any more: just what the cache was to be rebuilt for. Of two
++// songs with one name, each could get the other's number.
++//
++// With the set empty as well, it is as at the very first start: every song is read from where it is. When all are looked
++// through, the game fills the set (f2ec90), and does with the old one just what is done here.
++constexpr u64 kSongMgrForget = 0xF2E290, kFreeNumbers = 0x990290;
++constexpr u64 kRebuilds[] = {0xB5A230, 0xB5E5C5, 0xCA96A0, 0xCA9A75};  // its calls: all there are, each a rebuild
++constexpr size_t kSongsThere = 0x38;                                   // in SongMgr
++
++// The game's std::set<int> (EASTL's), as f2ec90 empties it.
++struct NumberSet {
++    u64 compare;
++    void *right, *left;  // of its end, which these two and `root` are the node of: the last and the first number
++    void* root;
++    u8 color;
++    u64 count;
++};
++static_assert(offsetof(NumberSet, right) == 0x08 && offsetof(NumberSet, root) == 0x18 &&
++              offsetof(NumberSet, color) == 0x20 && offsetof(NumberSet, count) == 0x28);
++
++SYSV void ForgetSongs(u8* song_mgr) {
++    Game<SYSV void(u8*)>(kSongMgrForget)(song_mgr);
++    auto* there = reinterpret_cast<NumberSet*>(song_mgr + kSongsThere);
++    const u64 count = there->count;
++    Game<SYSV void(NumberSet*, void*)>(kFreeNumbers)(there, there->root);
++    there->right = there->left = &there->right;
++    there->root = nullptr;
++    there->color = 0;
++    there->count = 0;
++    Log("song cache: rebuilt: %llu songs forgotten", static_cast<unsigned long long>(count));
++}
++
+ } // namespace
+ 
+ void PatchContentScan() {
++    GameCall rebuilds[std::size(kRebuilds)];
++    for (size_t i = 0; i < std::size(kRebuilds); ++i) {
++        rebuilds[i] = {kRebuilds[i], kSongMgrForget, reinterpret_cast<void*>(&ForgetSongs)};
++    }
++    RedirectCalls("song cache", rebuilds);  // the log says when not
++
+     u64* slot = Game<u64>(kContentPollSlot);
+     u8* through = Game<u8>(kThreadCallThrough);
+     if (*slot != GameImageBase() + kContentPoll || std::memcmp(through, kDoneFirst, sizeof(kDoneFirst)) != 0) {
+-- 
+2.43.0
+

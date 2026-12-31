@@ -1,0 +1,38 @@
+From e2f6728f96c1be1369aef81406c02305b6a6898b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 22:31:50 -0500
+Subject: [PATCH] rb4native: the game's text keeps its size below 1080p too
+
+By Xyberlix (PR 75).
+---
+ src/rb4native/host/text_size.cpp | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/src/rb4native/host/text_size.cpp b/src/rb4native/host/text_size.cpp
+index ad2938e5..4cbfb6fa 100644
+--- a/src/rb4native/host/text_size.cpp
++++ b/src/rb4native/host/text_size.cpp
+@@ -4,18 +4,16 @@
+ // The size of the game's text. A text marked "pixel_accurate" (nearly all of the menus' and the HUD's) is drawn a pixel
+ // of its font to a pixel of the picture: its scale is the design's height (the renderer's +0x04, 1080) by the picture's
+ // (+0x8c). The fonts are only there for 1920x1080, so at 3840x2160 every word is half as large. Six places work that
+-// scale out (its measure, its wrapping, its meshes); above 1080 lines each reads the design's height twice instead,
+-// which is 1, what it is at 1920x1080. (The larger letters stay sharp: rb4/renderer/font_enlarge.h.)
++// scale out (its measure, its wrapping, its meshes); use the design height in both places so text keeps the same
++// relative size at every render height. (The larger letters stay sharp: rb4/renderer/font_enlarge.h.)
+ 
+ #include <cstring>
+ 
+-#include "rb4/launcher_mode.h"
+ #include "rb4native/host/redirect.h"
+ 
+ namespace rb4 {
+ 
+ void PatchTextSize() {
+-    if (Rb4::LauncherRenderSize().second <= 1080) return;
+     // add <the renderer>, 0x8c in five of them, vcvtsi2ss xmm1, xmm1, [rax+0x8c] in the other: the 0x8c.
+     struct Place {
+         u64 at;
+-- 
+2.43.0
+

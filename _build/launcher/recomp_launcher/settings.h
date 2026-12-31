@@ -140,6 +140,8 @@ extern const BindInfo kBinds[int(Bind::kCount)];
 
 // Online play's UDP port by default (the SDK's online_port: Xbox Live's).
 inline constexpr int kOnlinePort = 3074;
+// The web page's TCP port by default (rb4_web_port, game::kHasWebServer).
+inline constexpr int kWebPort = 8480;
 
 // The index of each of the game's rows with several values' default (game::kChoices, launcher 3.29).
 constexpr std::array<int, game::kChoices.size()> DefaultChoices() {
@@ -234,6 +236,7 @@ struct Options {
   bool online_join = false;
   std::string online_address;
   int online_port = kOnlinePort;
+  int web_port = kWebPort;  // rb4_web_port; its switch and its QR code are the game's own rows (kWebServer)
   bool online_steam = false;
 
   // Keyboard and mouse: the SDK's controller emulation (mnk_mode, mnk_mouse, mnk_sensitivity, keybind_*).
@@ -306,6 +309,8 @@ struct Options {
   // current profile), and the one whose saves are in user\home\1000, where every profile's were before each had its own
   // ("-": deleted with them). App::FitPlayerProfiles.
   std::array<std::string, 4> player_profiles;
+  // A name for a player of these without a profile, for the game only ("" for "Player 2"...).
+  std::array<std::string, 4> player_guest_names;
   std::string first_saves_profile;
   // A MIDI drum kit (a PlayStation 4 game's Controls tab, page_midi.cpp): the player it plays drums for (1-4, 0 none),
   // its MIDI input's name ("" for every one), the lightest hit that counts (1-127), and the notes given to a pad

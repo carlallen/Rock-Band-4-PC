@@ -2088,7 +2088,8 @@ void App::KeyboardPlayerRows(std::vector<ControlRow>& rows) {
   PlayerRows(KeyboardPlayer(), rows);
 }
 
-// Whose profile player `player` (1-4) plays with: the current one for player 1, one of the others or none for the rest.
+// Whose profile player `player` (1-4) plays with: the current one for player 1, one of the others, only a name or none for
+// the rest.
 void App::ProfileRow(int player, std::vector<ControlRow>& rows) {
   if (!store_.Current()) return;
   ControlRow row;
@@ -2109,14 +2110,35 @@ void App::ProfileRow(int player, std::vector<ControlRow>& rows) {
     ids.push_back(profile.id);
     row.values.push_back(profile.name);
   }
-  row.locked = ids.size() < 2 || (player == 1 && store_.read_only);
-  row.apply = [this, player, ids](int index) {
+  if (player > 1) {
+    const std::string& guest = settings_.o.player_guest_names[size_t(player - 1)];
+    if (!guest.empty() && !PlayerProfile(player)) {
+      row.index = int(row.values.size());
+      row.values.push_back(guest);
+    }
+    row.values.push_back(t_.controls_guest_type);
+    row.wrap = false;
+    row.desc += t_.controls_guest_desc;
+  }
+  const int typed = player > 1 ? int(row.values.size()) - 1 : -1;
+  row.locked = player == 1 && (ids.size() < 2 || store_.read_only);
+  row.apply = [this, player, ids, typed](int index) {
+    if (typed >= 0 && index == typed) {
+      OpenTextSheet(Format(t_.controls_player_n, std::to_string(player)), t_.controls_guest_name, t_.controls_guest_sheet,
+                    settings_.o.player_guest_names[size_t(player - 1)], Format(t_.controls_player_n, std::to_string(player)),
+                    profiles::kNameMax, [this, player](const std::string& name) -> std::string {
+                      if (!GivePlayer(settings_.o, player, "name:" + name)) return t_.controls_guest_invalid;
+                      Changed();
+                      return {};
+                    });
+      return;
+    }
     if (index < 0 || size_t(index) >= ids.size()) return;
     if (player == 1) {
       SwitchProfile(ids[size_t(index)]);
     } else {
-      settings_.o.player_profiles[size_t(player - 1)] = ids[size_t(index)];
-      Changed();
+      const std::string& id = ids[size_t(index)];
+      if (GivePlayer(settings_.o, player, id.empty() ? id : "profile:" + id)) Changed();
     }
   };
   rows.push_back(std::move(row));

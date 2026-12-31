@@ -23,6 +23,7 @@
 #include <SDL3/SDL_dialog.h>
 
 #include "app.h"
+#include "file_picker.h"
 #include "game.h"
 #include "launcher_log.h"
 #include "pages.h"
@@ -99,7 +100,7 @@ struct DlcGroup {
 void App::BrowseDlc() {
   // As BrowseIso: the dialog answers on a thread of its own, PollDlc takes the folder on the UI thread.
   auto* holder = new std::shared_ptr<DialogResult>(dlc_dialog_);
-  SDL_ShowOpenFolderDialog(
+  ShowOpenFolderDialog(
       [](void* userdata, const char* const* folders, int) {
         auto* result = static_cast<std::shared_ptr<DialogResult>*>(userdata);
         if (folders && folders[0]) {
@@ -115,7 +116,7 @@ void App::BrowseDlcPackages() {
   // Several at once: their paths, one per line.
   auto* holder = new std::shared_ptr<DialogResult>(dlc_pkg_dialog_);
   static const SDL_DialogFileFilter kFilters[] = {{"PlayStation 4 package (.pkg)", "pkg"}};
-  SDL_ShowOpenFileDialog(
+  ShowOpenFileDialog(
       [](void* userdata, const char* const* files, int) {
         auto* result = static_cast<std::shared_ptr<DialogResult>*>(userdata);
         if (files && files[0]) {
@@ -280,6 +281,8 @@ void App::PollDlcFolder() {
     if (dlc_relist_) {
       dlc_relist_ = false;
       ListDlc();
+    } else if (game::kHasWebServer) {
+      WebSongsChanged();
     }
   }
   // The copies deleted: what was freed, and both lists read again (the folder's packages take the copies' place).

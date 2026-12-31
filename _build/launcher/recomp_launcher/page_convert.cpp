@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "app.h"
+#include "file_picker.h"
 #include "convert.h"
 #include "dlc.h"
 #include "game.h"
@@ -35,6 +36,16 @@ std::string Utf8Of(const std::filesystem::path& path) {
 
 std::filesystem::path PathOf(const std::string& utf8) {
   return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
+}
+
+// The songs a full drive kept from being converted: the list to go on with, once there is room.
+std::vector<ConvertSource> SongsLeft(const Conversion::Progress& progress) {
+  std::vector<ConvertSource> left;
+  if (progress.state == Conversion::State::kRunning || progress.full_drive.empty()) return left;
+  for (const Conversion::Song& song : progress.songs) {
+    if (song.state == Conversion::SongState::kSkipped) left.push_back(song.source);
+  }
+  return left;
 }
 
 std::string Format(const char* format, const std::string& a) {
@@ -104,7 +115,7 @@ constexpr ImU32 kBoardRowText = Hex(0xE9E1DC);
 void App::BrowseConvertFolder() {
   // As BrowseDlc: the dialog answers on a thread of its own, PollConvert takes what was chosen on the UI thread.
   auto* holder = new std::shared_ptr<PathsDialog>(convert_dialog_);
-  SDL_ShowOpenFolderDialog(
+  ShowOpenFolderDialog(
       [](void* userdata, const char* const* folders, int) {
         auto* result = static_cast<std::shared_ptr<PathsDialog>*>(userdata);
         if (folders) {
@@ -124,7 +135,7 @@ void App::BrowseConvertFiles() {
   static const SDL_DialogFileFilter kFilters[] = {{"Clone Hero song (.sng, song.ini)", "sng;ini"}};
 #endif
   auto* holder = new std::shared_ptr<PathsDialog>(convert_dialog_);
-  SDL_ShowOpenFileDialog(
+  ShowOpenFileDialog(
       [](void* userdata, const char* const* files, int) {
         auto* result = static_cast<std::shared_ptr<PathsDialog>*>(userdata);
         if (files) {
@@ -145,8 +156,9 @@ void App::AddConvertPaths(std::vector<std::string> paths) {
   }
   // Songs of a conversion that ended make way for the new ones.
   if (conversion_.Get().state != Conversion::State::kIdle) {
+    std::vector<ConvertSource> left = SongsLeft(conversion_.Get());
     conversion_.Reset();
-    convert_list_.clear();
+    convert_list_ = std::move(left);
   }
   convert_pending_.insert(convert_pending_.end(), paths.begin(), paths.end());
   if (convert_scan_.valid()) return;  // taken when the search under way ends
@@ -214,10 +226,12 @@ void App::PollConvert() {
   }
 }
 
-void App::BrowseCloneHero() {
-  // As BrowseDlc: the dialog answers on a thread of its own, PollCloneHero takes the folder.
-  auto* holder = new std::shared_ptr<DialogResult>(clone_hero_dialog_);
-  SDL_ShowOpenFolderDialog(
+namespace {
+// As BrowseDlc: the dialog answers on a thread of its own, PollCloneHero takes the folder.
+template <typename DialogResult>
+void ShowFolderDialog(const std::shared_ptr<DialogResult>& dialog, SDL_Window* window) {
+  auto* holder = new std::shared_ptr<DialogResult>(dialog);
+  ShowOpenFolderDialog(
       [](void* userdata, const char* const* folders, int) {
         auto* result = static_cast<std::shared_ptr<DialogResult>*>(userdata);
         if (folders && folders[0]) {
@@ -226,7 +240,119 @@ void App::BrowseCloneHero() {
         }
         delete result;
       },
-      holder, window_, nullptr, false);
+      holder, window, nullptr, false);
+}
+}  // namespace
+
+void App::BrowseCloneHero() { ShowFolderDialog(clone_hero_dialog_, window_); }
+
+void App::BrowseRb3con() { ShowFolderDialog(rb3con_dialog_, window_); }
+
+ImGuiID App::FiveLanePill(ImVec2 top_right) {
+  PillSpec spec = SoftPill(PadButton::kA);
+  spec.has_key = false;
+  spec.icon = Icon::kDrum;
+  spec.height = 44.0f;
+  spec.font = 17.0f;
+  spec.pad = 20.0f;
+  const ImVec2 pos(top_right.x - PillWidth(spec, t_.five_lane_button), top_right.y);
+  const bool working = five_lane_search_.valid() || five_lane_change_.valid();
+  if (PillButton("##five_lanes", pos, spec, t_.five_lane_button, !working).pressed) AskFiveLanes();
+  return ImGui::GetItemID();
+}
+
+void App::AskFiveLanes() {
+  AskConfirm(t_.five_lane_button, t_.five_lane_text, t_.cancel, nullptr, Icon::kFolder);
+  confirm_.buttons = 1;
+  std::vector<std::function<void()>> actions;
+  const std::filesystem::path library = CloneHeroFolder(exe_dir_);
+  if (!library.empty()) {
+    confirm_.choices.push_back(t_.five_lane_clone_hero);
+    actions.push_back([this, library] { SearchFiveLanes(library); });
+  }
+  confirm_.choices.push_back(t_.five_lane_choose);
+  actions.push_back([this] {
+    // As BrowseDlc: the dialog answers on a thread of its own, PollFiveLanes takes the folder.
+    auto* holder = new std::shared_ptr<DialogResult>(five_lane_dialog_);
+    ShowOpenFolderDialog(
+        [](void* userdata, const char* const* folders, int) {
+          auto* result = static_cast<std::shared_ptr<DialogResult>*>(userdata);
+          if (folders && folders[0]) {
+            std::lock_guard lock((*result)->mutex);
+            (*result)->path = folders[0];
+          }
+          delete result;
+        },
+        holder, window_, nullptr, false);
+  });
+  if (const int added = FiveLaneTagsAdded(exe_dir_)) {
+    confirm_.choices.push_back(Format(t_.five_lane_undo, added));
+    actions.push_back([this] { ChangeFiveLanes({}); });
+  }
+  confirm_.choose = [actions](size_t i) { actions[i](); };
+}
+
+void App::FiveLaneWorking(const char* text) {
+  five_lane_stop_ = false;
+  five_lane_card_ = true;
+  confirm_ = ConfirmDialog{};
+  AskConfirm(t_.five_lane_button, text, t_.convert_stop, [this] {
+    five_lane_stop_ = true;
+    five_lane_card_ = false;
+  });
+  confirm_.buttons = 1;
+  confirm_.busy = true;
+}
+
+void App::SearchFiveLanes(const std::filesystem::path& folder) {
+  FiveLaneWorking(t_.five_lane_searching);
+  five_lane_search_ = std::async(std::launch::async, [this, folder] { return FindFiveLaneSongs(folder, five_lane_stop_); });
+}
+
+void App::ChangeFiveLanes(std::vector<std::filesystem::path> songs) {
+  FiveLaneWorking(t_.five_lane_changing);
+  five_lane_change_ = std::async(std::launch::async, [this, dir = exe_dir_, songs = std::move(songs)] {
+    return songs.empty() ? UndoFiveLaneTags(dir, five_lane_stop_) : AddFiveLaneTag(dir, songs, five_lane_stop_);
+  });
+}
+
+void App::PollFiveLanes() {
+  if (confirm_.open && !five_lane_card_) return;  // another question: after it
+  const auto ready = [](const auto& task) {
+    return task.valid() && task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+  };
+  if (!five_lane_search_.valid() && !five_lane_change_.valid()) {
+    std::optional<std::string> chosen;
+    {
+      std::lock_guard lock(five_lane_dialog_->mutex);
+      chosen.swap(five_lane_dialog_->path);
+    }
+    if (chosen) SearchFiveLanes(PathOf(*chosen));
+  } else if (ready(five_lane_search_)) {
+    const FiveLaneSearch found = five_lane_search_.get();
+    if (!five_lane_card_) return;  // stopped
+    five_lane_card_ = false;
+    confirm_ = ConfirmDialog{};
+    char text[512];
+    std::snprintf(text, sizeof(text), t_.five_lane_found, found.looked, found.told, found.unsure);
+    std::string all = text;
+    if (found.packed) all += "\n\n" + Format(t_.five_lane_packed, found.packed);
+    if (!found.songs.empty()) all += std::string("\n\n") + t_.five_lane_kept;
+    const int songs = int(found.songs.size());
+    AskConfirm(Format(t_.five_lane_found_title, songs), all, songs ? t_.five_lane_add : t_.close,
+               songs ? std::function<void()>([this, list = found.songs] { ChangeFiveLanes(list); }) : nullptr, Icon::kFolder);
+    if (!songs) confirm_.buttons = 1;
+  } else if (ready(five_lane_change_)) {
+    const FiveLaneResult result = five_lane_change_.get();
+    five_lane_card_ = false;
+    confirm_ = ConfirmDialog{};
+    std::string text = result.failed ? Format(t_.five_lane_failed, result.failed) + "\n\n" : std::string();
+    if (result.changed) text += t_.five_lane_done;
+    AskConfirm(Format(t_.five_lane_done_title, result.changed), text, t_.close, nullptr,
+               result.failed ? Icon::kAlert : Icon::kCheck);
+    confirm_.buttons = 1;
+    if (result.changed) StartCloneHeroScan();
+  }
 }
 
 void App::StartCloneHeroScan() {
@@ -236,16 +362,21 @@ void App::StartCloneHeroScan() {
     return;
   }
   clone_hero_folder_ = CloneHeroFolder(exe_dir_);
+  rb3con_folder_ = Rb3conFolder(exe_dir_);
   clone_hero_left_ = 0;
-  if (clone_hero_folder_.empty()) return;
+  if (clone_hero_folder_.empty() && rb3con_folder_.empty()) return;
   // The songs made are on a drive that is not there: nothing is made or removed until it is.
   if (bool ready = true; InstallFolder(exe_dir_, &ready), !ready) {
     clone_hero_note_ = t_.dlc_library_unavailable;
     return;
   }
   clone_hero_note_ = t_.clone_hero_reading;
-  clone_hero_scan_ = std::async(std::launch::async, [dir = exe_dir_, others = clone_hero_remove_others_] { return ScanCloneHero(dir, others); });
+  clone_hero_scan_ = std::async(std::launch::async, [dir = exe_dir_, others = clone_hero_remove_others_,
+                                                          other_rb3cons = rb3con_remove_others_] {
+    return ScanCloneHero(dir, others, other_rb3cons);
+  });
   clone_hero_remove_others_ = false;
+  rb3con_remove_others_ = false;
 #endif
 }
 
@@ -253,6 +384,13 @@ void App::ChangeCloneHeroFolder(const std::filesystem::path& folder, bool remove
   SaveCloneHeroFolder(exe_dir_, folder);
   Log("clone hero: the folder is now %s; the songs of others %s", Utf8Of(folder).c_str(), remove_others ? "are removed" : "stay");
   clone_hero_remove_others_ = remove_others;
+  StartCloneHeroScan();
+}
+
+void App::ChangeRb3conFolder(const std::filesystem::path& folder, bool remove_others) {
+  SaveRb3conFolder(exe_dir_, folder);
+  Log("rb3con: the folder is now %s; the songs of others %s", Utf8Of(folder).c_str(), remove_others ? "are removed" : "stay");
+  rb3con_remove_others_ = remove_others;
   StartCloneHeroScan();
 }
 
@@ -285,24 +423,49 @@ void App::PollCloneHero() {
       }
     }
   }
+  if (!confirm_.open) {
+    std::optional<std::string> chosen;
+    {
+      std::lock_guard lock(rb3con_dialog_->mutex);
+      chosen.swap(rb3con_dialog_->path);
+    }
+    if (chosen) {
+      const std::filesystem::path folder = PathOf(*chosen);
+      const int others = folder == Rb3conFolder(exe_dir_) ? 0 : CloneHeroSongsOutside(exe_dir_, folder, true);
+      if (others > 0) {
+        char text[512];
+        std::snprintf(text, sizeof(text), t_.rb3con_keep_text, others);
+        AskConfirm(t_.rb3con_keep_title, text, t_.clone_hero_keep, [this, folder] { ChangeRb3conFolder(folder, false); },
+                   Icon::kFolder);
+        confirm_.other = t_.clone_hero_remove;
+        confirm_.other_accept = [this, folder] { ChangeRb3conFolder(folder, true); };
+      } else {
+        ChangeRb3conFolder(folder, false);
+      }
+    }
+  }
   if (clone_hero_scan_.valid() && clone_hero_scan_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
     CloneHeroScan scan = clone_hero_scan_.get();
     clone_hero_known_ = scan.known + scan.kept;
     char text[256];
     std::snprintf(text, sizeof(text), t_.clone_hero_ready, clone_hero_known_);
-    clone_hero_note_ = scan.available ? text : t_.clone_hero_missing;
+    clone_hero_note_ = !scan.available ? t_.clone_hero_missing : !scan.rb3con_available ? t_.rb3con_missing : text;
     if (scan.removed) {
       ListDlc();
       ReadDlcLibrary();
     }
     if (!scan.to_make.empty()) {
       const std::filesystem::path forgetool = OnyxProgram(exe_dir_);
-      if (forgetool.empty()) {
+      if (play_songs_ == PlaySongs::kNow) {
+        library_paused_ = true;  // the game is about to start: made after it
+        clone_hero_left_ = int(scan.to_make.size());
+      } else if (forgetool.empty()) {
         clone_hero_note_ = t_.convert_no_onyx;
       } else {
         // Their source, for ForgeTool's game_origin and the game's song list.
         SaveSourceName(exe_dir_, "clone_hero", "Clone Hero");
-        clone_hero_conversion_.SetOrigin("clone_hero");
+        // (Each Clone Hero song has its own set by the reading; a Rock Band 3 package keeps its songs'.)
+        clone_hero_conversion_.SetOrigin({});
         if (clone_hero_conversion_.Start(forgetool, CloneHeroData(exe_dir_) / "work", InstallFolder(exe_dir_),
                                          std::move(scan.to_make))) {
           clone_hero_seen_ = Conversion::State::kRunning;
@@ -341,6 +504,7 @@ void App::PollCloneHero() {
       if (clone_hero_left_ > 0) {
         std::snprintf(text, sizeof(text), t_.clone_hero_stopped, clone_hero_left_);
         clone_hero_note_ += text;
+        if (!progress.full_drive.empty()) clone_hero_note_ += " " + Format(t_.convert_drive_full, progress.full_drive);
         // A folder or a source changed meanwhile waits for Continue too, which reads the library again.
         clone_hero_folder_ = CloneHeroFolder(exe_dir_);
         clone_hero_rescan_ = false;
@@ -360,6 +524,7 @@ void App::PollCloneHero() {
 }
 
 void App::StartConversion() {
+  if (std::vector<ConvertSource> left = SongsLeft(conversion_.Get()); !left.empty()) convert_list_ = std::move(left);
   if (convert_list_.empty() || conversion_.Get().state == Conversion::State::kRunning) return;
   const std::filesystem::path onyx = OnyxProgram(exe_dir_);
   const std::filesystem::path output = ConvertOutput(exe_dir_, dlc_library_);
@@ -411,6 +576,7 @@ void App::ConvertPage(const ImRect& rect) {
   const Conversion::Progress progress = conversion_.Get();
   const bool running = progress.state == Conversion::State::kRunning;
   const bool ended = progress.state == Conversion::State::kDone || progress.state == Conversion::State::kCancelled;
+  const int left_songs = ended ? int(SongsLeft(progress).size()) : 0;
   const bool scanning = convert_scan_.valid();
   const std::filesystem::path onyx = OnyxProgram(exe_dir_);
   const std::filesystem::path output = ConvertOutput(exe_dir_, dlc_library_);
@@ -476,7 +642,7 @@ void App::ConvertPage(const ImRect& rect) {
 #endif
 
     // The buttons: Convert (the main one, once there are songs), then the two ways to add some; Stop while it runs.
-    const int waiting = int(convert_list_.size());
+    const int waiting = left_songs ? left_songs : int(convert_list_.size());
     ButtonSpec main_spec{ButtonKind::kPrimary, Type{Font::kSemiBold, 15}, 44, 18, 10, Icon::kArrowRight, 16, 2.2f};
     main_spec.icon_after = true;
     if (running) {
@@ -489,7 +655,7 @@ void App::ConvertPage(const ImRect& rect) {
       ids.push_back({first, first});
       y += Px(44.0f) + Px(12.0f);
     } else {
-      const bool can = ok && waiting > 0 && !scanning && !ended;
+      const bool can = ok && waiting > 0 && !scanning && (!ended || left_songs > 0);
       const std::string label = waiting == 1 ? std::string(t_.convert_start_one) : Format(t_.convert_start, waiting);
       if (Button("##convert_start", ImVec2(x, y), main_spec, label, can)) StartConversion();
       if (can) {
@@ -527,6 +693,10 @@ void App::ConvertPage(const ImRect& rect) {
       }
       notice = Format(t_.convert_summary, made, int(progress.songs.size()));
       notice_color = failed ? col::kGlyphY : col::kSuccess;
+      if (!progress.full_drive.empty()) {
+        notice += " " + Format(t_.convert_drive_full, progress.full_drive);
+        notice_color = col::kError;
+      }
     }
     if (!notice.empty()) {
       y += DrawParagraph(kSmall, ImVec2(x, y), width, 1.45f, notice_color, notice) + Px(12.0f);
@@ -718,7 +888,8 @@ void App::CloneHeroBoard(const ImRect& window) {
   const Conversion::Progress making = clone_hero_conversion_.Get();
   const bool running = making.state == Conversion::State::kRunning;
   const bool reading = clone_hero_scan_.valid();
-  std::string state = has ? clone_hero_note_ : std::string(t_.gx_dlc_no_folder);
+  const bool has_rb3con = !rb3con_folder_.empty();
+  std::string state = has || has_rb3con ? clone_hero_note_ : std::string(t_.gx_dlc_no_folder);
   if (reading) state = t_.clone_hero_reading;
   if (running) {
     size_t at = 0;
@@ -741,11 +912,13 @@ void App::CloneHeroBoard(const ImRect& window) {
 
   // --- The title and its line ---
   DrawLabel(kBoardTitle, ImVec2(left, top), col::kText, t_.clone_hero_title, Px(44.0f * 1.1f));
+  const ImGuiID five_lane_id = FiveLanePill(ImVec2(right, top));
   float y = top + Px(44.0f * 1.1f + 8.0f);
   y += DrawParagraph(kBoardIntro, ImVec2(left, y), right - left, 1.4f, ink::kWarmQuiet, t_.clone_hero_intro);
 
   // --- The library's card ---
   std::vector<std::array<ImGuiID, 2>> nav;
+  nav.push_back({five_lane_id, five_lane_id});
   const ImRect card(ImVec2(left, y + Px(22.0f)), ImVec2(right, y + Px(22.0f + 114.0f)));
   {
     FillRect(card, Hex(0xFFFFFF, 9), 18.0f);
@@ -803,8 +976,35 @@ void App::CloneHeroBoard(const ImRect& window) {
     LabelMid(kBoardSub, tx + Px(16.0f), sub_cy, ink::kWarmQuiet, Ellipsize(kBoardSub, state, tw - Px(16.0f)));
   }
 
+  // --- The Rock Band 3 packages' folder: a row under the card ---
+  const ImRect row(ImVec2(left, card.Max.y + Px(10.0f)), ImVec2(right, card.Max.y + Px(10.0f + 78.0f)));
+  {
+    FillRect(row, Hex(0xFFFFFF, 9), 18.0f);
+    StrokeRect(row, Hex(0xFFFFFF, 22), 18.0f);
+    const float cy = row.GetCenter().y;
+    PillSpec spec = SoftPill(PadButton::kA);
+    spec.has_key = false;
+    spec.icon = Icon::kFolder;
+    spec.height = 48.0f;
+    spec.font = 18.0f;
+    spec.pad = 22.0f;
+    const char* label = has_rb3con ? t_.dlc_change_folder : t_.dlc_choose_folder;
+    const ImVec2 pos(row.Max.x - Px(22.0f) - PillWidth(spec, label), cy - Px(24.0f));
+    const ItemState pill = PillButton("##rb3con_choose", pos, spec, label);
+    const ImGuiID pill_id = ImGui::GetItemID();
+    if (pill.pressed) BrowseRb3con();
+    choose("r", pill.hovered, pill_id);
+    nav.push_back({pill_id, pill_id});
+    const float tx = row.Min.x + Px(96.0f);
+    DrawIcon(Icon::kFolder, ImVec2(row.Min.x + Px(37.0f), cy - Px(13.0f)), 26.0f, col::kAccent, 1.9f);
+    LabelMid(kBoardCaps, tx, cy - Px(14.0f), ink::kWarmNote, Upper(t_.rb3con_folder));
+    LabelMid(kBoardPath, tx, cy + Px(12.0f), has_rb3con ? col::kText : ink::kWarmQuiet,
+             FitPath(kBoardPath, has_rb3con ? Utf8Of(rb3con_folder_) : std::string(t_.gx_dlc_no_folder),
+                     pos.x - Px(24.0f) - tx));
+  }
+
   // --- The top folders' sources ---
-  y = card.Max.y + Px(30.0f);
+  y = row.Max.y + Px(30.0f);
   {
     const float cy = y + LineHeight(kBoardCaps) * 0.5f;
     LabelMid(kBoardCaps, left + Px(6.0f), cy, ink::kWarmNote, Upper(t_.clone_hero_sources));
@@ -868,6 +1068,10 @@ void App::CloneHeroBoard(const ImRect& window) {
     const std::string& source = clone_hero_sources_[folder];
     py = PanelHeading(inner, py, t_.clone_hero_sources, folder, t_.clone_hero_sources_intro);
     py += PanelFact(inner, py, t_.dlc_change_sources_hint, source.empty() ? std::string("Clone Hero") : source);
+  } else if (chosen == "r") {
+    py = PanelHeading(inner, py, t_.rb3con_title, has_rb3con ? std::string(t_.rb3con_folder) : std::string(t_.gx_dlc_no_folder),
+                      t_.rb3con_none);
+    if (has_rb3con) PanelFact(inner, py, t_.gx_dlc_file, Utf8Of(rb3con_folder_), true);
   } else {
     py = PanelHeading(inner, py, t_.clone_hero_title, has ? std::string(t_.clone_hero_folder) : std::string(t_.gx_dlc_no_folder),
                            t_.clone_hero_none);
@@ -891,6 +1095,7 @@ void App::ConvertBoard(const ImRect& window) {
   const Conversion::Progress progress = conversion_.Get();
   const bool running = progress.state == Conversion::State::kRunning;
   const bool ended = progress.state == Conversion::State::kDone || progress.state == Conversion::State::kCancelled;
+  const int left_songs = ended ? int(SongsLeft(progress).size()) : 0;
   const bool scanning = convert_scan_.valid();
   const std::filesystem::path onyx = OnyxProgram(exe_dir_);
   const bool popup = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || confirm_.open || info_.open ||
@@ -905,11 +1110,13 @@ void App::ConvertBoard(const ImRect& window) {
 
   // --- The title and its line ---
   DrawLabel(kBoardTitle, ImVec2(left, top), col::kText, t_.dlc_card_convert, Px(44.0f * 1.1f));
+  const ImGuiID five_lane_id = FiveLanePill(ImVec2(right, top));
   float y = top + Px(44.0f * 1.1f + 8.0f);
   y += DrawParagraph(kBoardIntro, ImVec2(left, y), right - left, 1.4f, ink::kWarmQuiet, t_.convert_card_line);
 
   // --- The card: the source, Add folder… and Add files… ---
   std::vector<std::array<ImGuiID, 2>> nav;
+  nav.push_back({five_lane_id, five_lane_id});
   const ImRect card(ImVec2(left, y + Px(22.0f)), ImVec2(right, y + Px(22.0f + 114.0f)));
   {
     FillRect(card, Hex(0xFFFFFF, 9), 18.0f);
@@ -1050,8 +1257,8 @@ void App::ConvertBoard(const ImRect& window) {
       if (PillButton("##convert_stop", ImVec2(x, cy - Px(26.0f)), stop, t_.convert_stop).pressed) conversion_.Cancel();
       nav.push_back({ImGui::GetItemID(), ImGui::GetItemID()});
       x += PillWidth(stop, t_.convert_stop) + Px(20.0f);
-    } else if (!convert_list_.empty() && !ended) {
-      const int waiting = int(convert_list_.size());
+    } else if (left_songs > 0 || (!convert_list_.empty() && !ended)) {
+      const int waiting = left_songs ? left_songs : int(convert_list_.size());
       const std::string label = waiting == 1 ? std::string(t_.convert_start_one) : Format(t_.convert_start, waiting);
       const bool can = !onyx.empty() && !scanning;
       PillSpec go = MainPill(PadButton::kA, 52.0f, 18.0f);
@@ -1060,7 +1267,8 @@ void App::ConvertBoard(const ImRect& window) {
       if (PillButton("##convert_start", ImVec2(x, cy - Px(26.0f)), go, label, can).pressed) StartConversion();
       if (can) nav.push_back({ImGui::GetItemID(), ImGui::GetItemID()});
       x += PillWidth(go, label) + Px(20.0f);
-    } else if (ended) {
+    }
+    if (ended) {
       PillSpec clear = SoftPill(PadButton::kA);
       clear.has_key = false;
       clear.icon = Icon::kReset;
@@ -1088,6 +1296,10 @@ void App::ConvertBoard(const ImRect& window) {
       }
       notice = Format(t_.convert_summary, made, int(progress.songs.size()));
       notice_color = failed ? ink::kYellow : ink::kGreen;
+      if (!progress.full_drive.empty()) {
+        notice += " " + Format(t_.convert_drive_full, progress.full_drive);
+        notice_color = ink::kRed;
+      }
     }
     if (!notice.empty()) LabelMid(kBoardSub, x, cy, notice_color, Ellipsize(kBoardSub, notice, right - x));
   }

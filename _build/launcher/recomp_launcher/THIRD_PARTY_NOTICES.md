@@ -39,6 +39,11 @@ Files in this repository from other projects:
 - **ONNX Runtime 1.24.4 C API and float16 headers** (`thirdparty/onnxruntime/`), Copyright (c) Microsoft Corporation,
   MIT. The launcher uses them to run the optional drum AI. [License](thirdparty/onnxruntime/LICENSE)
   · [Microsoft's NuGet package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4).
+- **cpp-httplib** 0.45.0 (`sdk/thirdparty/cpp-httplib/`): https://github.com/yhirose/cpp-httplib, Copyright (c) 2017
+  yhirose, MIT license (`sdk/thirdparty/cpp-httplib/LICENSE`). It serves the remote control's web page (`web/`). A game
+  that ships the launcher includes its notice.
+- **JSON for Modern C++** 3.11.3 (nlohmann/json): https://github.com/nlohmann/json, Copyright (c) 2013-2021 Niels Lohmann, MIT
+  license. The web page's data.
 
 The launcher is also built with SDL 3 (zlib), Dear ImGui (MIT), toml++ (MIT) and stb (MIT or public domain), taken
 from the ReXGlue SDK's tree; their notices are the SDK's.

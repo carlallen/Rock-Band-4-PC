@@ -6,10 +6,12 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 #include <string>
@@ -17,6 +19,7 @@
 #include <vector>
 
 #include "clone_hero_library.h"
+#include "convert.h"
 #include "dlc.h"
 #include "launcher_log.h"
 
@@ -335,6 +338,494 @@ size_t FixFiveLaneDrums(const fs::path& song, const fs::path& project_midi) {
   std::ofstream file(project_midi, std::ios::binary | std::ios::trunc);
   file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
   return file.flush() ? fixed : 0;
+}
+
+namespace {
+
+// The value of a key of a song.ini; nothing where it is not there.
+std::optional<std::string> IniValue(const std::string& ini, const std::string& key) {
+  for (size_t at = 0; at < ini.size();) {
+    const size_t end = std::min(ini.find('\n', at), ini.size());
+    const std::string line = ini.substr(at, end - at);
+    at = end + 1;
+    const size_t equals = line.find('=');
+    if (equals == std::string::npos) continue;
+    const auto trimmed = [](std::string text) {
+      const char* space = " \t\r\"";
+      const size_t from = text.find_first_not_of(space);
+      return from == std::string::npos ? std::string() : text.substr(from, text.find_last_not_of(space) - from + 1);
+    };
+    if (Lower(trimmed(line.substr(0, equals))) == key) return Lower(trimmed(line.substr(equals + 1)));
+  }
+  return std::nullopt;
+}
+
+// The notes of all difficulties: in the lanes after the snare, in the fifth alone, and the marks of Rock Band's cymbals
+// (a MIDI file's of the toms, a .chart's of the cymbals).
+struct LaneCount {
+  size_t pads = 0, fifth = 0, marks = 0;
+};
+LaneCount CountLanes(const Chart& chart) {
+  LaneCount count;
+  const auto lane = [&count](int n) {
+    count.pads += n >= 2 && n <= 5;
+    count.fifth += n == 5;
+  };
+  const Bytes& file = chart.second;
+  if (chart.first == "notes.mid") {
+    EachDrumNote(file, [&](size_t at, bool start) {
+      if (!start) return;
+      const int note = file[at];
+      if (note >= 60 && note < 108) lane(note % 12);
+      count.marks += note >= 110 && note <= 112;
+    });
+    return count;
+  }
+  const std::string text(file.begin(), file.end());
+  for (const char* name : {"[EasyDrums]", "[MediumDrums]", "[HardDrums]", "[ExpertDrums]"}) {
+    const size_t section = text.find(name);
+    if (section == std::string::npos) continue;
+    const size_t end = std::min(text.find('}', section), text.size());
+    for (size_t at = section; (at = text.find('=', at)) != std::string::npos && at < end;) {
+      at = text.find_first_not_of(" \t", at + 1);
+      if (at == std::string::npos || at >= end) break;
+      if (text[at] != 'N') continue;
+      const int note = std::atoi(text.c_str() + at + 1);
+      lane(note);
+      count.marks += note >= 66 && note <= 68;
+    }
+  }
+  return count;
+}
+
+// The games with a five-lane kit, by the icon of their songs: Guitar Hero World Tour and those after it.
+bool FiveLaneGame(const std::string& icon) {
+  static const std::set<std::string> kGames = {"ghwt", "ghwtdlc", "ghm", "ghmdlc", "ghsh", "ghvh", "gh5", "gh5dlc",
+                                               "ghwor", "ghwordlc", "bh", "bh2"};
+  return kGames.count(icon) != 0;
+}
+
+struct Drums {
+  DrumLanes lanes = DrumLanes::kNone;
+  LaneCount count;
+};
+Drums DrumsOf(const fs::path& song) {
+  Drums drums;
+  std::error_code ec;
+  std::string ini;
+  const bool folder = fs::is_directory(song, ec);
+  std::vector<Chart> charts = folder ? ChartsOf(song) : SngCharts(song, &ini);
+  if (folder) {
+    std::ifstream file(song / "song.ini", std::ios::binary);
+    ini.assign(std::istreambuf_iterator<char>(file), {});
+  }
+  if (charts.empty() || ini.empty()) return drums;
+  std::sort(charts.begin(), charts.end(), [](const Chart& a, const Chart& b) { return a.first > b.first; });
+  drums.count = CountLanes(charts.front());
+  const auto [pads, fifth, marks] = drums.count;
+  if (IniValue(ini, "five_lane_drums")) {
+    drums.lanes = DrumLanes::kTold;
+    return drums;
+  }
+  if (!pads) return drums;
+  const std::string pro = IniValue(ini, "pro_drums").value_or("");
+  const bool rock_band = marks || pro == "true" || pro == "1";
+  const bool game = FiveLaneGame(IniValue(ini, "icon").value_or(""));
+  const bool stray = fifth < 8 || fifth * 200 < pads;
+  if (rock_band) {
+    drums.lanes = fifth || game ? DrumLanes::kUnsure : DrumLanes::kNone;
+  } else if (game || (fifth && !stray)) {
+    drums.lanes = DrumLanes::kFive;
+  } else if (fifth) {
+    drums.lanes = DrumLanes::kUnsure;
+  }
+  return drums;
+}
+
+Bytes ReadAll(const fs::path& path) {
+  std::ifstream file(path, std::ios::binary);
+  return Bytes(std::istreambuf_iterator<char>(file), {});
+}
+// All of it or nothing: written beside it first.
+bool WriteAll(const fs::path& path, const Bytes& data) {
+  fs::path part = path;
+  part += ".part";
+  std::error_code ec, ignored;
+  {
+    std::ofstream file(part, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+    if (!file.flush()) ec = std::make_error_code(std::errc::io_error);
+  }
+  if (!ec) fs::rename(part, path, ec);
+  if (ec) fs::remove(part, ignored);
+  return !ec;
+}
+
+constexpr const char* kFiveLaneTag = "five_lane_drums = True";
+
+// A song.ini with the tag, on a line of its own under its [song]; empty where it has none (or is no plain text).
+Bytes WithFiveLaneTag(const Bytes& ini) {
+  const std::string text(ini.begin(), ini.end());
+  for (size_t at = 0; at < text.size();) {
+    const size_t end = text.find('\n', at);
+    std::string line = text.substr(at, end == std::string::npos ? end : end - at);
+    if (at == 0 && line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);
+    const bool returns = !line.empty() && line.back() == '\r';
+    while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
+    while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) line.erase(0, 1);
+    if (end == std::string::npos) return {};
+    if (Lower(line) == "[song]") {
+      const std::string added = std::string(kFiveLaneTag) + (returns ? "\r\n" : "\n");
+      Bytes out = ini;
+      out.insert(out.begin() + ptrdiff_t(end + 1), added.begin(), added.end());
+      return out;
+    }
+    at = end + 1;
+  }
+  return {};
+}
+
+fs::path FiveLaneFolder(const fs::path& exe_dir) { return CloneHeroData(exe_dir) / "five_lane"; }
+fs::path FiveLaneList(const fs::path& exe_dir) { return FiveLaneFolder(exe_dir) / "changed.txt"; }  // a song's folder a line
+std::vector<std::string> FiveLaneChanged(const fs::path& exe_dir) {
+  std::vector<std::string> songs;
+  std::ifstream in(FiveLaneList(exe_dir), std::ios::binary);
+  for (std::string line; std::getline(in, line);) {
+    if (!line.empty() && std::find(songs.begin(), songs.end(), line) == songs.end()) songs.push_back(line);
+  }
+  return songs;
+}
+fs::path FiveLaneKept(const fs::path& exe_dir, const std::string& song) {
+  return FiveLaneFolder(exe_dir) / (CloneHeroKey(PathOfUtf8(song)) + ".ini");
+}
+
+}  // namespace
+
+DrumLanes DrumLanesOf(const fs::path& song) { return DrumsOf(song).lanes; }
+
+size_t MakeFiveLaneProject(const fs::path& song, const fs::path& project) {
+  const Drums drums = DrumsOf(song);
+  if (drums.lanes != DrumLanes::kFive || drums.count.fifth) return 0;  // with the fifth lane Onyx sees it by itself
+  const Bytes yaml = ReadAll(project / "song.yml");
+  std::string text(yaml.begin(), yaml.end());
+  static const std::regex kMode(R"((\n[ \t]+mode:[ \t]*)4([ \t]*\r?\n))");
+  if (std::distance(std::sregex_iterator(text.begin(), text.end(), kMode), std::sregex_iterator()) != 1) return 0;
+  text = std::regex_replace(text, kMode, "$015$2");
+  Bytes midi = ReadAll(project / "notes.mid");
+  size_t changed = 0;
+  std::vector<size_t> places;
+  EachDrumNote(midi, [&](size_t at, bool start) {
+    if (midi[at] < 60 || midi[at] >= 108 || midi[at] % 12 != 4) return;
+    places.push_back(at);
+    changed += start;
+  });
+  for (const size_t at : places) ++midi[at];  // the green lane to the orange
+  if (!WriteAll(project / "notes.mid", midi) || !WriteAll(project / "song.yml", Bytes(text.begin(), text.end()))) return 0;
+  return std::max<size_t>(changed, 1);
+}
+
+bool MakeCrashesGreen(const fs::path& project) {
+  const Bytes yaml = ReadAll(project / "song.yml");
+  const std::string text(yaml.begin(), yaml.end());
+  static const std::regex kFallback(R"((\n[ \t]+fallback:[ \t]*)["']?blue["']?([ \t]*\r?\n))");
+  const std::string green = std::regex_replace(text, kFallback, "$01green$2");
+  return green != text && WriteAll(project / "song.yml", Bytes(green.begin(), green.end()));
+}
+
+namespace {
+
+// A MIDI track's events in their order, each with its own status byte.
+struct MidiEvent {
+  uint64_t tick;
+  Bytes data;
+};
+struct MidiTrack {
+  size_t at = 0, size = 0;  // in the file, its head included
+  std::string name;
+  std::vector<MidiEvent> events;
+  bool whole = false;  // read to its end
+};
+std::vector<MidiTrack> MidiTracks(const Bytes& file) {
+  std::vector<MidiTrack> tracks;
+  Reader r{file.data(), file.size()};
+  if (r.Big(4) != 0x4D546864) return tracks;
+  r.Take(r.Big(4));
+  while (!r.bad && r.size - r.at >= 8) {
+    MidiTrack track;
+    track.at = r.at;
+    const uint32_t kind = r.Big(4);
+    const uint32_t length = r.Big(4);
+    Reader t{r.Take(length), length};
+    if (r.bad) break;
+    if (kind != 0x4D54726B) continue;
+    track.size = r.at - track.at;
+    uint8_t running = 0;
+    uint64_t tick = 0;
+    while (!t.bad && t.at < t.size) {
+      tick += t.VarLen();
+      uint8_t status = t.Byte();
+      if (status < 0x80) {
+        if (!running) break;
+        --t.at;
+        status = running;
+      }
+      const size_t from = t.at;
+      uint8_t type = 0;
+      if (status == 0xFF) type = t.Byte();
+      if (status == 0xFF || status == 0xF0 || status == 0xF7) {
+        const uint32_t bytes = t.VarLen();
+        const uint8_t* text = t.Take(bytes);
+        if (status == 0xFF && type == 0x03 && track.name.empty() && text) {
+          track.name.assign(reinterpret_cast<const char*>(text), bytes);
+        }
+      } else {
+        running = status;
+        t.Take(status >> 4 == 0xC || status >> 4 == 0xD ? 1 : 2);
+      }
+      if (t.bad) break;
+      Bytes data{status};
+      data.insert(data.end(), t.data + from, t.data + t.at);
+      track.events.push_back({tick, std::move(data)});
+      if (status == 0xFF && type == 0x2F) {
+        track.whole = true;
+        break;
+      }
+    }
+    tracks.push_back(std::move(track));
+  }
+  return tracks;
+}
+
+Bytes MidiTrackBytes(const std::vector<MidiEvent>& events) {
+  Bytes body;
+  uint64_t before = 0;
+  for (const MidiEvent& event : events) {
+    const uint32_t delta = uint32_t(event.tick - before);
+    before = event.tick;
+    for (int shift = 21; shift > 0; shift -= 7) {
+      if (delta >> shift) body.push_back(uint8_t(0x80 | (delta >> shift & 0x7F)));
+    }
+    body.push_back(uint8_t(delta & 0x7F));
+    body.insert(body.end(), event.data.begin(), event.data.end());
+  }
+  Bytes out = {'M', 'T', 'r', 'k'};
+  for (int shift = 24; shift >= 0; shift -= 8) out.push_back(uint8_t(body.size() >> shift));
+  out.insert(out.end(), body.begin(), body.end());
+  return out;
+}
+
+struct Ticks {
+  uint64_t from, to;
+};
+
+// Where a track's fills go: each ends on a measure's first beat, where the drums play, a crash there first.
+std::vector<Ticks> FillsFor(const MidiTrack& track, const std::vector<MidiEvent>& tempos, const std::vector<MidiEvent>& meters,
+                            uint32_t beat) {
+  std::map<uint64_t, uint32_t> hits;  // Expert's, a bit a lane
+  std::vector<Ticks> overdrive, taken;
+  std::map<int, uint64_t> open;
+  for (const MidiEvent& event : track.events) {
+    const int kind = event.data[0] >> 4;
+    if (kind != 8 && kind != 9) continue;
+    const int note = event.data[1];
+    const bool on = kind == 9 && event.data[2];
+    if (note >= 120 && note <= 124) return {};  // it has its own
+    if (on && note >= 96 && note <= 101) hits[event.tick] |= 1u << (note - 96);
+    if (note != 116 && note != 103 && note != 126 && note != 127) continue;  // Overdrive, a solo, rolls
+    if (on) {
+      open.emplace(note, event.tick);
+    } else if (const auto it = open.find(note); it != open.end()) {
+      (note == 116 ? overdrive : taken).push_back({it->second, event.tick});
+      open.erase(it);
+    }
+  }
+  if (hits.empty() || overdrive.empty()) return {};
+  const uint64_t last = hits.rbegin()->first;
+  const uint64_t near = beat / 8;
+  const auto lanes_at = [&](uint64_t tick) {
+    uint32_t lanes = 0;
+    for (auto it = hits.lower_bound(tick - std::min(tick, near)); it != hits.end() && it->first <= tick + near; ++it) lanes |= it->second;
+    return lanes;
+  };
+  const auto seconds = [&](uint64_t from, uint64_t to) {
+    double micros = 0, tempo = 500000;
+    uint64_t at = from;
+    for (const MidiEvent& event : tempos) {
+      if (event.tick >= to) break;
+      if (event.tick > at) {
+        micros += double(event.tick - at) * tempo;
+        at = event.tick;
+      }
+      tempo = double(event.data[3] << 16 | event.data[4] << 8 | event.data[5]);
+    }
+    return (micros + double(to - at) * tempo) / beat / 1e6;
+  };
+  // The measures' first beats.
+  std::vector<uint64_t> measures;
+  uint64_t length = uint64_t(beat) * 4;
+  size_t meter = 0;
+  for (uint64_t tick = 0; tick <= last; tick += length) {
+    for (; meter < meters.size() && meters[meter].tick <= tick; ++meter) {
+      const auto& data = meters[meter].data;
+      length = std::max<uint64_t>((uint64_t(beat) * 4 * data[3]) >> std::min<int>(data[4], 6), beat);
+    }
+    measures.push_back(tick);
+  }
+  std::vector<Ticks> fills;
+  const auto fill_to = [&](size_t i, Ticks& fill) {
+    fill = {measures[i - 1], measures[i]};
+    if (seconds(fill.from, fill.to) > 3.0) fill.from += (fill.to - fill.from) / 2;
+    const auto over = [&](const Ticks& part) { return part.from <= fill.to && part.to > fill.from; };
+    const auto inside = hits.lower_bound(fill.from);
+    return lanes_at(fill.to) && inside != hits.end() && inside->first + near < fill.to && fill.from >= overdrive.front().to &&
+           std::none_of(overdrive.begin(), overdrive.end(), over) && std::none_of(taken.begin(), taken.end(), over) &&
+           (fills.empty() || seconds(fills.back().to, fill.from) >= 3.0);  // Onyx takes those out that are under 2.5
+  };
+  constexpr size_t kEvery = 4;
+  size_t next = 1;
+  while (next + 1 < measures.size()) {
+    // The best of the next measures: one with a crash, else the first that can.
+    size_t best = 0;
+    Ticks chosen{};
+    for (size_t i = next; i < std::min(next + kEvery, measures.size() - 1); ++i) {
+      Ticks fill;
+      if (!fill_to(i, fill)) continue;
+      const bool crash = (lanes_at(fill.to) & (1u << 4 | 1u << 5)) != 0;
+      if (best && !crash) continue;
+      best = i;
+      chosen = fill;
+      if (crash) break;
+    }
+    if (best) fills.push_back(chosen);
+    next = best ? best + kEvery : next + kEvery;
+  }
+  return fills;
+}
+
+}  // namespace
+
+size_t AddDrumFills(const fs::path& project_midi) {
+  const Bytes file = ReadAll(project_midi);
+  if (file.size() < 14) return 0;
+  const uint32_t beat = uint32_t(file[12]) << 8 | file[13];
+  if (!beat || beat & 0x8000) return 0;
+  std::vector<MidiTrack> tracks = MidiTracks(file);
+  std::vector<MidiEvent> tempos, meters;
+  if (tracks.empty()) return 0;
+  for (const MidiEvent& event : tracks.front().events) {
+    if (event.data[0] != 0xFF) continue;
+    if (event.data[1] == 0x51 && event.data.size() == 6) tempos.push_back(event);
+    if (event.data[1] == 0x58 && event.data.size() >= 5) meters.push_back(event);
+  }
+  Bytes out;
+  size_t copied = 0, added = 0;
+  for (MidiTrack& track : tracks) {
+    if (!track.whole || (track.name != "PART DRUMS" && track.name != "PART DRUMS_2X")) continue;
+    const std::vector<Ticks> fills = FillsFor(track, tempos, meters, beat);
+    if (fills.empty()) continue;
+    std::vector<MidiEvent> notes;
+    for (const Ticks& fill : fills) {
+      for (uint8_t note = 120; note <= 124; ++note) notes.push_back({fill.from, {0x90, note, 100}});
+      for (uint8_t note = 120; note <= 124; ++note) notes.push_back({fill.to, {0x80, note, 0}});
+    }
+    const MidiEvent end = track.events.back();
+    track.events.pop_back();
+    std::vector<MidiEvent> all;
+    std::merge(track.events.begin(), track.events.end(), notes.begin(), notes.end(), std::back_inserter(all),
+               [](const MidiEvent& a, const MidiEvent& b) { return a.tick < b.tick; });
+    all.push_back(end);
+    const Bytes made = MidiTrackBytes(all);
+    out.insert(out.end(), file.begin() + ptrdiff_t(copied), file.begin() + ptrdiff_t(track.at));
+    out.insert(out.end(), made.begin(), made.end());
+    copied = track.at + track.size;
+    added = std::max(added, fills.size());
+  }
+  if (!added) return 0;
+  out.insert(out.end(), file.begin() + ptrdiff_t(copied), file.end());
+  return WriteAll(project_midi, out) ? added : 0;
+}
+
+FiveLaneSearch FindFiveLaneSongs(const fs::path& folder, const std::atomic<bool>& stop) {
+  FiveLaneSearch search;
+  for (const ConvertSource& source : FindConvertSources(folder)) {
+    if (stop) break;
+    if (source.con) continue;
+    ++search.looked;
+    const DrumLanes lanes = DrumLanesOf(source.path);
+    search.told += lanes == DrumLanes::kTold;
+    if (lanes == DrumLanes::kUnsure) {
+      ++search.unsure;
+      Log("five lanes: not sure of %s", Utf8(source.path).c_str());
+    }
+    if (lanes != DrumLanes::kFive) continue;
+    if (source.sng) {
+      ++search.packed;
+    } else {
+      search.songs.push_back(source.path);
+    }
+  }
+  Log("five lanes: %s: %d songs, %d need the line, %d have it, not sure of %d, %d in .sng files%s", Utf8(folder).c_str(),
+      search.looked, int(search.songs.size()), search.told, search.unsure, search.packed, stop ? " (stopped)" : "");
+  return search;
+}
+
+FiveLaneResult AddFiveLaneTag(const fs::path& exe_dir, const std::vector<fs::path>& songs, const std::atomic<bool>& stop) {
+  FiveLaneResult result;
+  std::error_code ec;
+  fs::create_directories(FiveLaneFolder(exe_dir), ec);
+  std::ofstream list(FiveLaneList(exe_dir), std::ios::binary | std::ios::app);
+  for (const fs::path& song : songs) {
+    if (stop) break;
+    const std::string name = Utf8(song);
+    const Bytes ini = ReadAll(song / "song.ini");
+    const Bytes tagged = WithFiveLaneTag(ini);
+    // The copy and the list first: what is changed can always be undone.
+    if (tagged.empty() || !WriteAll(FiveLaneKept(exe_dir, name), ini) || !(list << name << '\n' << std::flush) ||
+        !WriteAll(song / "song.ini", tagged)) {
+      ++result.failed;
+      Log("five lanes: %s could not be changed", Utf8(song / "song.ini").c_str());
+      continue;
+    }
+    ++result.changed;
+  }
+  Log("five lanes: %d songs changed, %d could not be", result.changed, result.failed);
+  return result;
+}
+
+int FiveLaneTagsAdded(const fs::path& exe_dir) { return int(FiveLaneChanged(exe_dir).size()); }
+
+FiveLaneResult UndoFiveLaneTags(const fs::path& exe_dir, const std::atomic<bool>& stop) {
+  FiveLaneResult result;
+  std::vector<std::string> left;
+  for (const std::string& song : FiveLaneChanged(exe_dir)) {
+    const fs::path path = PathOfUtf8(song) / "song.ini";
+    const Bytes kept = ReadAll(FiveLaneKept(exe_dir, song));
+    const Bytes now = ReadAll(path);
+    if (stop) {
+      left.push_back(song);
+      continue;
+    }
+    Bytes before = kept;
+    if (now != WithFiveLaneTag(kept)) {  // changed since: only the line goes
+      std::string text(now.begin(), now.end());
+      const size_t at = text.find(kFiveLaneTag);
+      if (at != std::string::npos) text.erase(at, std::min(text.find('\n', at), text.size() - 1) + 1 - at);
+      before.assign(text.begin(), text.end());
+    }
+    if (now.empty() || before.empty() || (before != now && !WriteAll(path, before))) {
+      ++result.failed;
+      left.push_back(song);
+      Log("five lanes: %s could not be put back", Utf8(path).c_str());
+      continue;
+    }
+    std::error_code ec;
+    fs::remove(FiveLaneKept(exe_dir, song), ec);
+    ++result.changed;
+  }
+  std::ofstream list(FiveLaneList(exe_dir), std::ios::binary | std::ios::trunc);
+  for (const std::string& song : left) list << song << '\n';
+  Log("five lanes: %d songs put back, %d could not be", result.changed, result.failed);
+  return result;
 }
 
 bool KeepExpertPlusChart(const fs::path& song, const fs::path& addon, bool* read) {

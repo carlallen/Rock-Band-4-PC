@@ -1,0 +1,168 @@
+From 19b87c8ddfeea6aa34f581ebac185c42c79efffe Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:57:06 +0100
+Subject: [PATCH] rb4native: Stage fireworks at 60% of their loudness, with a
+ slider
+
+The bang of the venues' flash pots ("InGame SFX/VenueFX/flashpot") is much louder than the song. That sound alone plays at
+rb4_fireworks_volume percent, 60 when it is not set: Stage Fireworks in RB4PC Settings > Sound, and Fireworks with the
+instruments' volumes in the Start menu, 0 to 100%.
+---
+ src/rb4native/host/runtime.cpp       | 76 ++++++++++++++++++++++++++++
+ src/rb4native/host/settings_page.cpp | 11 +++-
+ 2 files changed, 85 insertions(+), 2 deletions(-)
+
+diff --git a/src/rb4native/host/runtime.cpp b/src/rb4native/host/runtime.cpp
+index b83e4eef..3f2475f8 100644
+--- a/src/rb4native/host/runtime.cpp
++++ b/src/rb4native/host/runtime.cpp
+@@ -92,6 +92,7 @@ void StageKitOff();       // stage_kit.cpp
+ void PatchSongSources();  // song_sources.cpp
+ void PatchStartMenu();    // start_menu.cpp
+ void PatchGuestPlayers();  // guest_players.cpp
++void ReadFireworksVolume();     // below: the setting, changed in the game
+ void PatchInstrumentVolumes();  // instrument_volumes.cpp
+ void PatchVocalOverdrive();     // vocal_overdrive.cpp
+ void PatchSettingsPage();  // settings_page.cpp
+@@ -545,6 +546,74 @@ void PatchSounds() {
+     if (Music().Active()) Log("menu music: %s", Option("rb4_menu_music").c_str());
+ }
+ 
++// ---- The stage's fireworks ----
++// The venues' flash pots bang with "event:/InGame SFX/VenueFX/flashpot", much louder than the song for many players. The
++// game makes each sound with FMOD Studio's EventDescription::createInstance and changes its volume with
++// EventInstance::setVolume, through these two places in its table of imports: a sound of the venue's effects plays at
++// rb4_fireworks_volume (percent, 60 when it is not set; RB4PC Settings > Sound), the game's own changes included.
++constexpr u64 kCreateInstanceSlot = 0x19AB178, kSetVolumeSlot = 0x19AB228;
++constexpr u64 kCreateInstance = 0x1243C10, kSetVolume = 0x1243D70, kGetPath = 0x1243E00;
++constexpr int kFireworksVolume = 60;
++SYSV s32 (*g_create_instance)(void* event, void** sound) = nullptr;
++SYSV s32 (*g_set_volume)(void* sound, float volume) = nullptr;
++std::atomic<float> g_fireworks_volume{kFireworksVolume / 100.0f};
++std::mutex g_fireworks_mutex;
++std::set<void*> g_fireworks;  // the sounds made of it; one made anew at the same place is looked at again
++
++SYSV s32 CreateSound(void* event, void** sound) {
++    const s32 result = g_create_instance(event, sound);
++    if (result != 0 || !sound || !*sound) return result;
++    char path[256] = {};
++    s32 length = 0;
++    const auto get_path = reinterpret_cast<SYSV s32 (*)(void*, char*, s32, s32*)>(g_image.base + kGetPath);
++    const bool venue = get_path(event, path, sizeof(path), &length) == 0 && std::strstr(path, "/VenueFX/");
++    {
++        std::lock_guard lock(g_fireworks_mutex);
++        if (!venue) {
++            g_fireworks.erase(*sound);
++            return result;
++        }
++        g_fireworks.insert(*sound);
++    }
++    const float volume = g_fireworks_volume;
++    g_set_volume(*sound, volume);
++    static std::atomic<bool> logged{false};
++    if (!logged.exchange(true)) Log("fireworks: \"%s\" at %.0f%%", path, volume * 100.0f);
++    return result;
++}
++
++SYSV s32 SetSoundVolume(void* sound, float volume) {
++    {
++        std::lock_guard lock(g_fireworks_mutex);
++        if (g_fireworks.contains(sound)) volume *= g_fireworks_volume;
++    }
++    return g_set_volume(sound, volume);
++}
++
++void PatchFireworks() {
++    ReadFireworksVolume();
++    // Each is "jmp [rip + its slot]".
++    constexpr struct {
++        u64 at, slot;
++    } kPlaces[] = {{kCreateInstance, kCreateInstanceSlot}, {kSetVolume, kSetVolumeSlot}};
++    for (const auto& [at, slot] : kPlaces) {
++        const auto* code = reinterpret_cast<const unsigned char*>(g_image.base + at);
++        s32 to = 0;
++        std::memcpy(&to, code + 2, 4);
++        if (code[0] != 0xFF || code[1] != 0x25 || at + 6 + to != slot || !*reinterpret_cast<const u64*>(g_image.base + slot)) {
++            Log("fireworks: the game's sounds are not where version 2.21 has them; as loud as they were");
++            return;
++        }
++    }
++    const auto replace = [](u64 slot, auto* function, auto** original) {
++        auto* place = reinterpret_cast<u64*>(g_image.base + slot);
++        *original = reinterpret_cast<std::remove_reference_t<decltype(*original)>>(*place);
++        *place = reinterpret_cast<u64>(function);
++    };
++    replace(kSetVolumeSlot, &SetSoundVolume, &g_set_volume);
++    replace(kCreateInstanceSlot, &CreateSound, &g_create_instance);
++}
++
+ // The ways to the PlayStation Store, which is not there on a PC (the main menu's is taken out of its scene by the
+ // launcher: character_mods.cpp).
+ SYSV void AskForStore(void*) {}
+@@ -841,6 +910,7 @@ void PrepareImage(const fs::path& game_folder) {
+     }
+     PatchBot();
+     PatchSounds();
++    PatchFireworks();
+     PatchStore();
+     PatchDrumNavigation();
+     PatchTrackSpeed();
+@@ -1032,6 +1102,12 @@ void RunGame(Core::Loader::SymbolsResolver& hle, const std::vector<std::string>&
+ 
+ } // namespace
+ 
++// Again when RB4PC Settings changes it: from the next one on.
++void ReadFireworksVolume() {
++    const std::string percent = Option("rb4_fireworks_volume");
++    g_fireworks_volume = float(percent.empty() ? kFireworksVolume : std::clamp(std::atoi(percent.c_str()), 0, 100)) / 100.0f;
++}
++
+ // Where the game's image is mapped (song_sources.cpp patches it there).
+ u64 GameImageBase() {
+     return g_image.base;
+diff --git a/src/rb4native/host/settings_page.cpp b/src/rb4native/host/settings_page.cpp
+index 67dd2ae8..7fa3d22f 100644
+--- a/src/rb4native/host/settings_page.cpp
++++ b/src/rb4native/host/settings_page.cpp
+@@ -54,6 +54,7 @@ namespace rb4 {
+ 
+ void SawButtonOf(s32 pad);  // mouse_menus.cpp
+ void ReloadActivityBox();   // activity_box.cpp
++void ReadFireworksVolume(); // runtime.cpp
+ 
+ namespace {
+ 
+@@ -354,6 +355,8 @@ const std::vector<Category>& Categories() {
+                            OptionRow("Overstrum Sound", PlayOption::OverstrumSound),
+                            OptionRow("Whammy Bend", PlayOption::WhammyBend),
+                            OptionRow("Menu Crowd", PlayOption::MenuCrowd),
++                           {Row::Slider, "Stage Fireworks", "rb4_fireworks_volume",
++                            Numbers(0, 100, 10, [](int percent) { return std::to_string(percent) + "%"; }), "60"},
+                            {Row::Header, "Instruments in a Song"},
+                            VolumeRow("Guitar", "volume_guitar", Instrument::Guitar),
+                            VolumeRow("Bass", "volume_bass", Instrument::Bass),
+@@ -361,7 +364,10 @@ const std::vector<Category>& Categories() {
+                            VolumeRow("Vocals", "volume_vocals", Instrument::Vocals),
+                            {Row::Reset, "Reset to Default"},
+                        },
+-                       [] { SaveVisuals(); }});
++                       [] {
++                           SaveVisuals();
++                           ReadFireworksVolume();
++                       }});
+         all.push_back(Hud());
+         all.push_back(Track());
+         all.push_back(StageAndMenus());
+@@ -892,7 +898,8 @@ const std::vector<PauseRow> kPauseRows[] = {
+      {"rb4_rt_occlusion", "RT Ambient Occlusion"},
+      {"rb4_rt_bounce", "RT Global Illumination"},
+      {"rb4_rt_reflections", "RT Reflections"}},
+-    {{"volume_guitar", "Guitar"}, {"volume_bass", "Bass"}, {"volume_drums", "Drums"}, {"volume_vocals", "Vocals"}},
++    {{"volume_guitar", "Guitar"}, {"volume_bass", "Bass"}, {"volume_drums", "Drums"}, {"volume_vocals", "Vocals"},
++     {"rb4_fireworks_volume", "Fireworks"}},
+ };
+ constexpr u32 kRayRows = 2;
+ 
+-- 
+2.43.0
+

@@ -46,6 +46,45 @@ std::string Utf8Of(const fs::path& path) {
   return std::string(text.begin(), text.end());
 }
 
+// A song takes some hundred MB while it is made, and a few are made at once: none is started with less than this free,
+// and one that failed with less than the other is taken as failed for that.
+constexpr std::uintmax_t kRoomToStart = 3ull << 30;
+constexpr std::uintmax_t kRoomLeft = 1ull << 30;
+
+// The first of `folders` on a drive with less than `least` bytes free: its drive ("E:"; elsewhere the folder), else "".
+std::string FullDrive(std::initializer_list<fs::path> folders, std::uintmax_t least) {
+  for (const fs::path& folder : folders) {
+    std::error_code ec;
+    const fs::space_info space = fs::space(folder, ec);
+    if (!ec && space.available < least) return Utf8Of(folder.has_root_name() ? folder.root_name() : folder);
+  }
+  return {};
+}
+
+// What a song was made of, out of its work folder: some hundred MB. Its logs stay, for a look.
+void KeepLogsOnly(const fs::path& folder) {
+  std::error_code ec;
+  std::vector<fs::path> rest;
+  for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code file_ec;
+    if (it->path().extension() != ".log" || !it->is_regular_file(file_ec)) rest.push_back(it->path());
+  }
+  for (const fs::path& path : rest) fs::remove_all(path, ec);
+  fs::remove(folder, ec);  // only when nothing is left in it
+}
+
+// The same for all that earlier conversions left in `work`: a folder for each song, named by its number.
+void ClearEarlierWork(const fs::path& work) {
+  std::error_code ec;
+  std::vector<fs::path> folders;
+  for (fs::directory_iterator it(work, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string name = Utf8Of(it->path().filename());
+    std::error_code file_ec;
+    if (name.find_first_not_of("0123456789") == std::string::npos && it->is_directory(file_ec)) folders.push_back(it->path());
+  }
+  for (const fs::path& folder : folders) KeepLogsOnly(folder);
+}
+
 // Windows lets nobody rename a folder while a program has a file or a folder in it open, and an antivirus, the search
 // index or an Explorer window looks into a new one right after it is written: a moment later it can be renamed.
 bool HeldOpen(const std::error_code& ec) {
@@ -943,7 +982,8 @@ const char* KnownName(const std::string& written) {
   return nullptr;
 }
 
-// A source's name, as the game shows it: rb4_sources.txt's, the built-in one, else made of the code.
+}  // namespace
+
 std::string SourceName(const fs::path& exe_dir, const std::string& code) {
   {
     std::ifstream in(exe_dir / "rb4_sources.txt");
@@ -987,6 +1027,8 @@ std::string SourceName(const fs::path& exe_dir, const std::string& code) {
   }
   return name;
 }
+
+namespace {
 
 // A source's name as a folder's: without the characters Windows does not allow, nor a dot or space at its end.
 fs::path SourceFolderName(const std::string& name) {
@@ -1122,6 +1164,25 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
   std::atomic<int> made{0};
   std::atomic<size_t> next{0};
   std::mutex install_mutex;
+  // A drive that is full ends it, as every song after that would only fail; those not made stay for later.
+  std::atomic<bool> full{false};
+  auto stop_for = [&](const std::string& drive) {
+    if (full.exchange(true)) return;
+    Log("convert: %s is almost full: no more songs are started", drive.c_str());
+    std::lock_guard lock(mutex_);
+    progress_.full_drive = drive;
+  };
+  auto failed = [&](size_t i, const fs::path& folder, const std::string& error) {
+    if (const std::string drive = FullDrive({work, output}, kRoomLeft); !drive.empty()) {
+      stop_for(drive);
+      SetSong(i, SongState::kSkipped);
+    } else {
+      SetSong(i, SongState::kFailed, {}, error);
+    }
+    KeepLogsOnly(folder);
+  };
+  fs::create_directories(work, ec);
+  ClearEarlierWork(work);
   auto convert_one = [&](size_t i) {
     std::error_code ec;
     ConvertSource source;
@@ -1129,7 +1190,10 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
       std::lock_guard lock(mutex_);
       source = progress_.songs[i].source;
     }
-    if (cancel_) {
+    if (!cancel_ && !full) {
+      if (const std::string drive = FullDrive({work, output}, kRoomToStart); !drive.empty()) stop_for(drive);
+    }
+    if (cancel_ || full) {
       SetSong(i, SongState::kSkipped);
       return;
     }
@@ -1193,7 +1257,13 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
         if (code == 0) {
           if (const size_t notes = FixFiveLaneDrums(source.path, project / "notes.mid")) {
             Log("convert: %s: %d five-lane drum notes put in their lanes", source.Label().c_str(), int(notes));
+          } else if (const size_t more = MakeFiveLaneProject(source.path, project)) {
+            Log("convert: %s: a Guitar Hero song's drums: five lanes, %d notes are cymbals", source.Label().c_str(), int(more));
           }
+          if (const size_t fills = AddDrumFills(project / "notes.mid")) {
+            Log("convert: %s: no drum fills to start Overdrive with: %d added", source.Label().c_str(), int(fills));
+          }
+          if (MakeCrashesGreen(project)) Log("convert: %s: its orange cymbals are green, not blue", source.Label().c_str());
         }
       }
       package = folder / "song_rb3con";
@@ -1222,7 +1292,7 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
         if (error.empty()) error = ErrorFromLog(onyx_log);
         Log("convert: %s: Onyx failed (%d): %s (its output: %s)", source.Label().c_str(), code, error.c_str(),
             Utf8Of(onyx_log).c_str());
-        SetSong(i, SongState::kFailed, {}, error);
+        failed(i, folder, error);
         return;
       }
       std::lock_guard lock(mutex_);
@@ -1276,16 +1346,12 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
         }
       }
       rebuilt = code == 0;
-      // Its ID comes from its name, which Onyx may have changed: never over a song that is there.
-      if (rebuilt && !FindAddOnAnywhere(exe_dir, song.filename()).empty()) {
+      // Its ID comes from its name, which Onyx may have changed: never over a song that is there, but its own earlier one.
+      if (rebuilt && Utf8Of(song.filename()) != source.replaces && !FindAddOnAnywhere(exe_dir, song.filename()).empty()) {
         code = 1;
         why = "a song with its ID (" + Utf8Of(song.filename()) + ") is in the add-ons already, and stays";
       }
       error = code == 0 ? std::string() : first + ". Rebuilding it with Onyx: " + why;
-      // (The logs stay with a song that failed.)
-      if (code != 0) {
-        for (const char* big : {"input_rb3con", "unpacked", "project", "song_rb3con", "again"}) fs::remove_all(folder / big, ec);
-      }
     }
     if (cancel_) {
       Log("convert: %s: stopped", source.Label().c_str());
@@ -1297,7 +1363,7 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
       if (error.empty()) error = ErrorFromLog(log);
       Log("convert: %s: failed (%d): %s (ForgeTool's output: %s)", source.Label().c_str(), code, error.c_str(),
           Utf8Of(log).c_str());
-      SetSong(i, SongState::kFailed, {}, error);
+      failed(i, folder, error);
       return;
     }
     if (!source.con) KeepExpertPlusChart(source.path, song);
@@ -1345,7 +1411,7 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
       fs::remove_all(part, ignored);
       Log("convert: %s: the song could not be written to %s: %s", source.Label().c_str(), Utf8Of(target).c_str(),
           ec.message().c_str());
-      SetSong(i, SongState::kFailed, {}, "it could not be written to the add-ons folder: " + ec.message());
+      failed(i, folder, "it could not be written to the add-ons folder: " + ec.message());
       return;
     }
     fs::remove_all(folder, ec);
@@ -1368,10 +1434,14 @@ void Conversion::RunForgeTool(fs::path forgetool, fs::path work, fs::path output
     });
   }
   for (std::thread& thread : threads) thread.join();
+  // A work folder that something held open when its song was done. (Only this thread changes the songs now.)
+  for (size_t i = 0; i < count; ++i) {
+    if (progress_.songs[i].state == SongState::kDone) fs::remove_all(work / std::to_string(i), ec);
+  }
   std::lock_guard lock(mutex_);
   progress_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-  progress_.state = cancel_ ? State::kCancelled : State::kDone;
-  Log("convert: %d of %d made in %.1f s%s", made.load(), int(count), progress_.seconds, cancel_ ? " (stopped)" : "");
+  progress_.state = cancel_ || full ? State::kCancelled : State::kDone;
+  Log("convert: %d of %d made in %.1f s%s", made.load(), int(count), progress_.seconds, full ? " (the drive is full)" : cancel_ ? " (stopped)" : "");
 }
 
 // Onyx's conversion (below) is the Xbox 360 games'; kept compiled for them.

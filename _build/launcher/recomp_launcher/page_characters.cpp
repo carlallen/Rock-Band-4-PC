@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "app.h"
+#include "file_picker.h"
 #include "character_mods.h"
 #include "launcher_log.h"
 #include "pages.h"
@@ -236,7 +237,7 @@ void App::CharactersBoard(const ImRect& window) {
     const ImVec2 add_pos(open_pos.x - Px(12.0f) - PillWidth(add, t_.chars_add), cy - Px(24.0f));
     if (PillButton("##chars_add", add_pos, add, t_.chars_add, !busy).pressed) {
       auto* holder = new std::shared_ptr<PathsDialog>(characters_dialog_);
-      SDL_ShowOpenFolderDialog(
+      ShowOpenFolderDialog(
           [](void* userdata, const char* const* folders, int) {
             auto* result = static_cast<std::shared_ptr<PathsDialog>*>(userdata);
             if (folders) {

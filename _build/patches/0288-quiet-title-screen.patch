@@ -1,0 +1,55 @@
+From 2cac83b3a2ac9796d240405197c2236907397c95 Mon Sep 17 00:00:00 2001
+From: Phaedrus88 <374976131+Phaedrus88@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:41:22 -0800
+Subject: [PATCH] Menu music, Your library: the title screen is quiet until the
+ first song
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/rb4native/host/library_music.cpp | 10 ++++------
+ 1 file changed, 4 insertions(+), 6 deletions(-)
+
+diff --git a/src/rb4native/host/library_music.cpp b/src/rb4native/host/library_music.cpp
+index 86164071..7eb36879 100644
+--- a/src/rb4native/host/library_music.cpp
++++ b/src/rb4native/host/library_music.cpp
+@@ -5,9 +5,9 @@
+ // library as the music of the title screen and the menus. Its other choices are menu_music.h's.
+ //
+ //   bc4d6a  the property "current_bg_music_state" that the menus' music follows (LAYOUT_MUSIC_STATES: 0 none, 1 the
+-//           title screen's, 2 the menus', 3 the band's): none once a first song of the library was heard, so the game's
+-//           own stops by itself. What it would have been, ours follows: bc4140, the same question for any layout, which
+-//           the game never asks.
++//           title screen's, 2 the menus', 3 the band's): none while the library plays, and before its first song, so the
++//           title screen is quiet until then. What it would have been, ours follows: bc4140, the same question for any
++//           layout, which the game never asks.
+ //   284     the main loop's poll of theRBMetaState (bb58c0), every frame: ours after it, on the game's main thread.
+ //
+ // A song is played as the song list plays a preview (SongPreviewMusicCom: cccd50, cce400): its add-on is mounted, its
+@@ -91,14 +91,13 @@ const char* EmptySymbol() {
+ 
+ std::atomic<bool> g_gave_up{false};  // until the game is started again
+ std::atomic<bool> g_no_song{false};  // the last time one was looked for
+-std::atomic<bool> g_started{false};  // a first song was heard: the game's own music plays until then
+ 
+ bool PlaysLibrary() {
+     return !g_gave_up;
+ }
+ 
+ SYSV s32 MusicState(s32 layout) {
+-    return PlaysLibrary() && !g_no_song && g_started ? 0 : Game<SYSV s32(s32)>(kMusicState)(layout);
++    return PlaysLibrary() && !g_no_song ? 0 : Game<SYSV s32(s32)>(kMusicState)(layout);
+ }
+ 
+ // ---- A sound that plays ----
+@@ -479,7 +478,6 @@ void PollMusic(s32 layout) {
+         }
+         if (t.heard == 0 && sound.Milliseconds() > t.start + 1.0f) {
+             t.heard = now;
+-            g_started = true;
+             if (kFadeIn > 0.0f) sound.Fade(Level(t), kFadeIn);
+         }
+         if (wanted && t.kind == kTitleMusic) t.kind = kind;
+-- 
+2.43.0
+

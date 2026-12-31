@@ -501,7 +501,7 @@ export class Api {
       [undefined, null, -1].includes(params[name]) || s.settings[name] === -1 || s.settings[name] === Number(params[name])));
     return session
       ? success({ platform_session_guid: session.platformGuid }, { session: session.guid })
-      : failure('no matching session');
+      : success({}, { reason: 'no matching session' }); // without a session's ID the game makes its own
   }
 
   // Invitations: from someone in a session, to a player of this server. They are in the invited player's

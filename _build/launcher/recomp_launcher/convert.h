@@ -36,6 +36,8 @@ struct ConvertSource {
   std::string charter;  // who charted it, as its song.ini or .sng says; may be empty
   // A PlayStation 4 game: this song's source code (ForgeTool's --origin), over the conversion's (SetOrigin).
   std::string origin;
+  // The add-on folder made of this file before (UTF-8; empty: none), which its new one may replace.
+  std::string replaces;
   // "Artist - Title", or the title alone.
   std::string Label() const { return artist.empty() ? title : artist + " - " + title; }
 };
@@ -59,6 +61,8 @@ std::string SourceCode(const std::string& name);
 bool KnownSource(const std::string& typed, std::string* code, std::string* name);
 // The source of an add-on of one song, as the game shows it; empty for a pack of several.
 std::string SourceOfAddOn(const std::filesystem::path& exe_dir, const std::filesystem::path& addon);
+// A source's name, as the game shows it: rb4_sources.txt's, the built-in one, else made of the code.
+std::string SourceName(const std::filesystem::path& exe_dir, const std::string& code);
 // rb4_sources.txt next to the game ("code = Name" lines): the name the game's song list shows for a source of the
 // player's (RB4Native.exe, song_sources.cpp). The code's line is replaced, the others kept.
 void SaveSourceName(const std::filesystem::path& exe_dir, const std::string& code, const std::string& name);
@@ -99,6 +103,8 @@ class Conversion {
     size_t current = 0;  // the song being converted
     double seconds = 0.0;
     std::filesystem::path log;  // the current or last song's Onyx output
+    // Not empty: it stopped as this drive has little room left. The songs not made are kSkipped.
+    std::string full_drive;
   };
 
   Conversion() = default;

@@ -1,0 +1,160 @@
+From 384c22b096902a96dbb3d18ff120ac9921f9333a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 01:33:04 -0500
+Subject: [PATCH] rb4native: one cymbal at the end of a drum fill
+
+After Xyberlix (PR 80). Notes left with no lane go, and Modern Fills keeps the song's own.
+---
+ src/rb4native/host/drum_activation.cpp | 14 ++++++
+ src/rb4native/host/drum_activation.h   |  3 ++
+ src/rb4native/host/play_options.cpp    | 67 +++++++++++++++-----------
+ 3 files changed, 56 insertions(+), 28 deletions(-)
+
+diff --git a/src/rb4native/host/drum_activation.cpp b/src/rb4native/host/drum_activation.cpp
+index 4d61f0ac..056845fe 100644
+--- a/src/rb4native/host/drum_activation.cpp
++++ b/src/rb4native/host/drum_activation.cpp
+@@ -293,6 +293,20 @@ bool GemActivates(const u8* self, const u8* node, s32 slot, s32 fill_end) {
+     return activates;
+ }
+ 
++bool ModernFillsChosen() {
++    void* band = *Game<void*>(kBand);
++    if (!band || Online()) return false;
++    for (s64 place = 0; place < 4; ++place) {
++        u8* player = Game<SYSV u8*(void*, s64)>(kPlayerOf)(band, place);
++        if (!player || At<s32>(player, 0x24) != 0) continue;  // not the drums
++        u8* options = At<SYSV u8* (*)(u8*)>(At<u8*>(player, 0), 0x98)(player);
++        if (options && At<SYSV s32 (*)(u8*)>(At<u8*>(options, 0), 0x30)(options) == kStaticFills && Modern(ChooserOf(player))) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ void PatchDrumActivation() {
+     // mov r15d, [rbp-48]; cmp r15d, 4; jne +35; mov al, [rbp-41]; xor al, 1; jne +2e
+     constexpr u8 kHit[] = {0x44, 0x8B, 0x7D, 0xB8, 0x41, 0x83, 0xFF, 0x04, 0x75, 0x35, 0x8A, 0x45, 0xBF, 0x34, 0x01, 0x75, 0x2E};
+diff --git a/src/rb4native/host/drum_activation.h b/src/rb4native/host/drum_activation.h
+index 66b676c6..3f269afd 100644
+--- a/src/rb4native/host/drum_activation.h
++++ b/src/rb4native/host/drum_activation.h
+@@ -13,6 +13,9 @@ namespace rb4 {
+ /// Modern Fills, that of the song's own note there.
+ bool GemActivates(const u8* beatmatcher, const u8* node, s32 slot, s32 fill_end);
+ 
++/// Whether a drummer of the band has Modern Fills, as their next song will be played.
++bool ModernFillsChosen();
++
+ void PatchDrumActivation();
+ 
+ }  // namespace rb4
+diff --git a/src/rb4native/host/play_options.cpp b/src/rb4native/host/play_options.cpp
+index b5cb764d..77678430 100644
+--- a/src/rb4native/host/play_options.cpp
++++ b/src/rb4native/host/play_options.cpp
+@@ -20,7 +20,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
+-#include <bit>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <unordered_map>
+@@ -28,6 +28,7 @@
+ 
+ #include "rb4native/host/options.h"
+ #include "rb4native/host/play_options.h"
++#include "rb4native/host/drum_activation.h"
+ #include "rb4native/host/redirect.h"
+ #include "rb4native/host/sysv.h"
+ #include "rb4native/host/visuals.h"
+@@ -295,9 +296,8 @@ SYSV void MakeTrack(u8* song, s32 track, s32 unk_1) {
+ 
+ // ---- The drum fills' ends ----
+ // While a song loads, 1220a40 puts the notes of the game's own fills among the drums' (dynamicdrumfills.mid), each fill
+-// ending on the green cymbal that starts Overdrive. Where the song has two other notes for the hands there, that made
+-// three. Of these the one that is not the snare, or the right one of two, is that cymbal now: as many notes, and the
+-// same points.
++// ending on the green cymbal that starts Overdrive. The yellow and blue notes at the same tick go: that hit never asks
++// for two cymbals. The kick and the snare stay. With Modern Fills the song's own note there starts Overdrive, so all stay.
+ constexpr u64 kAddFills = 0x1220A40, kTrackOfType = 0x8FB290;
+ 
+ struct GemList {
+@@ -322,37 +322,48 @@ struct Fill {
+ static_assert(sizeof(Fill) == 12);
+ 
+ SYSV void AddFills(u8* song) {
+-    constexpr u32 kGreen = 16, kHands = 2 | 4 | 8;
+-    constexpr u16 kCymbal = 8;
++    Game<SYSV void(u8*)>(kAddFills)(song);
++    if (ModernFillsChosen()) return;
++
++    constexpr u32 kGreen = 16, kOtherCymbals = 4 | 8;
+     u8* data = *reinterpret_cast<u8**>(song + 0x138);
+     const s32 drums = data ? Game<SYSV s32(u8*, s32)>(kTrackOfType)(data, 0) : -1;
+-    if (drums >= 0) {
+-        const u8* fills = *reinterpret_cast<u8**>(data + 0x20) + size_t(drums) * 0x48;
+-        auto* lists = *reinterpret_cast<GemList**>(*reinterpret_cast<u8**>(data + 0xE0) + size_t(drums) * 0x28); // Easy to Expert
+-        int changed = 0;
+-        const Fill* fill = *reinterpret_cast<Fill* const*>(fills + 0x28);
+-        const Fill* fills_end = *reinterpret_cast<Fill* const*>(fills + 0x30);
+-        for (; lists && fill != fills_end; ++fill) {
+-            if (fill->big_rock_ending) continue;
+-            for (GemList* list = lists; list < lists + 4; ++list) {
+-                constexpr s32 kNear = 15; // a fill's end is rounded to 30 ticks
+-                u32 lanes = 0;
+-                GemList::Gem* last = nullptr;
+-                auto* gem = std::lower_bound(list->begin, list->end, fill->end - kNear,
+-                                             [](const GemList::Gem& g, s32 tick) { return g.tick < tick; });
+-                for (; gem != list->end && gem->tick <= fill->end + kNear; ++gem) {
+-                    lanes |= gem->lanes;
+-                    if ((gem->lanes & kHands) && (!last || gem->lanes > last->lanes)) last = gem;
++    if (drums < 0) return;
++    const u8* fills = *reinterpret_cast<u8**>(data + 0x20) + size_t(drums) * 0x48;
++    auto* lists = *reinterpret_cast<GemList**>(*reinterpret_cast<u8**>(data + 0xE0) + size_t(drums) * 0x28); // Easy to Expert
++    int changed = 0;
++    const Fill* fill = *reinterpret_cast<Fill* const*>(fills + 0x28);
++    const Fill* fills_end = *reinterpret_cast<Fill* const*>(fills + 0x30);
++    for (; lists && fill != fills_end; ++fill) {
++        if (fill->big_rock_ending) continue;
++        for (GemList* list = lists; list < lists + 4; ++list) {
++            constexpr s32 kNear = 15; // a fill's end is rounded to 30 ticks
++            const auto from = [list](s32 at) {
++                return std::lower_bound(list->begin, list->end, at,
++                                        [](const GemList::Gem& g, s32 tick) { return g.tick < tick; });
++            };
++            const GemList::Gem* green = nullptr;
++            for (auto* gem = from(fill->end - kNear); gem != list->end && gem->tick <= fill->end + kNear; ++gem) {
++                if ((gem->lanes & kGreen) &&
++                    (!green || std::abs(gem->tick - fill->end) < std::abs(green->tick - fill->end))) {
++                    green = gem;
+                 }
+-                if ((lanes & kGreen) || std::popcount(lanes & kHands) < 2) continue;
+-                last->lanes = (last->lanes & ~std::bit_floor(last->lanes)) | kGreen;
+-                last->flags |= kCymbal;
++            }
++            if (!green) continue;
++            const s32 tick = green->tick;
++            auto* const first = from(tick);
++            auto* const last = from(tick + 1);
++            for (auto* gem = first; gem != last; ++gem) {
++                if (!(gem->lanes & kOtherCymbals)) continue;
++                gem->lanes &= ~kOtherCymbals;
+                 ++changed;
+             }
++            // Each lane can be a note of its own: one with no lane left could not be hit, so it goes.
++            auto* const kept = std::remove_if(first, last, [](const GemList::Gem& g) { return g.lanes == 0; });
++            list->end = std::move(last, list->end, kept);
+         }
+-        if (changed) Log("drum fills: %d ends had three notes for two hands", changed);
+     }
+-    Game<SYSV void(u8*)>(kAddFills)(song);
++    if (changed) Log("drum fills: %d yellow or blue notes at the green cymbal of a fill's end left out", changed);
+ }
+ 
+ } // namespace
+-- 
+2.43.0
+

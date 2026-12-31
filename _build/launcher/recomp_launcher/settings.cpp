@@ -133,7 +133,8 @@ void ResetGame(Options& o) {
   Options defaults;
   o.launcher_language = defaults.launcher_language;
   o.language = SystemGameLanguage();
-  ResetToggles(o, {game::ToggleGroup::kStart, game::ToggleGroup::kGame});
+  o.web_port = defaults.web_port;
+  ResetToggles(o, {game::ToggleGroup::kStart, game::ToggleGroup::kGame, game::ToggleGroup::kWebServer});
 #ifdef GAME_PS4_TITLE_ID
   // Its audio rows are under General.
   o.audio_device = defaults.audio_device;
@@ -819,6 +820,10 @@ Options OptionsFromConfig(const Config& c, unsigned primary_dpi) {
   }
   o.audio_volume = std::clamp(GetInt(c, "audio_volume", 100), 0, 200);
   o.audio_mute_unfocused = GetBool(c, "audio_mute_unfocused", false);
+  if (game::kHasWebServer) {
+    const int port = GetInt(c, "rb4_web_port", kWebPort);
+    o.web_port = port >= 1024 && port <= 65535 ? port : kWebPort;
+  }
   if (game::kHasOnline) {
     // Joining when online_host names a friend; hosting otherwise, the friend's address kept in launcher_online_address.
     o.online = GetBool(c, "online_play", false);
@@ -977,7 +982,13 @@ Options OptionsFromConfig(const Config& c, unsigned primary_dpi) {
   }
 #ifdef GAME_PS4_TITLE_ID
   for (int p = 1; p < 4; ++p) {
-    o.player_profiles[size_t(p)] = GetEscapedString(c, "launcher_player" + std::to_string(p + 1) + "_profile");
+    std::string& profile = o.player_profiles[size_t(p)];
+    profile = GetEscapedString(c, "launcher_player" + std::to_string(p + 1) + "_profile");
+    // "name:<a name>", or "profile:<id>" as the first launcher with the web page wrote it.
+    const std::string who = GetEscapedString(c, "launcher_player" + std::to_string(p + 1));
+    constexpr std::string_view kName = "name:", kProfile = "profile:";
+    if (profile.empty() && who.starts_with(kName)) o.player_guest_names[size_t(p)] = who.substr(kName.size());
+    if (profile.empty() && who.starts_with(kProfile)) profile = who.substr(kProfile.size());
   }
   o.first_saves_profile = GetEscapedString(c, "launcher_first_saves_profile");
   o.midi_player = std::clamp(GetInt(c, "midi_drums_player", 0), 0, 4);
@@ -1783,6 +1794,8 @@ bool SaveOptions(const Settings& s) {
     const std::string player = "player" + std::to_string(p + 1);
     if (p) {
       f << "launcher_" << player << "_profile = \"" << Escaped(o.player_profiles[size_t(p)]) << "\"\n";
+      const std::string& guest = o.player_guest_names[size_t(p)];
+      f << "launcher_" << player << " = \"" << (guest.empty() ? std::string() : "name:" + Escaped(guest)) << "\"\n";
       f << "rb4_" << player << "_name = \"" << Escaped(s.player_names[size_t(p)]) << "\"\n";
     }
     f << "rb4_" << player << "_home = \"" << Escaped(s.player_homes[size_t(p)]) << "\"\n";
@@ -1806,6 +1819,7 @@ bool SaveOptions(const Settings& s) {
     << "\"\n";
   f << "audio_volume = " << std::clamp(o.audio_volume, 0, 200) << "\n";
   f << "audio_mute_unfocused = " << boolean(o.audio_mute_unfocused) << "\n";
+  if (game::kHasWebServer) f << "rb4_web_port = " << o.web_port << "\n";
   if (game::kHasOnline) {
     // Settings > Online (the SDK's online_play, experimental): hosting (online_host "") or joining the friend's game at
     // its address; the UDP port; Steam's friends, invites and relays (rexsteam.exe). The friend's address is kept.

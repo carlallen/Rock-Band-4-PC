@@ -966,6 +966,7 @@ struct Texts {
   const char* convert_failed;  // %s: Onyx's message
   const char* convert_skipped;
   const char* convert_summary;  // %d made, %d songs
+  const char* convert_drive_full;  // %s: the drive ("E:"); after convert_summary or clone_hero_stopped
   const char* convert_remove;
   // Launcher next: the Controls tab's sections, and its Glyphs section (the buttons' pictures).
   const char* group_controllers;
@@ -1042,6 +1043,54 @@ struct Texts {
       "stay each time the launcher starts.\n\nYour own Clone Hero files are not moved or deleted.";
   const char* clone_hero_keep = "Keep and change";
   const char* clone_hero_remove = "Remove and change";
+  // Play while songs are converted, installed or read (App::RefusePlayWhileSongs).
+  const char* play_songs_title = "Your songs are not ready yet";
+  const char* play_songs_text =
+      "Wait, and the game starts by itself when they are done. Or play now without the songs that are left: the "
+      "conversion pauses, and goes on when you close the game.";
+  const char* play_songs_install_text = "The game can start by itself when they are done.";
+  const char* play_songs_wait = "Wait, then play";
+  const char* play_songs_now = "Play now";
+  const char* play_songs_waiting = "Waiting for your songs";
+  const char* play_songs_converted = "%d of %d songs converted.";
+  const char* play_songs_installing = "Songs are being installed.";
+  const char* play_songs_checking = "Looking for new and changed songs\xE2\x80\xA6";
+  const char* play_songs_pausing = "Pausing the conversion\xE2\x80\xA6";
+  // The folder of Rock Band 3 packages kept in step with the game, on the same section.
+  const char* rb3con_title = "Rock Band 3 Songs";
+  const char* rb3con_folder = "Your Rock Band 3 (rb3con) folder";
+  const char* rb3con_none =
+      "Choose a folder of Rock Band 3 packages (rb3con): each is converted once. New and changed packages are converted "
+      "each time the launcher starts, and the songs of deleted ones are removed from the game. Your own files are not "
+      "changed.";
+  const char* rb3con_missing =
+      "Your Rock Band 3 folder is not there (a drive unplugged?): its songs were not changed.";
+  const char* rb3con_keep_title = "Keep your other Rock Band 3 songs?";
+  const char* rb3con_keep_text =
+      "Packages in the game that are not from the folder you chose: %d. Keep them, or remove them from the game? Kept "
+      "songs stay each time the launcher starts.\n\nYour own files are not moved or deleted.";
+  // "Fix Guitar Hero drums" (page_convert.cpp, AskFiveLanes).
+  const char* five_lane_button = "Fix Guitar Hero drums";
+  const char* five_lane_text =
+      "Guitar Hero drums have five lanes. Without \"five_lane_drums = True\" in its song.ini, a song's cymbals can come "
+      "out as toms. This looks through a folder of Clone Hero songs and adds the line where it is missing. You see how many "
+      "songs before anything is changed.";
+  const char* five_lane_clone_hero = "Look in my Clone Hero folder";
+  const char* five_lane_choose = "Choose a folder\xE2\x80\xA6";
+  const char* five_lane_undo = "Undo: take the line out again (songs: %d)";
+  const char* five_lane_searching = "Looking through the songs. Nothing is changed.";
+  const char* five_lane_changing = "Changing the songs' song.ini files.";
+  const char* five_lane_found_title = "Songs that need the line: %d";
+  const char* five_lane_found =
+      "Songs found: %d. Already have it: %d. Not sure, left as they are: %d (their names are in the log).";
+  const char* five_lane_packed = "Need it, but are .sng files, which are not changed: %d. Converting them handles it.";
+  const char* five_lane_kept = "Each song.ini as it was is kept, so this can be undone.";
+  const char* five_lane_add = "Add the line";
+  const char* five_lane_done_title = "Songs changed: %d";
+  const char* five_lane_failed = "Could not be changed: %d (their names are in the log).";
+  const char* five_lane_done =
+      "Songs in your Clone Hero folder are added to the game again by themselves. Songs you converted in Convert keep "
+      "their old drums until you convert them again.";
   const char* convert_songs = "Songs to convert";
   const char* convert_songs_one = "1 song";
   const char* convert_songs_count = "%d songs";
@@ -1062,6 +1111,11 @@ struct Texts {
   const char* controls_profile_desc =
       "Whose profile player %s plays with: the name in the game, the saves and the trophies. Profiles another player has "
       "are not listed. Make more with the avatar at the top.";
+  const char* controls_guest_desc = " \"Another name\" is for the game only: no saves, trophies or statistics of its own.";
+  const char* controls_guest_type = "Another name\xE2\x80\xA6";
+  const char* controls_guest_name = "Name";
+  const char* controls_guest_sheet = "A name for the game only, without a profile.";
+  const char* controls_guest_invalid = "Type a name.";
   const char* profiles_players = "Player 1 plays with the current profile. Give players 2 to 4 theirs in Controls.";
   const char* controls_instrument_desc = "What player %s plays in the game: Vocals (a controller), Guitar or Drums.";
   const char* controls_auto_strum_desc = "On, pressing a fret plays the note: no strumming needed.";
@@ -1411,6 +1465,32 @@ struct Texts {
   const char* gx_data_ready_text;  // %d: profiles copied, %d: items moved, %d: seconds before the new start
   const char* gx_restart_now;
   const char* gx_data_failed_title;
+
+  // The launcher's own file and folder dialog (file_picker.cpp).
+  const char* picker_folder;
+  const char* picker_file;
+  const char* picker_files;  // a button too, how many after it: "(3)"
+  const char* picker_places;  // over the list of the player's folders and drives
+  const char* picker_use_folder;
+  const char* picker_open;
+  const char* picker_mark;
+  const char* picker_mark_all;
+  const char* picker_show_hidden;
+  const char* picker_hide_hidden;
+  const char* picker_reading;
+  const char* picker_empty;
+  const char* picker_no_folders;
+  const char* picker_no_files;
+  const char* picker_unreadable;
+  const char* picker_files_here;  // %d: how many
+  const char* picker_not_shown;  // %d: how many
+  const char* picker_home;
+  const char* picker_downloads;
+  const char* picker_documents;
+  const char* picker_desktop;
+  const char* picker_game_folder;
+  const char* picker_sd_card;
+  const char* picker_file_system;
 };
 
 // The Windows display language as an XLanguage id, like the SDK's user_language: 1 English, 3 German,

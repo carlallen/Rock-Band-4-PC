@@ -123,7 +123,7 @@ inline constexpr std::array<Language, 0> kLanguages{};
 // drawn there for this game): AMD FSR 1 (rb4_fsr) for a picture smaller than the window.
 // Settings > Game also: the Rock Shop with everything unlocked (rb4_rock_shop_unlocked: the game's own Rock Shop cheat,
 // any piece taken free).
-inline constexpr std::array<Toggle, 17> kToggles{{
+inline constexpr std::array<Toggle, 19> kToggles{{
     {.cvar = "rb4_discord_presence", .default_value = true, .group = ToggleGroup::kGame},
     {.cvar = "rb4_fsr", .default_value = false, .group = ToggleGroup::kUpscaling},
     {.cvar = "rb4_rock_shop_unlocked", .default_value = false, .group = ToggleGroup::kGame},
@@ -151,7 +151,13 @@ inline constexpr std::array<Toggle, 17> kToggles{{
     {.cvar = "rb4_wled_power", .default_value = false, .group = ToggleGroup::kStageKit, .needs = "rb4_stage_kit_wled"},
     // RB4.exe's (hue.cpp): the same lights on a Philips Hue bridge's.
     {.cvar = "rb4_stage_kit_hue", .default_value = false, .group = ToggleGroup::kStageKit},
+    // The launcher's web page to control the game from a phone (web/server.h); RB4.exe takes its commands
+    // (game_actions.cpp) only while it is on.
+    {.cvar = "rb4_web_server", .default_value = false, .group = ToggleGroup::kWebServer},
+    // Its address alone opens it, without the key of the QR code.
+    {.cvar = "rb4_web_open", .default_value = false, .group = ToggleGroup::kWebServer, .needs = "rb4_web_server"},
 }};
+inline constexpr bool kHasWebServer = true;
 inline constexpr bool kHasModPacks = false;
 // The Convert tab: Clone Hero songs made into Rock Band 4 add-on folders by the LibForge fork's ForgeTool
 // (forgetool\ next to the launcher; convert.h).
@@ -201,6 +207,12 @@ inline constexpr std::array<const char*, 2> kHdrValues{"off", "on"};
 inline constexpr std::array<const char*, 4> kReflexValues{"auto", "off", "on", "boost"};
 inline constexpr std::array<const char*, 5> kHdrWhiteValues{"100", "150", "200", "250", "300"};
 inline constexpr std::array<const char*, 6> kHdrPeakValues{"400", "600", "800", "1000", "1500", "2000"};
+// The QR code that opens the web page, over the song (RB4.exe's companion.cpp, by the file the server writes).
+inline constexpr std::array<const char*, 3> kWebQrValues{"off", "pause", "song"};
+inline constexpr std::array<const char*, 4> kWebQrCornerValues{"top-left", "top-right", "bottom-left", "bottom-right"};
+inline constexpr std::array<const char*, 20> kWebQrSizeValues{"10",  "20",  "30",  "40",  "50",  "60",  "70",
+                                                             "80",  "90",  "100", "110", "120", "130", "140",
+                                                             "150", "160", "170", "180", "190", "200"};
 // Settings > General > Launcher logo: the Home page's (App::HomePage): Rock Band 4 PC's (recomp_launcher/resources.h's
 // IDR_LOGO_COLOR and those after it), then the game's own two from the player's files (character_mods.h's GameLogo).
 inline constexpr std::array<const char*, 7> kLogoValues{"color", "color_outlined", "black_outlined",
@@ -214,7 +226,7 @@ inline constexpr std::array<const char*, 2> kGuitarTimingValues{"game", "casual"
 inline constexpr std::array<const char*, 6> kGuitarEffectsValues{"switch", "none", "wah", "echo", "vibe", "chorus"};
 // Settings > General > Menu music (RB4.exe's menu_music.h, and library_music.cpp for "library").
 inline constexpr std::array<const char*, 5> kMenuMusicValues{"game", "original", "rivals", "all", "library"};
-inline constexpr std::array<Choice, 37> kChoices{{
+inline constexpr std::array<Choice, 40> kChoices{{
     {.cvar = "rb4_player1_instrument", .values = kInstrumentValues, .default_value = "controller", .group = ToggleGroup::kControlsGlyphs, .quoted = true},
     {.cvar = "rb4_player2_instrument", .values = kInstrumentValues, .default_value = "controller", .group = ToggleGroup::kControlsGlyphs, .quoted = true},
     {.cvar = "rb4_player3_instrument", .values = kInstrumentValues, .default_value = "controller", .group = ToggleGroup::kControlsGlyphs, .quoted = true},
@@ -253,6 +265,9 @@ inline constexpr std::array<Choice, 37> kChoices{{
     {.cvar = "rb4_guitar_timing", .values = kGuitarTimingValues, .default_value = "game", .group = ToggleGroup::kGame, .quoted = true},
     {.cvar = "rb4_guitar_effects", .values = kGuitarEffectsValues, .default_value = "switch", .group = ToggleGroup::kGame, .quoted = true},
     {.cvar = "rb4_menu_music", .values = kMenuMusicValues, .default_value = "game", .group = ToggleGroup::kGame, .quoted = true},
+    {.cvar = "rb4_web_qr", .values = kWebQrValues, .default_value = "pause", .group = ToggleGroup::kWebServer, .quoted = true, .needs = "rb4_web_server"},
+    {.cvar = "rb4_web_qr_corner", .values = kWebQrCornerValues, .default_value = "bottom-right", .group = ToggleGroup::kWebServer, .quoted = true, .needs = "rb4_web_server", .shown_row = "rb4_web_qr", .shown_values = "pause|song"},
+    {.cvar = "rb4_web_qr_size", .values = kWebQrSizeValues, .default_value = "100", .group = ToggleGroup::kWebServer, .suffix = " %", .needs = "rb4_web_server", .shown_row = "rb4_web_qr", .shown_values = "pause|song"},
 }};
 inline constexpr bool kHighwayPreview = false;
 inline constexpr HighwayGallery kHighwayGallery{};
@@ -325,6 +340,21 @@ struct GameTexts {
   const char* keyboard_tap_hint = nullptr;
   const char* part_instrument = nullptr;
   const char* part_vocals = nullptr;
+  // Settings > General > Remote control: the group, and its rows under the switch.
+  const char* web_group = nullptr;
+  const char* web_port = nullptr;
+  const char* web_port_hint = nullptr;
+  const char* web_port_help = nullptr;
+  const char* web_port_sheet = nullptr;
+  const char* web_port_invalid = nullptr;
+  const char* web_address = nullptr;
+  const char* web_address_help = nullptr;
+  const char* web_address_hint = nullptr;
+  const char* web_address_open_hint = nullptr;  // while the address alone opens it
+  const char* web_off = nullptr;
+  const char* web_starting = nullptr;
+  const char* web_failed = nullptr;
+  const char* web_failed_hint = nullptr;
 };
 const GameTexts& GameTextsFor(uint32_t language);
 

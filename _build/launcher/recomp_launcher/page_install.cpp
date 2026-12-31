@@ -11,6 +11,7 @@
 #include <string>
 
 #include "app.h"
+#include "file_picker.h"
 #include "game.h"
 #include "pages.h"
 #include "ui/board.h"
@@ -89,7 +90,7 @@ void App::BrowseIso() {
   // The dialog answers on a thread of its own, maybe after this App is gone: the callback holds the result
   // through a shared pointer of its own, and PollInstall takes the path on the UI thread.
   auto* holder = new std::shared_ptr<DialogResult>(dialog_);
-  SDL_ShowOpenFileDialog(
+  ShowOpenFileDialog(
       [](void* userdata, const char* const* files, int) {
         auto* result = static_cast<std::shared_ptr<DialogResult>*>(userdata);
         if (files && files[0]) {
